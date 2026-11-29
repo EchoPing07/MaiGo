@@ -619,14 +619,28 @@ func (w *WebUI) handleHostBotAction(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		code := http.StatusConflict
-		if strings.Contains(err.Error(), "未找到") {
-			code = http.StatusNotFound
-		}
-		httputil2.WriteJSON(rw, code, map[string]any{"detail": err.Error()})
+		httputil2.WriteJSON(rw, hostBotControlStatusCode(err), map[string]any{"detail": err.Error()})
 		return
 	}
 	httputil2.WriteJSON(rw, http.StatusOK, status)
+}
+
+func hostBotControlStatusCode(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	message := err.Error()
+	if strings.Contains(message, "未找到") {
+		return http.StatusNotFound
+	}
+	if strings.Contains(message, "尚未完成配置初始化") {
+		return http.StatusUnprocessableEntity
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return http.StatusInternalServerError
+	}
+	return http.StatusConflict
 }
 
 // handleBotProxy 把业务请求转发到对应 Bot 的进程间通道
