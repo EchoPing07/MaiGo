@@ -154,7 +154,6 @@ Python 的 `@router.get("")` / `@router.post("")` 生成的是无尾斜杠路径
 | 方法 | 路径 | Go 状态 |
 | --- | --- | --- |
 | GET | `/status` | **done**（running/uptime/version/start_time，Go 构建来源通过 build_revision 返回 Git 提交号） |
-| POST | `/request-restart` | **done**（写 `pending_binary.json` 或沿用 `MAIBOT_UPDATE_PENDING_PATH`；Worker 子进程优雅退出 **42**；单进程模式 **409**） |
 | POST | `/restart` | **done**（Dashboard 兼容：仅触发 **42**，不写 pending） |
 | GET | `/update-notice` | **done**（读 `data/update_notice_state.json`；首次初始化不公告；`force=true` 返回调试公告） |
 | POST | `/update-notice/ack` | **done**（写入 `webui_ack_version`） |
@@ -341,15 +340,6 @@ MaiBot Dashboard 市场列表为 **`GET /api/webui/plugins/marketplace`**（非 
 
 记录索引与元数据解析位于 `reasoning_logs.go`/`reasoning_metadata.go`/`reasoning_hydrate.go`，处理器与路由位于 `handlers_reasoning.go`/`routes_reasoning.go`；重放实现位于 `reasoning_replay_types.go`/`reasoning_replay_handler.go`/`reasoning_replay_context.go`/`reasoning_replay_llm.go`。`message_avatars` 由 `reasoning_message_avatars.go` 从 prompt JSON 抽 `msg_id` 后回查 `mai_messages`；`session_infos` 由 `reasoning_session_resolve.go` 按 `chat_sessions` + 配置账号回填 `resolved_session_id`/展示名。
 
-## 自更新 `/api/webui/system/self-update`（对齐 `routers/self_update.py`）
-
-| 方法 | 路径 | Go 状态 |
-| --- | --- | --- |
-| GET | `/status` | **done**（`selfupdate.CurrentStatus` 本地版本、更新源、blockers；受实例目录与构建版本影响） |
-| POST | `/check` | **done**（`selfupdate.CheckStatus` 真实远端检查，支持 source_id/custom_prefix/force） |
-| POST | `/check-stream` | **done**（ndjson `progress`/`heartbeat`/`result`/`error`） |
-| POST | `/apply` | **done**（提交 expected_commit/target_commit 给 `selfupdate.RequestUpdate` 并调度 worker 重启；缺少目标或冲突返回 409） |
-
 ## `/api/webui` 其他子路由
 
 | 子 prefix | 模块 |
@@ -357,8 +347,7 @@ MaiBot Dashboard 市场列表为 **`GET /api/webui/plugins/marketplace`**（非 
 | `/learning/text` | `routers/text_learning.py` — **done**（`/prepare` `/extract`，见 `text_learning_ext.go`） |
 | `/files` | `routers/files.py` — **done**，由 `internal/files` 在 `App.routes` 挂载 `/api/webui/files`（列表/chats/usage/upload/chat-upload/download/send/text/delete）及 `/api/files` 传输下载 |
 | `/models` | `routers/model.py` — **done**（`POST /test-model`、`POST /probe-thinking`、`POST /preview-speech` 等；probe-thinking 见 `services/thinking_probe`） |
-| `/news` | `routers/news.py` — **done**（`GET ""` 需鉴权；`GET /status` 运维快照） |
-| `/html-render/status` | （Go 扩展）HTML 渲染侧车状态 — **done**（`sidecar_http`；渲染委托 Python 原版 Playwright 侧车，未配置时返回真实错误） |
+| `/news` | `routers/news.py` — **done**（`GET /api/webui/news` 需鉴权） |
 | `/go` | （Go 平台专属）`GET /go`、`GET /go/` 输出榫卯设置页。`/api/webui/go/*` 需鉴权：`GET /settings` 返回已发布的模式、各引擎的 `enabled` / `active` 及 `session_scheduler` 快照；`POST /settings`、`POST /toggle/{feature_key}`、`POST /mode`、`POST /reset` 持久化并热切换，无需重启。未接入的引擎不能新开启，切换冲突返回 409，排空超时返回 503。`POST /restart` 单独执行重启。宿主代理到当前选中的 Bot |
 
 WebSocket（挂在 `/api/webui` 下无额外 prefix 或 plugin 子路径）：

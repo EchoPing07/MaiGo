@@ -51,9 +51,6 @@ func Mount(r chi.Router, d Deps) {
 		api.Route("/system", func(sr chi.Router) {
 			sr.Use(d.requireAuthMiddleware)
 			mountSystemRoutes(sr, d)
-			sr.Route("/self-update", func(sur chi.Router) {
-				mountSelfUpdateRoutes(sur, d)
-			})
 		})
 
 		api.Route("/data-transfer", func(dr chi.Router) {
@@ -189,7 +186,6 @@ func Mount(r chi.Router, d Deps) {
 		api.Route("/news", func(nr chi.Router) {
 			nr.Use(d.requireAuthMiddleware)
 			nr.Get("/", d.handleNewsGet)
-			nr.Get("/status", d.handleNewsStatus)
 		})
 		// Python 的 /news 无尾斜杠
 		api.Get("/news", d.requireAuthHandler(d.handleNewsGet))
@@ -212,8 +208,6 @@ func Mount(r chi.Router, d Deps) {
 				rr.Get("/todos/images/{image_id}", d.handleDesktopPetRemoteTodoImage)
 			})
 		})
-
-		api.Get("/html-render/status", d.handleHTMLRenderStatus)
 
 		api.Route("/go", func(gr chi.Router) {
 			gr.Use(d.requireAuthMiddleware)

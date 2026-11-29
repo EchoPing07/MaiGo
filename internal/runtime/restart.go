@@ -1,11 +1,14 @@
 package runtime
 
 import (
+	"errors"
 	"os"
-	"strings"
 	"sync"
 	"time"
 )
+
+// ErrRestartRequiresWorker 非 Worker 子进程时不能通过退出码 42 请求 Runner 重启。
+var ErrRestartRequiresWorker = errors.New("runtime: 仅 Worker 子进程可请求 Runner 重启（需 MAIBOT_RUNTIME_MODE=runner）")
 
 var (
 	restartMu      sync.Mutex
@@ -19,18 +22,10 @@ func SetRestartTrigger(ch chan struct{}) {
 	restartMu.Unlock()
 }
 
-// ScheduleWorkerRestart 在响应已发送后触发 Worker 优雅关闭并以退出码 42 结束
-//
-// pendingBinary 非空时写入 pending 标记；为空则沿用已有标记或 MAIBOT_UPDATE_PENDING_PATH
-func ScheduleWorkerRestart(pendingBinary string) error {
+// ScheduleWorkerRestart 在短暂延迟后触发 Worker 优雅关闭并以退出码 42 结束。
+func ScheduleWorkerRestart() error {
 	if !IsWorkerProcess() {
 		return ErrRestartRequiresWorker
-	}
-	pendingBinary = strings.TrimSpace(pendingBinary)
-	if pendingBinary != "" {
-		if err := SetPendingUpdate(pendingBinary); err != nil {
-			return err
-		}
 	}
 	go func() {
 		time.Sleep(500 * time.Millisecond)

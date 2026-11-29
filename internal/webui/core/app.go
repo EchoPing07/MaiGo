@@ -24,7 +24,6 @@ import (
 	"MaiGo/internal/plugin_runtime"
 	"MaiGo/internal/runtime/execution"
 	botservices "MaiGo/internal/services"
-	"MaiGo/internal/services/html_render"
 	"MaiGo/internal/services/news"
 	"MaiGo/internal/webui/dashboardstatic"
 	"MaiGo/internal/webui/middleware"
@@ -44,7 +43,6 @@ type App struct {
 	mcpStore           *mcp.Store
 	files              *filesvc.Service
 	newsSvc            *news.Service
-	htmlRenderSvc      *htmlrender.Service
 	chatHub            *internalchat.Hub
 	pluginMarket       *pluginmarket.Service
 	pluginHost         *pluginruntime.Host
@@ -77,7 +75,7 @@ type App struct {
 	onClearChatHistory     func(context.Context, string)
 }
 
-func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.Agent, models *modelprofiles.Store, mcpServers *mcp.Store, files *filesvc.Service, newsSvc *news.Service, htmlRenderSvc *htmlrender.Service, chatHub *internalchat.Hub, pluginHost *pluginruntime.Host, acpAgent webuiapi.AgentControlService, desktopPet webuiapi.DesktopPetControl, desktopPetChat func(context.Context, string) (string, error), botAccounts *botservices.BotAccountService, botOnline func(platform, accountID string) bool, botAccountPairs func(context.Context) ([][2]string, error), platformAdapters webuiapi.PlatformAdapterSource, avatar *platformio.AvatarService, executionSettings *execution.Controller) *App {
+func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.Agent, models *modelprofiles.Store, mcpServers *mcp.Store, files *filesvc.Service, newsSvc *news.Service, chatHub *internalchat.Hub, pluginHost *pluginruntime.Host, acpAgent webuiapi.AgentControlService, desktopPet webuiapi.DesktopPetControl, desktopPetChat func(context.Context, string) (string, error), botAccounts *botservices.BotAccountService, botOnline func(platform, accountID string) bool, botAccountPairs func(context.Context) ([][2]string, error), platformAdapters webuiapi.PlatformAdapterSource, avatar *platformio.AvatarService, executionSettings *execution.Controller) *App {
 	instanceDir := config.InstanceRoot()
 	securityConfig, err := loadAntiCrawlerConfig(instanceDir)
 	if err != nil {
@@ -99,7 +97,6 @@ func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.A
 		mcpStore:          mcpServers,
 		files:             files,
 		newsSvc:           newsSvc,
-		htmlRenderSvc:     htmlRenderSvc,
 		chatHub:           chatHub,
 		pluginMarket:      pluginmarket.NewService(),
 		pluginHost:        pluginHost,
@@ -280,7 +277,6 @@ func (a *App) routes() http.Handler {
 		PluginMarket:          a.pluginMarket,
 		PluginHost:            a.pluginHost,
 		News:                  a.newsSvc,
-		HTMLRender:            a.htmlRenderSvc,
 		MCPStore:              a.mcpStore,
 		Agent:                 a.maiAgent,
 		Files:                 a.files,

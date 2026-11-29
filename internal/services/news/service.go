@@ -25,7 +25,7 @@ type Config struct {
 	CacheTTL       time.Duration
 }
 
-// Status 供 WebUI/运维查看资讯模块配置与实现状态
+// Status 首页资讯服务的配置与缓存快照。
 type Status struct {
 	SourceURL       string        `json:"source_url"`
 	RequestTimeout  time.Duration `json:"request_timeout"`

@@ -17,7 +17,6 @@ import (
 	"MaiGo/internal/plugin_runtime"
 	"MaiGo/internal/runtime/execution"
 	botservices "MaiGo/internal/services"
-	"MaiGo/internal/services/html_render"
 	"MaiGo/internal/services/news"
 	"MaiGo/internal/webui/middleware"
 	"MaiGo/internal/webui/services/ai_search"
@@ -46,7 +45,6 @@ type Deps struct {
 	PluginMarket     *pluginmarket.Service
 	PluginHost       *pluginruntime.Host
 	News             *news.Service
-	HTMLRender       *htmlrender.Service
 	MCPStore         *mcp.Store
 	Agent            *maisaruntime.Agent
 	ACPAgent         AgentControlService

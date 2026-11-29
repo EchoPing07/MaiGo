@@ -33,19 +33,3 @@ func (d Deps) handleNewsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
-
-func (d Deps) handleNewsStatus(w http.ResponseWriter, r *http.Request) {
-	if d.News == nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": "首页资讯服务未初始化"})
-		return
-	}
-	writeJSON(w, http.StatusOK, d.News.Status())
-}
-
-func (d Deps) handleHTMLRenderStatus(w http.ResponseWriter, r *http.Request) {
-	if d.HTMLRender == nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": "HTML 渲染服务未初始化"})
-		return
-	}
-	writeJSON(w, http.StatusOK, d.HTMLRender.Status())
-}

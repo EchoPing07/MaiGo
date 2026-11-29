@@ -1930,7 +1930,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	desktopPetChat := func(ctx context.Context, text string) (string, error) {
 		return chatRelay.RelayPluginChatMessage(ctx, "builtin.desktop_pet", text, nil)
 	}
-	app := webapp.New(boot, memoryMgr, maiAgent, modelStore, mcpStore, fileService, newsSvc, htmlRenderSvc, chatHub, pluginHost, acpAgentService, desktopPetSvc, desktopPetChat, botAccountService, platformIOMgr.PluginAccountOnline, botAccountPairs, platformIOMgr, avatarService, executionSettings)
+	app := webapp.New(boot, memoryMgr, maiAgent, modelStore, mcpStore, fileService, newsSvc, chatHub, pluginHost, acpAgentService, desktopPetSvc, desktopPetChat, botAccountService, platformIOMgr.PluginAccountOnline, botAccountPairs, platformIOMgr, avatarService, executionSettings)
 	if maimMsgServer != nil {
 		var apiHandler http.HandlerFunc
 		if maimMsgCfg.APIEnabled {
