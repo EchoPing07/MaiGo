@@ -29,14 +29,31 @@ func applyBotConfigDefaults(bot *BotConfigFile, raw map[string]any) error {
 	if bot == nil || raw == nil {
 		return nil
 	}
+	if err := loadBotConfigDefaults(); err != nil {
+		return err
+	}
+	fillStructDefaults(reflect.ValueOf(bot).Elem(), reflect.ValueOf(defaultBotConfig), raw)
+	return nil
+}
+
+func loadBotConfigDefaults() error {
 	defaultBotConfigOnce.Do(func() {
 		defaultBotConfigErr = toml.Unmarshal(defaultBotConfigTOML, &defaultBotConfig)
 	})
 	if defaultBotConfigErr != nil {
 		return fmt.Errorf("解析内置 bot 配置默认值: %w", defaultBotConfigErr)
 	}
-	fillStructDefaults(reflect.ValueOf(bot).Elem(), reflect.ValueOf(defaultBotConfig), raw)
 	return nil
+}
+
+// DefaultPluginRuntimeRenderConfig returns the render defaults from the embedded bot configuration.
+func DefaultPluginRuntimeRenderConfig() (PluginRuntimeRenderConfig, error) {
+	if err := loadBotConfigDefaults(); err != nil {
+		return PluginRuntimeRenderConfig{}, err
+	}
+	cfg := defaultBotConfig.PluginRuntime.Render
+	cfg.LaunchArgs = append([]string(nil), cfg.LaunchArgs...)
+	return cfg, nil
 }
 
 func botConfigKeyTree(raw []byte) map[string]any {

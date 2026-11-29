@@ -66,7 +66,7 @@ A_Memorix 在构造稀疏检索时会把词典加载到 Worker，即使数据库
 | A_Memorix 活跃向量 | 运行时索引保存 `[]float32`，1,024 维单向量约 4 KiB，累计 1 万条约 39 MiB、2 万条约 78 MiB、5 万条约 195 MiB。多个向量池与活跃模型空间按保留总数合计。另有 ID、写缓冲、训练样本、索引切换等开销。磁盘元数据标记 `sq8` 时，Go 的内存搜索仍按 Float32 精确内积实施。 [向量存储](../../internal/A_memorix/core/storage/vector_store.go) · [索引加载](../../internal/A_memorix/core/storage/vector_store_persist.go) |
 | SQLite | 主库连接上限为 1。A_Memorix 每个 `sql.DB` 最多开 16 条连接、最多保留 4 条空闲连接，`cache_size=-64000` 逐连接应用，约 62.5 MiB 的建议页缓存上限会随读写实际填充。日常压力看并发读、排序、导入及重建，不能按连接数直接估计实际占用。 [主库](../../internal/common/database/manager.go) · [记忆数据库](../../internal/A_memorix/core/storage/sqlite_connection.go) |
 | 媒体与 WebUI | 表情缩略图缓存最多 512 条、约 32 MiB 的 Base64。解码、缩放、WebSocket 与供应商 JSON 会产生临时副本。以 4,096×4,096 像素的 RGBA 为例，只展开一次就是 64 MiB。实际内存应按像素与同时处理字节量预算。 [表情缓存](../../internal/maisaka/visual/emoji_image_cache.go) · [宿主代理](../../internal/host/webui.go) |
-| 外部进程 | HTML 渲染配置走外部 Playwright 服务。部署环境中的 NapCat、Chromium、另起进程的 MCP 或本地模型需要按实际归属计费。与 MaiGo 放在同一 cgroup 的子进程必须纳入预算。 [渲染服务](../../internal/services/html_render/service.go) |
+| 外部进程 | HTML 渲染按需启动 Chromium，或连接已配置的浏览器。部署环境中的 NapCat、Chromium、另起进程的 MCP 或本地模型需要按实际归属计费。与 MaiGo 放在同一 cgroup 的子进程必须纳入预算。 [渲染服务](../../internal/services/html_render/service.go) |
 
 ## 优化顺序
 

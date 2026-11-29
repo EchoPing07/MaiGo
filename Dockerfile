@@ -65,11 +65,12 @@ ENV TZ=Asia/Shanghai
 RUN if [ "$APK_MIRROR" != "dl-cdn.alpinelinux.org" ]; then \
         sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories; \
     fi && \
-    apk add --no-cache ca-certificates su-exec tzdata wget python3 git && \
+    apk add --no-cache ca-certificates su-exec tzdata wget python3 git chromium font-noto-cjk && \
     addgroup -S maibot && adduser -S -G maibot maibot
 WORKDIR /app
 COPY --chown=maibot:maibot --from=build /out/maigo /app/maigo
 COPY --from=build /usr/local/share/licenses/rlottie /usr/share/licenses/rlottie
+COPY internal/services/html_render/playwright/LICENSE internal/services/html_render/playwright/NOTICE /usr/share/licenses/maigo/playwright/
 COPY plugins/built_in/chinese_typo/*.LICENSE plugins/built_in/chinese_typo/*.NOTICE /usr/share/licenses/maigo/chinese_typo/
 COPY --chown=maibot:maibot --from=dashboard /out/maibot_dashboard/dist /app/dashboard/dist
 # Python Runner 独立 venv；MAIBOT_PLUGIN_SPAWN=1 时直接用它拉起原版 runner_main

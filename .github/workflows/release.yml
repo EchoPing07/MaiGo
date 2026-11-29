@@ -85,6 +85,8 @@ jobs:
           cp -a dist/rlottie-licenses "$stage/rlottie-licenses"
           mkdir -p "$stage/plugin-licenses/chinese_typo"
           cp plugins/built_in/chinese_typo/{pinyin_tone3.LICENSE,typo_words.LICENSE,typo_words.NOTICE} "$stage/plugin-licenses/chinese_typo/"
+          mkdir -p "$stage/third-party-licenses/playwright"
+          cp internal/services/html_render/playwright/{LICENSE,NOTICE} "$stage/third-party-licenses/playwright/"
           echo "$version" > "$stage/VERSION"
           echo "${GITHUB_SHA}" > "$stage/COMMIT"
 

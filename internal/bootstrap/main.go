@@ -565,17 +565,26 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	newsSvc := news.NewService(news.LoadConfigFromEnv())
 	zap.L().Info("首页资讯服务已就绪", zap.Any("status", newsSvc.Status()))
 
-	renderCfg := htmlrender.LoadConfigFromEnv()
-	if instHolder != nil {
-		if instCfg := instHolder.Config(); instCfg != nil {
-			renderCfg = htmlrender.ApplyPluginRuntimeConfig(renderCfg, instCfg.Bot.PluginRuntime.Render, instHolder.Dir())
-		}
+	renderDefaults, err := maibotcfg.DefaultPluginRuntimeRenderConfig()
+	if err != nil {
+		zap.L().Error("读取 HTML 渲染默认配置失败", zap.Error(err))
+		return 1
 	}
-	htmlRenderSvc := htmlrender.NewService(renderCfg)
+	renderRoot := config.InstanceRoot()
+	if instHolder != nil {
+		renderRoot = instHolder.Dir()
+	}
+	htmlRenderSvc := htmlrender.NewService(renderRoot, func() htmlrender.Config {
+		if instHolder != nil {
+			if instCfg := instHolder.Config(); instCfg != nil {
+				return instCfg.Bot.PluginRuntime.Render
+			}
+		}
+		return renderDefaults
+	})
 	startup.AddCleanup("关闭 HTML 渲染", func(context.Context) error {
 		return htmlRenderSvc.Close()
 	})
-	zap.L().Info("HTML 渲染服务已就绪", zap.Any("status", htmlRenderSvc.Status()))
 
 	pluginSpawnCfg := pluginruntime.LoadSpawnConfigFromEnv()
 	pluginHost := pluginruntime.NewHost()

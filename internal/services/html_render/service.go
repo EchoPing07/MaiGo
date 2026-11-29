@@ -1,168 +1,197 @@
 package htmlrender
 
 import (
+	"bytes"
 	"context"
-	"fmt"
+	"encoding/base64"
+	"errors"
+	"image/png"
 	"strings"
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
 )
 
-// Status HTMLRenderService 运行态摘要
-type Status struct {
-	Implemented       bool   `json:"implemented"`
-	Mode              string `json:"mode,omitempty"`
-	SidecarURL        string `json:"sidecar_url,omitempty"`
-	BrowserConnected  bool   `json:"browser_connected"`
-	BrowsersPath      string `json:"browsers_path,omitempty"`
-	PlaywrightVersion string `json:"playwright_version,omitempty"`
-	LastError         string `json:"error,omitempty"`
-}
-
-// Service HTML 渲染门面：只调用 Python 原版 Playwright 侧车。
+// Service shares a browser across renders and gives each request an isolated browser context.
 type Service struct {
-	cfg Config
+	instanceDir string
+	config      func() Config
+	ctx         context.Context
+	cancel      context.CancelFunc
+	start       *semaphore.Weighted
 
-	mu      sync.RWMutex
-	lastErr string
-
-	sem *semaphore.Weighted
+	mu          sync.Mutex
+	browser     *browserInstance
+	renderCount int
+	sem         *semaphore.Weighted
+	semLimit    int
+	active      sync.WaitGroup
+	closeOnce   sync.Once
 }
 
-// NewService 创建 HTML 渲染服务
-func NewService(cfg Config) *Service {
-	cfg = normalizeConfig(cfg)
+func NewService(instanceDir string, config func() Config) *Service {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg: cfg,
-		sem: semaphore.NewWeighted(int64(cfg.ConcurrencyLimit)),
+		instanceDir: instanceDir,
+		config:      config,
+		ctx:         ctx,
+		cancel:      cancel,
+		start:       semaphore.NewWeighted(1),
 	}
 }
 
-// Status 返回当前实现状态
-func (s *Service) Status() Status {
-	s.mu.RLock()
-	lastErr := s.lastErr
-	s.mu.RUnlock()
-
-	status := Status{
-		Implemented:       true,
-		Mode:              "sidecar_http",
-		SidecarURL:        s.cfg.SidecarURL,
-		PlaywrightVersion: "python-sidecar",
-		LastError:         lastErr,
-	}
-	if s.cfg.Disabled {
-		status.Implemented = false
-		status.Mode = "disabled"
-		return status
-	}
-	if strings.EqualFold(strings.TrimSpace(s.cfg.Mode), "browser") {
-		status.Mode = "unsupported_browser"
-		status.LastError = "Go CDP 浏览器后端已移除，请配置 Python 渲染侧车"
-		return status
-	}
-	if strings.TrimSpace(s.cfg.SidecarURL) == "" {
-		status.Mode = "unconfigured"
-		status.LastError = "未配置 MAIBOT_HTMLRENDER_URL Python 渲染侧车"
-	}
-	return status
-}
-
-// RenderHTMLToPNG 对齐 render_html_to_png，统一委托 Python Playwright 侧车。
 func (s *Service) RenderHTMLToPNG(ctx context.Context, req Request) (*Result, error) {
-	if s.cfg.Disabled {
-		err := fmt.Errorf("插件运行时浏览器渲染能力已禁用")
-		s.setLastErr(err.Error())
+	cfg := s.config()
+	if !cfg.Enabled {
+		return nil, errors.New("插件运行时浏览器渲染能力已禁用")
+	}
+	req = normalizeRequest(req, cfg)
+	if req.HTML == "" {
+		return nil, errors.New("缺少必要参数 html")
+	}
+	s.mu.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
-	if strings.TrimSpace(req.HTML) == "" {
-		err := fmt.Errorf("缺少必要参数 html")
-		s.setLastErr(err.Error())
-		return nil, err
+	s.active.Add(1)
+	limit := max(1, cfg.ConcurrencyLimit)
+	if s.sem == nil || s.semLimit != limit {
+		s.sem = semaphore.NewWeighted(int64(limit))
+		s.semLimit = limit
 	}
-	if strings.EqualFold(strings.TrimSpace(s.cfg.Mode), "browser") {
-		err := fmt.Errorf("Go CDP 浏览器后端已移除，请配置 Python 渲染侧车")
-		s.setLastErr(err.Error())
-		return nil, err
-	}
-	if strings.TrimSpace(s.cfg.SidecarURL) == "" {
-		s.setLastErr(ErrNotConfigured.Error())
-		return nil, ErrNotConfigured
-	}
+	sem := s.sem
+	s.mu.Unlock()
+	defer s.active.Done()
 
-	normalized := s.normalizeRequest(req)
-	if err := s.acquire(ctx); err != nil {
-		s.setLastErr(err.Error())
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	defer cancel()
+	if err := sem.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	defer s.release()
+	defer sem.Release(1)
 
-	result, err := s.renderViaSidecar(ctx, normalized)
+	started := time.Now()
+	browser, err := s.acquireBrowser(ctx, cfg)
 	if err != nil {
-		s.setLastErr(err.Error())
 		return nil, err
 	}
-	s.setLastErr("")
-	return result, nil
+	success := false
+	defer func() { s.releaseBrowser(browser, cfg, success) }()
+	data, err := capturePNG(ctx, browser, req)
+	if err != nil {
+		return nil, err
+	}
+	image, err := png.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	success = true
+	return &Result{
+		ImageBase64: base64.StdEncoding.EncodeToString(data),
+		MimeType:    "image/png",
+		Width:       image.Width,
+		Height:      image.Height,
+		RenderMs:    int(time.Since(started).Milliseconds()),
+	}, nil
 }
 
-// Close 释放 Go 侧资源；浏览器由 Python 侧车自己管理。
+func (s *Service) acquireBrowser(ctx context.Context, cfg Config) (*browserInstance, error) {
+	if err := s.start.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer s.start.Release(1)
+
+	s.mu.Lock()
+	if b := s.browser; b != nil && b.alive() {
+		b.users++
+		s.mu.Unlock()
+		return b, nil
+	}
+	stale := s.browser
+	s.browser = nil
+	closeStale := stale != nil && stale.users == 0
+	s.mu.Unlock()
+	if closeStale {
+		stale.close()
+	}
+
+	browser, err := s.openBrowser(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if err := errors.Join(ctx.Err(), s.ctx.Err()); err != nil {
+		s.mu.Unlock()
+		browser.close()
+		return nil, err
+	}
+	browser.users = 1
+	s.browser = browser
+	s.mu.Unlock()
+	return browser, nil
+}
+
+func (s *Service) releaseBrowser(browser *browserInstance, cfg Config, success bool) {
+	s.mu.Lock()
+	if success {
+		s.renderCount++
+	}
+	restart := success && !browser.remote && cfg.RestartAfterRenderCount > 0 &&
+		s.renderCount%cfg.RestartAfterRenderCount == 0
+	if s.browser == browser && (!success || restart) {
+		s.browser = nil
+	}
+	browser.users--
+	closeBrowser := browser != s.browser && browser.users == 0
+	s.mu.Unlock()
+	if closeBrowser {
+		if restart {
+			zap.L().Debug("HTML 渲染服务已按累计次数释放本地浏览器")
+		}
+		browser.close()
+	}
+}
+
 func (s *Service) Close() error {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.cancel()
+		browser := s.browser
+		s.browser = nil
+		closeBrowser := browser != nil && browser.users == 0
+		s.mu.Unlock()
+		if closeBrowser {
+			browser.close()
+		}
+		s.active.Wait()
+	})
 	return nil
 }
 
-func (s *Service) normalizeRequest(req Request) Request {
+func normalizeRequest(req Request, cfg Config) Request {
 	req.HTML = strings.TrimSpace(req.HTML)
 	req.Selector = strings.TrimSpace(req.Selector)
 	if req.Selector == "" {
 		req.Selector = "body"
 	}
-	if req.ViewportWidth <= 0 {
-		req.ViewportWidth = 900
-	}
-	if req.ViewportHeight <= 0 {
-		req.ViewportHeight = 500
-	}
-	if req.DeviceScaleFactor <= 0 {
-		req.DeviceScaleFactor = 2.0
-	} else if req.DeviceScaleFactor < 1 {
-		req.DeviceScaleFactor = 1
-	}
+	req.ViewportWidth = max(1, req.ViewportWidth)
+	req.ViewportHeight = max(1, req.ViewportHeight)
+	req.DeviceScaleFactor = max(1, req.DeviceScaleFactor)
 	if req.TimeoutMs <= 0 {
-		req.TimeoutMs = int(s.cfg.RenderTimeout / time.Millisecond)
+		req.TimeoutMs = max(1, int(cfg.RenderTimeoutSec*1000))
 	}
-	if req.TimeoutMs < 1 {
-		req.TimeoutMs = 1
-	}
-	req.WaitUntil = normalizeWaitUntil(req.WaitUntil)
-	req.WaitForSelector = strings.TrimSpace(req.WaitForSelector)
-	if req.WaitForTimeoutMs < 0 {
-		req.WaitForTimeoutMs = 0
-	}
-	return req
-}
-
-func normalizeWaitUntil(waitUntil string) string {
-	switch strings.ToLower(strings.TrimSpace(waitUntil)) {
+	req.WaitUntil = strings.ToLower(strings.TrimSpace(req.WaitUntil))
+	switch req.WaitUntil {
 	case "commit", "domcontentloaded", "load", "networkidle":
-		return strings.ToLower(strings.TrimSpace(waitUntil))
 	default:
-		return "load"
+		req.WaitUntil = "load"
 	}
-}
-
-func (s *Service) setLastErr(msg string) {
-	s.mu.Lock()
-	s.lastErr = msg
-	s.mu.Unlock()
-}
-
-func (s *Service) acquire(ctx context.Context) error {
-	return s.sem.Acquire(ctx, 1)
-}
-
-func (s *Service) release() {
-	s.sem.Release(1)
+	req.WaitForSelector = strings.TrimSpace(req.WaitForSelector)
+	req.WaitForTimeoutMs = max(0, req.WaitForTimeoutMs)
+	return req
 }
