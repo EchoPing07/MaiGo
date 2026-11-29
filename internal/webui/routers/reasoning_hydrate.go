@@ -157,7 +157,7 @@ func shouldReplaceDuplicateReplyerRecord(existing, candidate *reasoningPromptFil
 	return candidate.ModifiedAt > existing.ModifiedAt
 }
 
-func matchesReasoningSearch(item *reasoningPromptFile, search string) bool {
+func matchesReasoningSearch(root string, item *reasoningPromptFile, search string) bool {
 	values := []string{item.Stage, item.SessionID, item.Stem}
 	if item.SessionDisplayName != nil {
 		values = append(values, *item.SessionDisplayName)
@@ -190,7 +190,39 @@ func matchesReasoningSearch(item *reasoningPromptFile, search string) bool {
 			return true
 		}
 	}
-	return false
+	return replyerOutputMatchesSearch(root, item, search)
+}
+
+func replyerOutputMatchesSearch(root string, item *reasoningPromptFile, search string) bool {
+	if !isReplyOutputStage(item.Stage) {
+		return false
+	}
+	relative := ""
+	if item.JSONPath != nil && *item.JSONPath != "" {
+		relative = *item.JSONPath
+	} else if item.TextPath != nil && *item.TextPath != "" {
+		relative = *item.TextPath
+	}
+	if relative == "" {
+		return false
+	}
+	var output string
+	if strings.HasSuffix(strings.ToLower(relative), ".json") {
+		if path, ok := resolveReasoningRecordPath(root, &relative, ".json"); ok {
+			if payload, ok := readJSONMap(path); ok {
+				output = extractOutputTextFromJSONPayload(payload)
+			}
+		}
+	} else {
+		if path, ok := resolveReasoningRecordPath(root, &relative, ".txt"); ok {
+			if content, err := os.ReadFile(path); err == nil {
+				if text := extractOutputTextFromContent(string(content)); text != "" {
+					output = text
+				}
+			}
+		}
+	}
+	return output != "" && strings.Contains(strings.ToLower(output), search)
 }
 
 func matchesReasoningAction(item *reasoningPromptFile, action string) bool {

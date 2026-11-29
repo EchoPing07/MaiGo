@@ -154,13 +154,13 @@ func (d Deps) handleReasoningFiles(w http.ResponseWriter, r *http.Request) {
 		if search != "" {
 			filtered := make([]*reasoningPromptFile, 0, len(items))
 			for _, item := range items {
-				if matchesReasoningSearch(item, search) {
+				if matchesReasoningSearch(root, item, search) {
 					filtered = append(filtered, item)
 				}
 			}
 			items = filtered
 		}
-		if isReplyOutputStage(stage) {
+		if stage == "replyer" {
 			items = deduplicateReplyerRecords(items)
 		}
 		total = len(items)
@@ -168,7 +168,7 @@ func (d Deps) handleReasoningFiles(w http.ResponseWriter, r *http.Request) {
 			page = 1
 		}
 		items = reasoningPageSlice(items, page, pageSize)
-	} else if isReplyOutputStage(stage) {
+	} else if stage == "replyer" {
 		items = hydrateReasoningRecords(root, records, false, false, true)
 		items = deduplicateReplyerRecords(items)
 		total = len(items)

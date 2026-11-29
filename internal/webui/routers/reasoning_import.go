@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,7 +45,7 @@ func (d Deps) handleReasoningImport(w http.ResponseWriter, r *http.Request) {
 		writeReasoningFailure(w, http.StatusInternalServerError, "保存推理记录失败: "+err.Error())
 		return
 	}
-	stem := fmt.Sprintf("%d-%s", time.Now().UnixMilli(), uuid.NewString())
+	stem := fmt.Sprintf("%d-%s", time.Now().UnixMilli(), strings.ReplaceAll(uuid.NewString(), "-", ""))
 	file, err := os.Create(filepath.Join(importDir, stem+".json"))
 	if err != nil {
 		writeReasoningFailure(w, http.StatusInternalServerError, "保存推理记录失败: "+err.Error())

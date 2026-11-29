@@ -282,6 +282,10 @@ func collectReasoningRecordsForSession(root, stage, session string, infoMap map[
 		if suffix != ".txt" && suffix != ".html" && suffix != ".json" {
 			continue
 		}
+		filePath := filepath.Join(sessionDir, entry.Name())
+		if stage == "jargon_learning_update" && suffix == ".json" && isLegacyJargonLearningUpdateFile(filePath) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
@@ -322,6 +326,9 @@ func collectReasoningRecordsForSession(root, stage, session string, infoMap map[
 		items = append(items, record)
 	}
 	sortReasoningRecords(items)
+	if stage == "jargon_learning_update" {
+		return groupJargonLearningUpdateRecords(root, items)
+	}
 	return items
 }
 
