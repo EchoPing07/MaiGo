@@ -90,6 +90,14 @@ func (d Deps) handleJargonList(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// jargonTimestampJSON 对齐 Python 列表/详情：空时间返回 "" 而非零值时间戳
+func jargonTimestampJSON(t time.Time) any {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 func jargonRowToWebUI(row learners.JargonWebUIRow) map[string]any {
 	sessionID := ""
 	if len(row.SessionIDs) > 0 {
@@ -121,8 +129,8 @@ func jargonRowToWebUI(row learners.JargonWebUIRow) map[string]any {
 		"is_complete":             row.IsComplete,
 		"is_global":               row.IsGlobal,
 		"created_by":              string(row.CreatedBy),
-		"created_timestamp":       row.CreatedTimestamp.UTC().Format(time.RFC3339),
-		"updated_timestamp":       row.UpdatedTimestamp.UTC().Format(time.RFC3339),
+		"created_timestamp":       jargonTimestampJSON(row.CreatedTimestamp),
+		"updated_timestamp":       jargonTimestampJSON(row.UpdatedTimestamp),
 	}
 }
 

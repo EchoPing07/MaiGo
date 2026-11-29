@@ -210,7 +210,8 @@ func (d Deps) handleExpressionGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	expressionGroups := botservices.ListSharingGroups(r.Context())
 	groups := make([]map[string]any, 0)
-	for index, group := range expressionGroups {
+	index := 0
+	for _, group := range expressionGroups {
 		if !group.Enabled || !group.Capabilities["expression"] {
 			continue
 		}
@@ -244,6 +245,7 @@ func (d Deps) handleExpressionGroups(w http.ResponseWriter, r *http.Request) {
 			"members":   members,
 			"is_global": isGlobal,
 		})
+		index++
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": groups})
 }

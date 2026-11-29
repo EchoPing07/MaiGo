@@ -115,7 +115,8 @@ func (d Deps) handleJargonGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	groups := botservices.ListSharingGroups(r.Context())
 	data := make([]map[string]any, 0, len(groups))
-	for index, group := range groups {
+	index := 0
+	for _, group := range groups {
 		if !group.Enabled || !group.Capabilities["jargon"] {
 			continue
 		}
@@ -145,6 +146,7 @@ func (d Deps) handleJargonGroups(w http.ResponseWriter, r *http.Request) {
 			"jargon_count": jargonGroupCount(r.Context(), d, resolved, isGlobal),
 			"is_global":    isGlobal,
 		})
+		index++
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": data})
 }
