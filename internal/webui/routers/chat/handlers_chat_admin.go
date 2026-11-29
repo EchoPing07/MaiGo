@@ -362,7 +362,7 @@ func (d Deps) handleChatDeleteSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	jargonDeleted, jargonUnlinked := d.deleteOrUnlinkChatJargons(ctx, db, record.SessionID)
+	jargonDeleted, jargonUnlinked, jargonRemovedRefs := d.deleteOrUnlinkChatJargons(ctx, db, record.SessionID)
 	if jargonDeleted > 0 || jargonUnlinked > 0 {
 		items = append(items, map[string]any{"key": "jargons", "label": "黑话", "count": jargonDeleted, "unlinked": jargonUnlinked})
 		totalDeleted += int64(jargonDeleted)
@@ -402,7 +402,7 @@ func (d Deps) handleChatDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"success": true, "session_id": record.SessionID, "deleted_total": totalDeleted,
-		"jargons": map[string]any{"deleted": jargonDeleted, "unlinked": jargonUnlinked},
+		"jargons": map[string]any{"deleted": jargonDeleted, "unlinked": jargonUnlinked, "removed_refs": jargonRemovedRefs},
 		"items":   items,
 	})
 }
@@ -414,13 +414,12 @@ func pointerString(value *string) string {
 	return strings.TrimSpace(*value)
 }
 
-func (d Deps) deleteOrUnlinkChatJargons(ctx context.Context, db *gorm.DB, sessionID string) (int, int) {
+func (d Deps) deleteOrUnlinkChatJargons(ctx context.Context, db *gorm.DB, sessionID string) (deleted, unlinked, removedRefs int) {
 	var candidates []learners.Jargon
 	like := "%\"" + sessionID + "\"%"
 	if err := db.WithContext(ctx).Where("session_id_dict LIKE ?", like).Find(&candidates).Error; err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
-	deleted, unlinked := 0, 0
 	for index := range candidates {
 		jargon := &candidates[index]
 		var counts map[string]any
@@ -431,6 +430,7 @@ func (d Deps) deleteOrUnlinkChatJargons(ctx context.Context, db *gorm.DB, sessio
 		if !exists {
 			continue
 		}
+		removedRefs++
 		delete(counts, sessionID)
 		if len(counts) == 0 && !jargon.IsGlobal {
 			if err := db.WithContext(ctx).Delete(jargon).Error; err == nil {
@@ -452,7 +452,7 @@ func (d Deps) deleteOrUnlinkChatJargons(ctx context.Context, db *gorm.DB, sessio
 			unlinked++
 		}
 	}
-	return deleted, unlinked
+	return deleted, unlinked, removedRefs
 }
 
 // ---------------------------------------------------------------------------
