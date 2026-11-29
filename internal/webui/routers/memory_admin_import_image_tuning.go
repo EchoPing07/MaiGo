@@ -543,6 +543,11 @@ func (d Deps) handleMemoryBundleDownload(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusServiceUnavailable, "A_Memorix 服务未接线: memory_bundle_admin/resolve_file")
 		return
 	}
+	if !anyBoolInt(mapped["success"]) {
+		detail := firstNonEmptyText(anyTrimmed(mapped["error"]), "记忆包不存在")
+		writeAPIError(w, http.StatusNotFound, detail)
+		return
+	}
 	path := firstNonEmptyText(mapped["path"], firstNonEmptyText(mapped["file_path"], anyTrimmed(mapped["resolved_path"])))
 	if path == "" {
 		writeAPIError(w, http.StatusNotFound, "未找到 bundle 文件: "+fileName)
@@ -711,7 +716,23 @@ func (d Deps) handleMemoryImageJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d Deps) handleMemoryImageJobsRetry(w http.ResponseWriter, r *http.Request) {
-	d.handleMemoryImageInvoke("retry_failed_jobs", nil)(w, r)
+	caller := memorixHostCaller()
+	result, err := caller.invoke(r, "image_memory", "retry_failed_jobs", map[string]any{"action": "retry_failed_jobs"})
+	if err != nil {
+		writeInternalError(w, err)
+		return
+	}
+	payload, _ := result.(map[string]any)
+	if payload == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "A_Memorix 服务未接线: image_memory/retry_failed_jobs")
+		return
+	}
+	if success, _ := payload["success"].(bool); !success {
+		detail := firstNonEmptyText(anyTrimmed(payload["error"]), "图片任务重新排队失败")
+		writeAPIError(w, http.StatusServiceUnavailable, detail)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (d Deps) handleMemoryImagesReindex(w http.ResponseWriter, r *http.Request) {
