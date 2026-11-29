@@ -391,7 +391,7 @@ func (s *VectorRuntimeService) MemoryRuntimeAdmin(ctx context.Context, action st
 		return map[string]any{"success": true, "saved": true, "data_dir": s.DataDir()}, nil
 	case "list_vector_spaces":
 		if s.deps.ListVectorSpaces == nil {
-			return map[string]any{"success": false, "spaces": []any{}}, nil
+			return map[string]any{"success": false, "items": []any{}}, nil
 		}
 		return s.deps.ListVectorSpaces(ctx)
 	case "delete_vector_space":

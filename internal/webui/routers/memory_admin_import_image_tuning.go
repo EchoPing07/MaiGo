@@ -370,11 +370,16 @@ func (d Deps) handleMemoryImportTaskRetry(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	args := map[string]any{"task_id": taskID}
-	if overrides, exists := payload["overrides"]; exists {
-		args["overrides"] = overrides
+	raw := unwrapMemoryImportPayload(payload)
+	overrides := raw
+	if value, exists := raw["overrides"]; exists {
+		if mapped, ok := value.(map[string]any); ok {
+			overrides = mapped
+		}
 	}
-	d.invokeMemoryAdmin(w, r, "memory_import_admin", "retry_failed", args)
+	d.invokeMemoryAdmin(w, r, "memory_import_admin", "retry_failed", map[string]any{
+		"task_id": taskID, "overrides": overrides,
+	})
 }
 
 func (d Deps) handleMemoryBundleExport(w http.ResponseWriter, r *http.Request) {

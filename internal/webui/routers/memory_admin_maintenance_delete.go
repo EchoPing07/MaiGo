@@ -219,10 +219,16 @@ func (d Deps) handleMemoryCorrectionPreview(component string) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		resolvedChatID, err := d.resolveMemoryCorrectionChatID(r.Context(), anyTrimmed(payload["chat_id"]))
+		if err != nil {
+			writeMemoryCorrectionChatResolveError(w, err)
+			return
+		}
 		args := map[string]any{
 			"request_text": requestText, "scope": defaultStringField(payload, "scope", "person_profile"),
 			"person_id":      anyTrimmed(payload["person_id"]),
 			"person_keyword": anyTrimmed(payload["person_keyword"]),
+			"chat_id":        resolvedChatID,
 			"requested_by":   defaultStringField(payload, "requested_by", "webui"),
 			"reason":         anyTrimmed(payload["reason"]),
 		}

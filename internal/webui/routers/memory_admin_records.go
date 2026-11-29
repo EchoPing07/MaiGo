@@ -764,22 +764,29 @@ func (d Deps) handleMemoryQueryAggregate(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	payload := map[string]any{
-		"query": query, "limit": limit, "mode": "aggregate", "respect_filter": false,
+	req := searchRequestForAggregate(query, limit, map[string]any{
 		"chat_id": mqString(r, "chat_id"), "person_id": mqString(r, "person_id"),
-	}
+	})
 	if raw := mqString(r, "time_start"); raw != "" {
-		payload["time_start"] = raw
+		parsed, ok := mqFloat(w, r, "time_start", 0, -1e18, 1e18)
+		if !ok {
+			return
+		}
+		req.TimeStart = parsed
 	}
 	if raw := mqString(r, "time_end"); raw != "" {
-		payload["time_end"] = raw
+		parsed, ok := mqFloat(w, r, "time_end", 0, -1e18, 1e18)
+		if !ok {
+			return
+		}
+		req.TimeEnd = parsed
 	}
 	host := memorixDefaultHost()
 	if host == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "A_Memorix 运行时尚未初始化")
 		return
 	}
-	result, err := host.Search(r.Context(), searchRequestForAggregate(query, limit, payload))
+	result, err := host.Search(r.Context(), req)
 	if err != nil {
 		writeInternalError(w, err)
 		return
