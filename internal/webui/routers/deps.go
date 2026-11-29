@@ -102,6 +102,12 @@ type Deps struct {
 
 	// adapterPolicy 是测试可注入的适配器策略管理器；为空时走全局 GetAdapterPolicyManager
 	adapterPolicy func() (*platformio.AdapterPolicyManager, error)
+
+	// ReloadBotConfig / ReloadModelConfig 对齐 config_manager.reload_config；为空则依赖文件监视器
+	ReloadBotConfig  func() error
+	ReloadModelConfig func() error
+	// OnChatSessionDeleted 删除聊天流后清理 message_receive 与心流缓存
+	OnChatSessionDeleted func(ctx context.Context, sessionID string)
 }
 
 // now 返回当前时刻，测试可注入固定时钟

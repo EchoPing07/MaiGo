@@ -292,6 +292,20 @@ func (m *Manager) ResolveSessionByConversationKey(ctx context.Context, platform,
 	return m.ResolveSession(ctx, platform, strconv.FormatInt(targetID, 10), kind)
 }
 
+// ForgetCachedSession 从内存索引移除；对齐 core_chat_manager.sessions.pop
+func (m *Manager) ForgetCachedSession(sessionID string) {
+	if m == nil {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.byID, sessionID)
+	m.mu.Unlock()
+}
+
 // GetExistingBySessionID 按 session_id 加载已存在记录
 func (m *Manager) GetExistingBySessionID(ctx context.Context, sessionID string) (*Record, error) {
 	sessionID = strings.TrimSpace(sessionID)

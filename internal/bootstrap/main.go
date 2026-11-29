@@ -1940,6 +1940,18 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		})
 	}
 	app.SetSessionTaskSubmitter(chatPipeline.SessionTaskSubmitter())
+	app.SetConfigRuntimeHooks(
+		maiAgent.ReloadBotConfigFromDisk,
+		maiAgent.ReloadModelConfigFromDisk,
+		func(ctx context.Context, sessionID string) {
+			if chatPipeline != nil && chatPipeline.chat != nil && chatPipeline.chat.ChatManager != nil {
+				chatPipeline.chat.ChatManager.ForgetSession(sessionID)
+			}
+			if chatPipeline != nil && chatPipeline.manager != nil {
+				chatPipeline.manager.ReleaseSession(ctx, sessionID)
+			}
+		},
+	)
 	app.SetEnforcePublicOutboundProvider(func() bool {
 		if instHolder == nil || instHolder.Config() == nil {
 			return true

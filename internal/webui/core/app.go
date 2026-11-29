@@ -69,6 +69,11 @@ type App struct {
 	executionSettings    *execution.Controller
 	schedulerMu          sync.RWMutex
 	sessionTaskSubmitter func(context.Context, string, func(context.Context) error) error
+
+	configHooksMu          sync.RWMutex
+	reloadBotConfig        func() error
+	reloadModelConfig      func() error
+	onChatSessionDeleted   func(context.Context, string)
 }
 
 func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.Agent, models *modelprofiles.Store, mcpServers *mcp.Store, files *filesvc.Service, newsSvc *news.Service, htmlRenderSvc *htmlrender.Service, chatHub *internalchat.Hub, pluginHost *pluginruntime.Host, acpAgent webuiapi.AgentControlService, desktopPet webuiapi.DesktopPetControl, desktopPetChat func(context.Context, string) (string, error), botAccounts *botservices.BotAccountService, botOnline func(platform, accountID string) bool, botAccountPairs func(context.Context) ([][2]string, error), platformAdapters webuiapi.PlatformAdapterSource, avatar *platformio.AvatarService, executionSettings *execution.Controller) *App {
@@ -156,6 +161,51 @@ func (a *App) sessionTaskSubmitterSnapshot() func(context.Context, string, func(
 	return submitter
 }
 
+// SetConfigRuntimeHooks 注入配置热重载与聊天流删除后的运行期清理。
+func (a *App) SetConfigRuntimeHooks(
+	reloadBot, reloadModel func() error,
+	onChatSessionDeleted func(context.Context, string),
+) {
+	if a == nil {
+		return
+	}
+	a.configHooksMu.Lock()
+	a.reloadBotConfig = reloadBot
+	a.reloadModelConfig = reloadModel
+	a.onChatSessionDeleted = onChatSessionDeleted
+	a.configHooksMu.Unlock()
+}
+
+func (a *App) reloadBotConfigHook() func() error {
+	if a == nil {
+		return nil
+	}
+	a.configHooksMu.RLock()
+	hook := a.reloadBotConfig
+	a.configHooksMu.RUnlock()
+	return hook
+}
+
+func (a *App) reloadModelConfigHook() func() error {
+	if a == nil {
+		return nil
+	}
+	a.configHooksMu.RLock()
+	hook := a.reloadModelConfig
+	a.configHooksMu.RUnlock()
+	return hook
+}
+
+func (a *App) onChatSessionDeletedHook() func(context.Context, string) {
+	if a == nil {
+		return nil
+	}
+	a.configHooksMu.RLock()
+	hook := a.onChatSessionDeleted
+	a.configHooksMu.RUnlock()
+	return hook
+}
+
 // SetEnforcePublicOutboundProvider 注入动态出站公网校验开关，同时下发给插件市场
 func (a *App) SetEnforcePublicOutboundProvider(provider func() bool) {
 	a.enforceMu.Lock()
@@ -235,6 +285,9 @@ func (a *App) routes() http.Handler {
 		BuildVersion:          version.String(),
 		ExecutionSettings:     a.executionSettings,
 		SessionTaskSubmitter:  a.sessionTaskSubmitterSnapshot,
+		ReloadBotConfig:       a.reloadBotConfigHook(),
+		ReloadModelConfig:     a.reloadModelConfigHook(),
+		OnChatSessionDeleted:  a.onChatSessionDeletedHook(),
 	})
 
 	if dashboardMounted {

@@ -298,6 +298,21 @@ func (m *ChatManager) GetSessionBySessionID(sessionID string) (*BotChatSession, 
 	return session, true
 }
 
+// ForgetSession 从运行期缓存移除，避免定期保存把已删除聊天流写回数据库。
+func (m *ChatManager) ForgetSession(sessionID string) {
+	if m == nil {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessions, sessionID)
+	delete(m.lastMessages, sessionID)
+	m.mu.Unlock()
+}
+
 // GetExistingSessionBySessionID 内存优先、数据库兜底；不存在返回 nil,false
 func (m *ChatManager) GetExistingSessionBySessionID(ctx context.Context, sessionID string) (*BotChatSession, bool) {
 	sessionID = strings.TrimSpace(sessionID)

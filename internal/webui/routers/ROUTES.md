@@ -123,7 +123,7 @@ Python 的 `@router.get("")` / `@router.post("")` 生成的是无尾斜杠路径
 | GET | `/resolve-target` / POST `/resolve-targets` | **done**（按 platform/item_id/rule_type 解析真实聊天流，批量上限 200） |
 | GET/DELETE | `/sessions/{id}` | **done**（详情含表达/黑话学习规则、发言频率、私聊暂停、专属 Prompt；删除清理消息/表达/工具记录/统计/高频词/黑话与适配器覆盖） |
 | GET | `/sessions/{sessionID}/messages` | **done**（`message_logs` by MaiBot session_id） |
-| PUT/DELETE | `/sessions/{id}/talk-frequency` | **done**（写 `bot_config.toml` `chat.reply_timing.talk_value_rules`；私聊 400） |
+| PUT/DELETE | `/sessions/{id}/talk-frequency` | **done**（写 `talk_rule_groups`；409 `active_group` 冲突；保存后 bot 热重载；私聊 400） |
 | PUT | `/sessions/{id}/private-reply-pause` | **done**（写 `private_reply_pause_rules`，`paused=null` 删除覆盖） |
 | PUT | `/sessions/{id}/learning/{kind}` | **done**（expression/jargon `learning_list`） |
 | PUT/DELETE | `/sessions/{id}/prompts[/{index}]` | **done**（`chat.reply_style.chat_prompts`） |
@@ -134,7 +134,7 @@ Python 的 `@router.get("")` / `@router.post("")` 生成的是无尾斜杠路径
 | GET | `/info` | **done** |
 | 其他 | `/*` | NotFound |
 
-已知差异：配置写入使用 go-toml 重排，不保留原注释；写入后无 Python `config_manager.reload_config` 热重载，因此不返回 500“热重载失败”。
+已知差异：配置写入使用 go-toml 重排，不保留原注释。bot/model 写入与聊天流规则保存后同步 `InstanceHolder.ReloadFromDisk`，热重载失败时返回 500（对齐 Python）。
 
 ## `/api/webui/memory`（`routers/memory.py`，prefix `/memory`）
 

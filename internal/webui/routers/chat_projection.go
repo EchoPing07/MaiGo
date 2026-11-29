@@ -19,5 +19,7 @@ func (d Deps) chatDeps() chat.Deps {
 		InstanceDir:      d.InstanceDir,
 		RequireAuth:      d.requireAuth,
 		ValidateBody:     validateRequestBodyForRoute,
+		ReloadBotConfig:  d.ReloadBotConfig,
+		OnSessionDeleted: d.OnChatSessionDeleted,
 	}
 }

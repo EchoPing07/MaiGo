@@ -400,6 +400,7 @@ func (d Deps) handleChatDeleteSession(w http.ResponseWriter, r *http.Request) {
 		totalDeleted += deleted
 		items = append(items, map[string]any{"key": target.key, "label": target.label, "count": deleted})
 	}
+	d.releaseDeletedChatRuntime(r.Context(), record)
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"success": true, "session_id": record.SessionID, "deleted_total": totalDeleted,
 		"jargons": map[string]any{"deleted": jargonDeleted, "unlinked": jargonUnlinked, "removed_refs": jargonRemovedRefs},
@@ -412,6 +413,18 @@ func pointerString(value *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*value)
+}
+
+func (d Deps) releaseDeletedChatRuntime(ctx context.Context, record *chatsession.Record) {
+	if record == nil {
+		return
+	}
+	if d.OnSessionDeleted != nil {
+		d.OnSessionDeleted(ctx, record.SessionID)
+	}
+	if d.Agent != nil {
+		d.Agent.ReleaseDeletedChatSession(record)
+	}
 }
 
 func (d Deps) deleteOrUnlinkChatJargons(ctx context.Context, db *gorm.DB, sessionID string) (deleted, unlinked, removedRefs int) {

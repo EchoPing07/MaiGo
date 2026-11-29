@@ -92,6 +92,9 @@ func (d Deps) handleConfigBotUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "保存配置文件失败: " + err.Error()})
 		return
 	}
+	if !d.reloadBotConfigOrFail(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置已保存"})
 }
 
@@ -121,12 +124,18 @@ func (d Deps) handleConfigModelUpdate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "配置数据验证失败: " + err.Error()})
 			return
 		}
+		if !d.reloadModelConfigOrFail(w) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置已保存",
 			"catalog_revision": maibotcfg.CatalogRevision(catalogPath), "warnings": modelConfigWarnings(body)})
 		return
 	}
 	if err := writeTOMLDocument(path, body); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "保存配置文件失败: " + err.Error()})
+		return
+	}
+	if !d.reloadModelConfigOrFail(w) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置已保存", "warnings": modelConfigWarnings(body)})
@@ -201,6 +210,9 @@ func (d Deps) handleConfigBotRawUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "保存配置文件失败: " + err.Error()})
 		return
 	}
+	if !d.reloadBotConfigOrFail(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置已保存"})
 }
 
@@ -240,6 +252,9 @@ func (d Deps) handleConfigBotSectionUpdate(w http.ResponseWriter, r *http.Reques
 	}
 	if err := writeTOMLDocument(path, doc); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "更新配置节失败: " + err.Error()})
+		return
+	}
+	if !d.reloadBotConfigOrFail(w) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置节 '" + section + "' 已保存"})
@@ -309,11 +324,17 @@ func (d Deps) handleConfigModelSectionUpdate(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "配置数据验证失败: " + err.Error()})
 			return
 		}
+		if !d.reloadModelConfigOrFail(w) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置节 '" + section + "' 已保存", "warnings": modelConfigWarnings(doc)})
 		return
 	}
 	if err := writeTOMLDocument(path, doc); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "更新配置节失败: " + err.Error()})
+		return
+	}
+	if !d.reloadModelConfigOrFail(w) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "message": "配置节 '" + section + "' 已保存", "warnings": modelConfigWarnings(doc)})

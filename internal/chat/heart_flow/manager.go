@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -535,6 +536,18 @@ func (m *Manager) nextEvictableLocked(protected string) string {
 		return sessionID
 	}
 	return ""
+}
+
+// ReleaseSession 删除聊天流后移除心流缓存，对齐 heartflow_manager.heartflow_chat_list.pop。
+func (m *Manager) ReleaseSession(ctx context.Context, sessionID string) {
+	if m == nil {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	m.evictChat(ctx, sessionID, "session_deleted")
 }
 
 func (m *Manager) evictChat(ctx context.Context, sessionID, reason string) {

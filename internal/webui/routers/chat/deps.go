@@ -4,6 +4,7 @@
 package chat
 
 import (
+	"context"
 	"net/http"
 
 	auth "MaiGo/internal/webui/middleware"
@@ -35,4 +36,8 @@ type Deps struct {
 	AdapterPolicy func() (*platformio.AdapterPolicyManager, error)
 	// AdminAuth 认证管理器，供测试与中间件直接校验
 	AdminAuth *auth.Manager
+	// ReloadBotConfig 写入 bot_config 后热重载；为空则跳过（单测）
+	ReloadBotConfig func() error
+	// OnSessionDeleted 删除聊天流后清理运行期缓存；为空则仅走 Agent 侧
+	OnSessionDeleted func(ctx context.Context, sessionID string)
 }

@@ -54,6 +54,17 @@ func writeChatConfig(w http.ResponseWriter, path string, doc map[string]any) boo
 	return true
 }
 
+func (d Deps) reloadBotConfigAfterWrite(w http.ResponseWriter) bool {
+	if d.ReloadBotConfig == nil {
+		return true
+	}
+	if err := d.ReloadBotConfig(); err != nil {
+		writeChatFailure(w, http.StatusInternalServerError, "配置已写入，但热重载失败")
+		return false
+	}
+	return true
+}
+
 func normalizeChatTalkTime(value string) (string, error) {
 	normalized := strings.TrimSpace(value)
 	if normalized == "" || normalized == "*" {
@@ -193,7 +204,7 @@ func (d Deps) handleChatUpdateTalkFrequency(w http.ResponseWriter, r *http.Reque
 	_ = tablePath
 	groups := chatTalkRuleGroups(replyTiming)
 	if body.ActiveGroup != nil && chatConfigString(groups["active_group"]) != strings.TrimSpace(*body.ActiveGroup) {
-		writeChatFailure(w, http.StatusConflict, "当前发言频率规则组已切换，请刷新后重试")
+		writeChatFailure(w, http.StatusConflict, "当前查看频率规则组已切换，请刷新后重试")
 		return
 	}
 	activeGroup := chatActiveTalkGroup(groups)
@@ -242,6 +253,9 @@ func (d Deps) handleChatUpdateTalkFrequency(w http.ResponseWriter, r *http.Reque
 	if !writeChatConfig(w, path, doc) {
 		return
 	}
+	if !d.reloadBotConfigAfterWrite(w) {
+		return
+	}
 	d.writeChatSessionDetail(w, record)
 }
 
@@ -276,7 +290,7 @@ func (d Deps) handleChatDeleteTalkFrequency(w http.ResponseWriter, r *http.Reque
 	groups := chatTalkRuleGroups(replyTiming)
 	if activeGroup := strings.TrimSpace(r.URL.Query().Get("active_group")); activeGroup != "" &&
 		chatConfigString(groups["active_group"]) != activeGroup {
-		writeChatFailure(w, http.StatusConflict, "当前发言频率规则组已切换，请刷新后重试")
+		writeChatFailure(w, http.StatusConflict, "当前查看频率规则组已切换，请刷新后重试")
 		return
 	}
 	group := chatActiveTalkGroup(groups)
@@ -300,6 +314,9 @@ func (d Deps) handleChatDeleteTalkFrequency(w http.ResponseWriter, r *http.Reque
 	}
 	chatSetActiveTalkGroupRules(groups, rules)
 	if !writeChatConfig(w, path, doc) {
+		return
+	}
+	if !d.reloadBotConfigAfterWrite(w) {
 		return
 	}
 	d.writeChatSessionDetail(w, record)
@@ -353,6 +370,9 @@ func (d Deps) handleChatPrivateReplyPause(w http.ResponseWriter, r *http.Request
 	}
 	replyTiming["private_reply_pause_rules"] = rules
 	if !writeChatConfig(w, path, doc) {
+		return
+	}
+	if !d.reloadBotConfigAfterWrite(w) {
 		return
 	}
 	d.writeChatSessionDetail(w, record)
@@ -420,6 +440,9 @@ func (d Deps) handleChatUpdateLearning(w http.ResponseWriter, r *http.Request) {
 	}
 	configSection["learning_list"] = rules
 	if !writeChatConfig(w, path, doc) {
+		return
+	}
+	if !d.reloadBotConfigAfterWrite(w) {
 		return
 	}
 	d.writeChatSessionDetail(w, record)
@@ -502,6 +525,9 @@ func (d Deps) handleChatUpsertPrompt(w http.ResponseWriter, r *http.Request) {
 	if !writeChatConfig(w, path, doc) {
 		return
 	}
+	if !d.reloadBotConfigAfterWrite(w) {
+		return
+	}
 	d.writeChatSessionDetail(w, record)
 }
 
@@ -552,6 +578,9 @@ func (d Deps) handleChatDeletePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	replyStyle["chat_prompts"] = values
 	if !writeChatConfig(w, path, doc) {
+		return
+	}
+	if !d.reloadBotConfigAfterWrite(w) {
 		return
 	}
 	d.writeChatSessionDetail(w, record)

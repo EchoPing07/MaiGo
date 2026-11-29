@@ -267,6 +267,9 @@ func (d Deps) handleConfigModelVersionActivate(w http.ResponseWriter, r *http.Re
 		writeModelVersionError(w, err)
 		return
 	}
+	if !d.reloadModelConfigOrFail(w) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": info, "message": "模型配置副本已切换"})
 }
 
