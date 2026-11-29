@@ -108,6 +108,8 @@ type Deps struct {
 	ReloadModelConfig func() error
 	// OnChatSessionDeleted 删除聊天流后清理 message_receive 与心流缓存
 	OnChatSessionDeleted func(ctx context.Context, sessionID string)
+	// OnClearChatHistory 清空聊天历史前使心流短期上下文失效
+	OnClearChatHistory func(ctx context.Context, sessionID string)
 }
 
 // now 返回当前时刻，测试可注入固定时钟

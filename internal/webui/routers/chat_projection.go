@@ -21,5 +21,6 @@ func (d Deps) chatDeps() chat.Deps {
 		ValidateBody:     validateRequestBodyForRoute,
 		ReloadBotConfig:  d.ReloadBotConfig,
 		OnSessionDeleted: d.OnChatSessionDeleted,
+		OnClearHistory:   d.OnClearChatHistory,
 	}
 }

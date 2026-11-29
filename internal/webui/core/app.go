@@ -74,6 +74,7 @@ type App struct {
 	reloadBotConfig        func() error
 	reloadModelConfig      func() error
 	onChatSessionDeleted   func(context.Context, string)
+	onClearChatHistory     func(context.Context, string)
 }
 
 func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.Agent, models *modelprofiles.Store, mcpServers *mcp.Store, files *filesvc.Service, newsSvc *news.Service, htmlRenderSvc *htmlrender.Service, chatHub *internalchat.Hub, pluginHost *pluginruntime.Host, acpAgent webuiapi.AgentControlService, desktopPet webuiapi.DesktopPetControl, desktopPetChat func(context.Context, string) (string, error), botAccounts *botservices.BotAccountService, botOnline func(platform, accountID string) bool, botAccountPairs func(context.Context) ([][2]string, error), platformAdapters webuiapi.PlatformAdapterSource, avatar *platformio.AvatarService, executionSettings *execution.Controller) *App {
@@ -161,10 +162,11 @@ func (a *App) sessionTaskSubmitterSnapshot() func(context.Context, string, func(
 	return submitter
 }
 
-// SetConfigRuntimeHooks 注入配置热重载与聊天流删除后的运行期清理。
+// SetConfigRuntimeHooks 注入配置热重载与聊天运行期清理钩子。
 func (a *App) SetConfigRuntimeHooks(
 	reloadBot, reloadModel func() error,
 	onChatSessionDeleted func(context.Context, string),
+	onClearChatHistory func(context.Context, string),
 ) {
 	if a == nil {
 		return
@@ -173,6 +175,7 @@ func (a *App) SetConfigRuntimeHooks(
 	a.reloadBotConfig = reloadBot
 	a.reloadModelConfig = reloadModel
 	a.onChatSessionDeleted = onChatSessionDeleted
+	a.onClearChatHistory = onClearChatHistory
 	a.configHooksMu.Unlock()
 }
 
@@ -202,6 +205,16 @@ func (a *App) onChatSessionDeletedHook() func(context.Context, string) {
 	}
 	a.configHooksMu.RLock()
 	hook := a.onChatSessionDeleted
+	a.configHooksMu.RUnlock()
+	return hook
+}
+
+func (a *App) onClearChatHistoryHook() func(context.Context, string) {
+	if a == nil {
+		return nil
+	}
+	a.configHooksMu.RLock()
+	hook := a.onClearChatHistory
 	a.configHooksMu.RUnlock()
 	return hook
 }
@@ -288,6 +301,7 @@ func (a *App) routes() http.Handler {
 		ReloadBotConfig:       a.reloadBotConfigHook(),
 		ReloadModelConfig:     a.reloadModelConfigHook(),
 		OnChatSessionDeleted:  a.onChatSessionDeletedHook(),
+		OnClearChatHistory:    a.onClearChatHistoryHook(),
 	})
 
 	if dashboardMounted {

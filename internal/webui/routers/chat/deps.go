@@ -40,4 +40,6 @@ type Deps struct {
 	ReloadBotConfig func() error
 	// OnSessionDeleted 删除聊天流后清理运行期缓存；为空则仅走 Agent 侧
 	OnSessionDeleted func(ctx context.Context, sessionID string)
+	// OnClearHistory 清空历史前使心流短期上下文失效；对齐 heartflow_manager.clear_chat_history_context
+	OnClearHistory func(ctx context.Context, sessionID string)
 }

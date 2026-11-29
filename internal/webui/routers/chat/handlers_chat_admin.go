@@ -59,6 +59,11 @@ func (d Deps) handleChatClearHistory(w http.ResponseWriter, r *http.Request) {
 			sessionIDs = append(sessionIDs, record.SessionID)
 		}
 	}
+	if d.OnClearHistory != nil {
+		for _, sessionID := range sessionIDs {
+			d.OnClearHistory(r.Context(), sessionID)
+		}
+	}
 	var deleted int64
 	if len(sessionIDs) > 0 {
 		result := d.Memory.GetDB().WithContext(r.Context()).Where("session_id IN ?", sessionIDs).Delete(&memory.MessageLog{})

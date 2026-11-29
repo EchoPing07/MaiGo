@@ -1951,6 +1951,11 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 				chatPipeline.manager.ReleaseSession(ctx, sessionID)
 			}
 		},
+		func(ctx context.Context, sessionID string) {
+			if chatPipeline != nil && chatPipeline.manager != nil {
+				_, _ = chatPipeline.manager.ClearChatHistoryContext(ctx, sessionID)
+			}
+		},
 	)
 	app.SetEnforcePublicOutboundProvider(func() bool {
 		if instHolder == nil || instHolder.Config() == nil {

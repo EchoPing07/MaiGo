@@ -494,10 +494,10 @@ func (d Deps) handleSystemCacheImageDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	imageType, _ := cacheImageRecordType(request.Target)
-	removedRecords, _ := d.deleteImageRecordsForFile(r.Context(), paths.Root, imageType, file)
+	deleted, _ := d.deleteImageRecordsForFile(r.Context(), paths.Root, imageType, file)
 	invalidateLocalCacheStatsCache()
 	writeJSON(w, http.StatusOK, withRemovedRecords(
-		cacheCleanupResult(request.Target, label+"缓存文件已删除", 1, info.Size()), removedRecords))
+		cacheCleanupResult(request.Target, label+"缓存文件已删除", 1+deleted.thumbnailFiles, info.Size()+deleted.thumbnailBytes), deleted.removedRecords))
 }
 
 func deleteCacheImageItems(root string, items []cacheImageItem) (int, int64) {

@@ -3,10 +3,17 @@ package webuiapi
 import (
 	"context"
 	"os"
+	"strings"
 
 	"MaiGo/internal/chat/image_system"
 	emojisystem "MaiGo/internal/emoji_system"
 )
+
+type imageRecordDeleteResult struct {
+	removedRecords int
+	thumbnailFiles int
+	thumbnailBytes int64
+}
 
 func cacheImageRecordType(target string) (string, bool) {
 	switch target {
@@ -41,25 +48,63 @@ func (d Deps) deleteImageRecordsByType(ctx context.Context, imageType string) (i
 	return int(result.RowsAffected), nil
 }
 
-func (d Deps) deleteImageRecordsForFile(ctx context.Context, root, imageType, filePath string) (int, error) {
+func (d Deps) deleteImageRecordsForFile(ctx context.Context, root, imageType, filePath string) (imageRecordDeleteResult, error) {
+	out := imageRecordDeleteResult{}
 	if d.Memory == nil {
-		return 0, nil
+		return out, nil
 	}
 	paths := []string{filePath}
 	if stored, err := imagesystem.SerializeStoredImagePath(root, filePath); err == nil {
 		paths = append(paths, stored)
 	}
 	db := d.Memory.GetDB().WithContext(ctx)
-	result := db.Where("image_type = ? AND full_path IN ?", imageType, paths).Delete(&imagesystem.ImageRecord{})
-	if result.Error != nil {
-		return 0, result.Error
+	var rows []imagesystem.ImageRecord
+	if err := db.Where("image_type = ? AND full_path IN ?", imageType, paths).Find(&rows).Error; err != nil {
+		return out, err
 	}
-	if imageType == imagesystem.ImageTypeEmoji && result.RowsAffected > 0 {
+	if len(rows) == 0 {
+		return out, nil
+	}
+	ids := make([]uint, 0, len(rows))
+	hashes := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+		if hash := strings.TrimSpace(row.ImageHash); hash != "" {
+			hashes = append(hashes, hash)
+		}
+	}
+	result := db.Where("id IN ?", ids).Delete(&imagesystem.ImageRecord{})
+	if result.Error != nil {
+		return out, result.Error
+	}
+	out.removedRecords = int(result.RowsAffected)
+	if imageType == imagesystem.ImageTypeEmoji && out.removedRecords > 0 {
+		out.thumbnailFiles, out.thumbnailBytes = deleteEmojiThumbnailFiles(hashes)
 		if reg := emojisystem.DefaultRegistry(); reg != nil {
 			_ = reg.Reload(ctx)
 		}
 	}
-	return int(result.RowsAffected), nil
+	return out, nil
+}
+
+func deleteEmojiThumbnailFiles(hashes []string) (files int, bytes int64) {
+	for _, hash := range hashes {
+		hash = strings.TrimSpace(hash)
+		if hash == "" {
+			continue
+		}
+		path := emojisystem.ThumbnailCachePath(hash)
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			continue
+		}
+		files++
+		bytes += info.Size()
+	}
+	return files, bytes
 }
 
 func deleteCacheImageItemsWithRecords(
@@ -76,9 +121,11 @@ func deleteCacheImageItemsWithRecords(
 		}
 		removedFiles++
 		removedBytes += info.Size()
-		records, err := d.deleteImageRecordsForFile(ctx, root, imageType, item.FullPath)
+		deleted, err := d.deleteImageRecordsForFile(ctx, root, imageType, item.FullPath)
 		if err == nil {
-			removedRecords += records
+			removedRecords += deleted.removedRecords
+			removedFiles += deleted.thumbnailFiles
+			removedBytes += deleted.thumbnailBytes
 		}
 	}
 	return removedFiles, removedBytes, removedRecords

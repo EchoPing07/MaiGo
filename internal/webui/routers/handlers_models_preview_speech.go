@@ -2,6 +2,7 @@ package webuiapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -75,7 +76,28 @@ func (d Deps) handleModelsPreviewSpeech(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 	audio, err := synth.SynthesizeSpeech(runCtx, "你好，我是麦麦，很高兴和你聊天。", strings.TrimSpace(request.VoiceID))
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSON(w, http.StatusGatewayTimeout, map[string]any{"detail": "语音试听请求超时"})
+			return
+		}
+		var parseErr *model_client.ParseError
+		if errors.As(err, &parseErr) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"detail": "插件语音合成失败，请查看插件日志"})
+			return
+		}
+		var statusErr *model_client.HTTPStatusError
+		if errors.As(err, &statusErr) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"detail": fmt.Sprintf("语音厂商返回 HTTP %d，请检查账号、模型及音色权限", statusErr.StatusCode),
+			})
+			return
+		}
+		var netErr *model_client.NetworkError
+		if errors.As(err, &netErr) {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"detail": "无法连接语音厂商"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
