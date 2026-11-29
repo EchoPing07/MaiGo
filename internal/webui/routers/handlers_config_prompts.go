@@ -111,6 +111,7 @@ func (d Deps) handleConfigPromptDefaultUpdate(w http.ResponseWriter, r *http.Req
 		writeAPIError(w, http.StatusInternalServerError, "保存默认 Prompt 文件失败: "+err.Error())
 		return
 	}
+	d.invalidatePromptCache()
 	payload.defaultText = content
 	payload.effective = content
 	payload.customized = false
@@ -476,6 +477,7 @@ func (d Deps) handleConfigPromptVersionActivate(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
+	d.invalidatePromptCache()
 	payload.effective = content
 	payload.customized = true
 	response, err := d.promptFileResponse(payload, "")
@@ -559,6 +561,7 @@ func (d Deps) handleConfigPromptVersionDelete(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	d.invalidatePromptCache()
 	refreshed, status, err := d.loadPromptFile(language, filename)
 	if err != nil {
 		writeJSON(w, status, map[string]any{"detail": err.Error()})
@@ -606,6 +609,7 @@ func (d Deps) handleConfigPromptUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "保存 Prompt 文件失败: " + err.Error()})
 		return
 	}
+	d.invalidatePromptCache()
 	payload.effective = request.Content
 	payload.customized = true
 	response, err := d.promptFileResponse(payload, "")
@@ -633,6 +637,7 @@ func (d Deps) handleConfigPromptReset(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "恢复 Prompt 默认模板失败: " + err.Error()})
 			return
 		}
+		d.invalidatePromptCache()
 	}
 	payload.effective = payload.defaultText
 	payload.customized = false

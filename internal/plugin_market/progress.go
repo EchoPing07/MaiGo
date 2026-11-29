@@ -56,6 +56,11 @@ func (s *Service) reportProgressError(operation, pluginID, message, detail strin
 }
 
 // reportSuccess 对齐安装成功时的 success 进度
+// ReportOperationCancelled 对齐 management.update_plugin 断开连接时的 error 进度
+func (s *Service) ReportOperationCancelled(operation, pluginID string) {
+	s.reportProgressError(operation, pluginID, "更新已取消", "更新已取消")
+}
+
 func (s *Service) reportSuccess(operation, pluginID string, message string) {
 	update := ProgressUpdate{
 		Operation: operation,

@@ -57,6 +57,11 @@ func (d Deps) customPromptsRoot() (string, bool) {
 	return filepath.Join(filepath.Clean(dir), "data", "custom_prompts"), true
 }
 
+// invalidatePromptCache 对齐 config.clear_prompt_cache，WebUI 写入后立即刷新运行时模板层
+func (d Deps) invalidatePromptCache() {
+	prompt.ClearPromptCache()
+}
+
 // promptFileEntry 描述 locale 目录内的一个内置模板文件
 type promptFileEntry struct {
 	Path     string // 相对资源根，形如 zh-CN/main/x.prompt

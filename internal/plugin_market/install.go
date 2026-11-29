@@ -198,7 +198,11 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 
 	failure := replaceAndReload()
 	if len(stopped) > 0 {
-		s.reportStep(operation, pluginID, 98, "正在加载新版本插件...")
+		resumeMessage := "正在加载新版本插件..."
+		if !swapped {
+			resumeMessage = "正在恢复原版本插件运行..."
+		}
+		s.reportStep(operation, pluginID, 98, resumeMessage)
 		resumeError := s.resumeRuntime(commitCtx, stopped)
 		if failure == nil && resumeError != nil {
 			failure = resumeError

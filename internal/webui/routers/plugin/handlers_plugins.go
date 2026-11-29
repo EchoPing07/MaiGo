@@ -267,7 +267,8 @@ func (d Deps) handlePluginMarketplaceUpdate(w http.ResponseWriter, r *http.Reque
 		Version:        body.Version,
 	})
 	if err != nil {
-		if errors.Is(r.Context().Err(), context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
+			service.ReportOperationCancelled("update", pluginID)
 			httputil.WriteJSON(w, 499, map[string]any{"detail": "更新已取消"})
 			return
 		}

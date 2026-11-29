@@ -555,6 +555,12 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		if instWatchCtx != nil {
 			prompt.StartCustomOverlayWatcher(instWatchCtx, customRoot, promptMgr, prompt.OverlayWatcherOptions{})
 		}
+		prompt.RegisterCacheInvalidator(func() {
+			if err := promptMgr.LoadFromDir(customRoot); err != nil {
+				zap.L().Warn("custom_prompts 写入后即时刷新失败",
+					zap.String("custom_prompts_dir", customRoot), zap.Error(err))
+			}
+		})
 	}
 	newsSvc := news.NewService(news.LoadConfigFromEnv())
 	zap.L().Info("首页资讯服务已就绪", zap.Any("status", newsSvc.Status()))
