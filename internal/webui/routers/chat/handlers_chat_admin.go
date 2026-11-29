@@ -237,8 +237,12 @@ func (d Deps) handleChatInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	activeSessions := 0
+	if d.ChatHub != nil {
+		activeSessions = d.ChatHub.Online()
+	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"bot_name": botName, "bot_qq": botQQ, "platform": internalchat.Platform, "active_sessions": 0,
+		"bot_name": botName, "bot_qq": botQQ, "platform": internalchat.Platform, "active_sessions": activeSessions,
 	})
 }
 

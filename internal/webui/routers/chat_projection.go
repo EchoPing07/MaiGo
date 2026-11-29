@@ -17,6 +17,7 @@ func (d Deps) chatDeps() chat.Deps {
 		Agent:            d.Agent,
 		PlatformAdapters: d.PlatformAdapters,
 		InstanceDir:      d.InstanceDir,
+		ChatHub:          d.ChatHub,
 		RequireAuth:      d.requireAuth,
 		ValidateBody:     validateRequestBodyForRoute,
 		ReloadBotConfig:  d.ReloadBotConfig,

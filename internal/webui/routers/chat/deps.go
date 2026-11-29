@@ -1,4 +1,4 @@
-// Package chat 提供 WebUI 的本地聊天路由（/api/chat 系列）。
+﻿// Package chat 提供 WebUI 的本地聊天路由（/api/chat 系列）。
 //
 // 对齐 MaiBot src/webui/routers/chat/。
 package chat
@@ -11,6 +11,7 @@ import (
 
 	memory "MaiGo/internal/common/database"
 	maisaruntime "MaiGo/internal/maisaka/runtime"
+	"MaiGo/internal/core/internal_chat"
 	"MaiGo/internal/platform_io"
 )
 
@@ -27,6 +28,8 @@ type Deps struct {
 	Agent            *maisaruntime.Agent
 	PlatformAdapters PlatformAdapterSource
 	InstanceDir      string
+	// ChatHub 内聊连接中心；用于 GET /api/chat/info 的 active_sessions
+	ChatHub *internalchat.Hub
 
 	// RequireAuth 认证校验；由父包注入
 	RequireAuth func(w http.ResponseWriter, r *http.Request) bool
