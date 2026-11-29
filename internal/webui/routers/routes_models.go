@@ -11,4 +11,5 @@ func mountModelsRoutes(mr chi.Router, d Deps) {
 	mr.Post("/test-connection-by-name", d.handleModelsTestConnectionByName)
 	mr.Post("/test-model", d.handleModelsTestModel)
 	mr.Post("/preview-speech", d.handleModelsPreviewSpeech)
+	mr.Post("/probe-thinking", d.handleModelsProbeThinking)
 }

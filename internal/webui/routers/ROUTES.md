@@ -356,7 +356,7 @@ MaiBot Dashboard 市场列表为 **`GET /api/webui/plugins/marketplace`**（非 
 | --- | --- |
 | `/learning/text` | `routers/text_learning.py` — **done**（`/prepare` `/extract`，见 `text_learning_ext.go`） |
 | `/files` | `routers/files.py` — **done**，由 `internal/files` 在 `App.routes` 挂载 `/api/webui/files`（列表/chats/usage/upload/chat-upload/download/send/text/delete）及 `/api/files` 传输下载 |
-| `/models` | `routers/model.py` — **done**（`POST /test-model` 真实调用 chat/embedding/image_embedding；replyer 文本与工具调用分支） |
+| `/models` | `routers/model.py` — **done**（`POST /test-model`、`POST /probe-thinking`、`POST /preview-speech` 等；probe-thinking 见 `services/thinking_probe`） |
 | `/news` | `routers/news.py` — **done**（`GET ""` 需鉴权；`GET /status` 运维快照） |
 | `/html-render/status` | （Go 扩展）HTML 渲染侧车状态 — **done**（`sidecar_http`；渲染委托 Python 原版 Playwright 侧车，未配置时返回真实错误） |
 | `/go` | （Go 平台专属）`GET /go`、`GET /go/` 输出榫卯设置页。`/api/webui/go/*` 需鉴权：`GET /settings` 返回已发布的模式、各引擎的 `enabled` / `active` 及 `session_scheduler` 快照；`POST /settings`、`POST /toggle/{feature_key}`、`POST /mode`、`POST /reset` 持久化并热切换，无需重启。未接入的引擎不能新开启，切换冲突返回 409，排空超时返回 503。`POST /restart` 单独执行重启。宿主代理到当前选中的 Bot |

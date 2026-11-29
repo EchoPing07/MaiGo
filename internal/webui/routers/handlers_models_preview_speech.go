@@ -58,8 +58,7 @@ func (d Deps) handleModelsPreviewSpeech(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusNotFound, map[string]any{"detail": "找不到所选提供商"})
 			return
 		}
-		encoded, _ := sonic.MarshalString(raw)
-		_ = sonic.UnmarshalString(encoded, &provider)
+		provider = catalogAPIProviderFromMap(raw)
 	}
 	cfg := model_client.ModelConfig{
 		ClientType: strings.TrimSpace(provider.ClientType),

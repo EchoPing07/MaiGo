@@ -36,3 +36,9 @@ const (
 func NewOpenAIResponsesClient(cfg ModelConfig) (model.AgenticModel, error) {
 	return newOpenAIResponsesClient(cfg)
 }
+
+// SplitChatCompletionsExtraParams 对齐 split_openai_request_overrides（headers/query/body）
+func SplitChatCompletionsExtraParams(extraParams map[string]any) (headers, query map[string]string, body map[string]any) {
+	overrides := splitChatCompletionsOverrides(extraParams)
+	return overrides.headers, overrides.query, overrides.body
+}
