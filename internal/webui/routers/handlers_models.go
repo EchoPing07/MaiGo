@@ -528,6 +528,31 @@ func (d Deps) handleModelsTestConnectionByName(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "提供商配置缺少 base_url"})
 		return
 	}
+	normalized, err := d.validateFetchURL(baseURL, true)
+	if err == nil && strings.EqualFold(normalized, "https://openzako.ai/v1") {
+		file, ok := d.modelConfigFileMerged()
+		if !ok {
+			writeInstanceDirMissing(w, r.URL.Path)
+			return
+		}
+		modelName, status, detail := selectReplyerTestModelName(file.Models, providerName)
+		if status != 0 {
+			writeJSON(w, status, map[string]any{"detail": detail})
+			return
+		}
+		testResult, testStatus, testDetail := d.modelTestResponseByName(r.Context(), modelName)
+		if testStatus != 0 {
+			writeJSON(w, testStatus, map[string]any{"detail": testDetail})
+			return
+		}
+		writeJSON(w, http.StatusOK, providerConnectionResult{
+			NetworkOK:   testResult.Success,
+			APIKeyValid: &testResult.Success,
+			LatencyMS:   testResult.LatencyMS,
+			Error:       testResult.Error,
+		})
+		return
+	}
 	apiKey, _ := provider["api_key"].(string)
 	clientType, _ := provider["client_type"].(string)
 	result := d.testProviderConnection(r.Context(), baseURL, apiKey, defaultString(clientType, "openai"), true)

@@ -74,36 +74,68 @@ func (d Deps) handleModelsTestModel(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, "model_name 不能为空")
 		return
 	}
-	// 宿主模式的供应商与模型定义在共享目录，必须叠加后才能找到模型
-	file, ok := d.modelConfigFileMerged()
-	if !ok {
-		writeInstanceDirMissing(w, r.URL.Path)
+	response, status, detail := d.modelTestResponseByName(r.Context(), modelName)
+	if status != 0 {
+		writeJSON(w, status, map[string]any{"detail": detail})
 		return
 	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// modelTestResponseByName 按 model_config 中的名称执行单模型测试
+func (d Deps) modelTestResponseByName(ctx context.Context, modelName string) (modelTestResponse, int, string) {
+	file, ok := d.modelConfigFileMerged()
+	if !ok {
+		return modelTestResponse{}, http.StatusServiceUnavailable, "实例目录未配置"
+	}
 	if _, exists := findModelInfoByName(file.Models, modelName); !exists {
-		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "未找到模型: " + modelName})
-		return
+		return modelTestResponse{}, http.StatusNotFound, "未找到模型: " + modelName
 	}
 	cfg, err := llm.ModelConfigFromMaiBotFile(file, modelName)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
-		return
+		return modelTestResponse{}, http.StatusBadRequest, err.Error()
 	}
 	started := time.Now()
 	switch cfg.ModelType {
 	case "embedding":
-		writeJSON(w, http.StatusOK, testTextEmbeddingModel(r.Context(), cfg, modelName, started))
+		return testTextEmbeddingModel(ctx, cfg, modelName, started), 0, ""
 	case "image_embedding":
-		writeJSON(w, http.StatusOK, testImageEmbeddingModel(r.Context(), cfg, modelName, started))
+		return testImageEmbeddingModel(ctx, cfg, modelName, started), 0, ""
 	case "tts":
-		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请在模型编辑卡片中试听音色"})
+		return modelTestResponse{}, http.StatusBadRequest, "请在模型编辑卡片中试听音色"
 	case "asr":
-		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请在语音识别任务中选用该服务并发送语音消息验证转写"})
+		return modelTestResponse{}, http.StatusBadRequest, "请在语音识别任务中选用该服务并发送语音消息验证转写"
 	case "llm":
-		writeJSON(w, http.StatusOK, testChatModel(r.Context(), cfg, modelName, modelIdentifierByName(file.Models, modelName), started))
+		return testChatModel(ctx, cfg, modelName, modelIdentifierByName(file.Models, modelName), started), 0, ""
 	default:
-		writeInternalError(w, fmt.Errorf("模型 %s 的 model_type 无效: %s", modelName, cfg.ModelType))
+		return modelTestResponse{}, http.StatusInternalServerError,
+			fmt.Sprintf("模型 %s 的 model_type 无效: %s", modelName, cfg.ModelType)
 	}
+}
+
+func selectReplyerTestModelName(models []maibotcfg.ModelInfo, providerName string) (string, int, string) {
+	var candidates []maibotcfg.ModelInfo
+	for _, item := range models {
+		if strings.TrimSpace(item.ApiProvider) != providerName {
+			continue
+		}
+		if strings.TrimSpace(item.ModelType) != "llm" {
+			continue
+		}
+		if !isReplyerTestModel(item.ModelIdentifier) {
+			continue
+		}
+		candidates = append(candidates, item)
+	}
+	if len(candidates) == 0 {
+		return "", http.StatusBadRequest, "请先为麦麦特调回复添加一个回复模型"
+	}
+	for _, item := range candidates {
+		if strings.TrimSpace(item.ModelIdentifier) == "mai_replier" {
+			return item.Name, 0, ""
+		}
+	}
+	return candidates[0].Name, 0, ""
 }
 
 func findModelInfoByName(models []maibotcfg.ModelInfo, name string) (maibotcfg.ModelInfo, bool) {

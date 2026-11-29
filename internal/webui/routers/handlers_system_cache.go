@@ -493,8 +493,11 @@ func (d Deps) handleSystemCacheImageDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "删除本地缓存图片失败: " + err.Error()})
 		return
 	}
+	imageType, _ := cacheImageRecordType(request.Target)
+	removedRecords, _ := d.deleteImageRecordsForFile(r.Context(), paths.Root, imageType, file)
 	invalidateLocalCacheStatsCache()
-	writeJSON(w, http.StatusOK, cacheCleanupResult(request.Target, label+"缓存文件已删除", 1, info.Size()))
+	writeJSON(w, http.StatusOK, withRemovedRecords(
+		cacheCleanupResult(request.Target, label+"缓存文件已删除", 1, info.Size()), removedRecords))
 }
 
 func deleteCacheImageItems(root string, items []cacheImageItem) (int, int64) {
@@ -571,9 +574,11 @@ func (d Deps) handleSystemCacheImagesBulkDelete(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "mode 必须是 date_range 或 older_than_recent_days"})
 		return
 	}
-	removedFiles, removedBytes := deleteCacheImageItems(root, items)
+	imageType, _ := cacheImageRecordType(request.Target)
+	removedFiles, removedBytes, removedRecords := deleteCacheImageItemsWithRecords(r.Context(), d, paths.Root, imageType, items)
 	invalidateLocalCacheStatsCache()
-	writeJSON(w, http.StatusOK, cacheCleanupResult(request.Target, message, removedFiles, removedBytes))
+	writeJSON(w, http.StatusOK, withRemovedRecords(
+		cacheCleanupResult(request.Target, message, removedFiles, removedBytes), removedRecords))
 }
 
 func (d Deps) handleSystemLogDirectories(w http.ResponseWriter, r *http.Request) {
@@ -646,13 +651,25 @@ func (d Deps) handleSystemCacheCleanup(w http.ResponseWriter, r *http.Request) {
 	switch request.Target {
 	case "images":
 		removedFiles, removedBytes := removeDirectoryContents(paths.Images)
+		removedRecords, err := d.deleteImageRecordsByType(r.Context(), imagesystem.ImageTypeImage)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "清理本地缓存失败: " + err.Error()})
+			return
+		}
 		invalidateLocalCacheStatsCache()
-		writeJSON(w, http.StatusOK, cacheCleanupResult("images", "图片缓存已清理", removedFiles, removedBytes))
+		writeJSON(w, http.StatusOK, withRemovedRecords(
+			cacheCleanupResult("images", "图片缓存已清理", removedFiles, removedBytes), removedRecords))
 	case "emoji":
 		emojiFiles, emojiBytes := removeDirectoryContents(paths.Emoji)
 		thumbnailFiles, thumbnailBytes := removeDirectoryContents(paths.Thumbnails)
+		removedRecords, err := d.deleteImageRecordsByType(r.Context(), imagesystem.ImageTypeEmoji)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "清理本地缓存失败: " + err.Error()})
+			return
+		}
 		invalidateLocalCacheStatsCache()
-		writeJSON(w, http.StatusOK, cacheCleanupResult("emoji", "表情包缓存已清理", emojiFiles+thumbnailFiles, emojiBytes+thumbnailBytes))
+		writeJSON(w, http.StatusOK, withRemovedRecords(
+			cacheCleanupResult("emoji", "表情包缓存已清理", emojiFiles+thumbnailFiles, emojiBytes+thumbnailBytes), removedRecords))
 	case "log_files":
 		removedFiles, removedBytes := removeDirectoryContents(paths.Logs)
 		invalidateLocalCacheStatsCache()
