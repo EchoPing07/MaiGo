@@ -14,6 +14,8 @@ import (
 
 	"github.com/bytedance/sonic"
 	"go.uber.org/zap"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // UpdateRequest 对齐 routers/plugin/schemas.UpdatePluginRequest
@@ -199,6 +201,16 @@ func (s *Service) updateNonGitPlugin(ctx context.Context, pluginID, pluginPath, 
 	if err := restoreKnownUserFiles(pluginPath, candidatePath); err != nil {
 		return nil, err
 	}
+	native := artifact.HasNativeEntrypoint(candidatePath)
+	wasNative := artifact.HasNativeEntrypoint(pluginPath)
+	if wasNative && !native {
+		return nil, badRequestError("新版本缺少当前平台的 Go 插件产物")
+	}
+	if native {
+		if err := s.prepareGoPlugin(ctx, candidatePath); err != nil {
+			return nil, err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(backupPath), 0o755); err != nil {
 		return nil, err
 	}
@@ -208,6 +220,17 @@ func (s *Service) updateNonGitPlugin(ctx context.Context, pluginID, pluginPath, 
 	oldMoved = true
 	if err := os.Rename(candidatePath, pluginPath); err != nil {
 		return nil, fmt.Errorf("更新插件失败: %w", err)
+	}
+	if native {
+		s.reportStep("update", pluginID, 98, "正在加载新版本插件...")
+		commitCtx := context.WithoutCancel(ctx)
+		if err := s.activateRuntime(commitCtx, oldManifestID); err != nil {
+			restoreErr := restorePluginDirectory(pluginPath, candidatePath, backupPath)
+			if wasNative {
+				restoreErr = s.restoreGoPluginRuntime(commitCtx, oldManifestID, restoreErr)
+			}
+			return nil, nativeActivationFailure(err, restoreErr)
+		}
 	}
 
 	newVersion := manifestVersionText(newManifest)
@@ -384,6 +407,7 @@ func (s *Service) applyPluginCode(ctx context.Context, repositoryPath, target st
 		}
 	}
 	backup := filepath.Join(filepath.Dir(repositoryPath), ".update_backups", filepath.Base(repositoryPath)+"."+randomHex(16))
+	wasNative := artifact.HasNativeEntrypoint(repositoryPath)
 	if err := backupCode(applyCtx, repositoryPath, backup, selected); err != nil {
 		return pullOutcome{Error: err.Error(), StatusCode: http.StatusInternalServerError}
 	}
@@ -392,6 +416,22 @@ func (s *Service) applyPluginCode(ctx context.Context, repositoryPath, target st
 			zap.L().Error("恢复插件代码备份失败", zap.String("path", repositoryPath), zap.Error(restoreErr))
 		}
 		return pullOutcome{Error: err.Error(), StatusCode: http.StatusInternalServerError}
+	}
+	if native := artifact.HasNativeEntrypoint(repositoryPath); wasNative || native {
+		var err error
+		if !native {
+			err = badRequestError("新版本缺少当前平台的 Go 插件产物")
+		} else if err = s.prepareGoPlugin(applyCtx, repositoryPath); err == nil {
+			err = s.activateRuntime(applyCtx, safeString(manifest["id"]))
+		}
+		if err != nil {
+			restoreErr := restoreCode(applyCtx, repositoryPath, backup)
+			if wasNative {
+				restoreErr = s.restoreGoPluginRuntime(applyCtx, safeString(installed["id"]), restoreErr)
+			}
+			failure := nativeActivationFailure(err, restoreErr)
+			return pullOutcome{Error: failure.Message, StatusCode: failure.StatusCode}
+		}
 	}
 	return pullOutcome{Success: true, BackupPath: backup}
 }

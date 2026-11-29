@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // 插件源码监听默认参数，对齐 Python integration.py:1866-1872 的 FileWatcher 配置
@@ -135,6 +137,9 @@ func snapshotPluginSources(pluginDirs []string) map[string]pluginSourceSnapshot 
 				continue
 			}
 			pluginPath := filepath.Join(root, entry.Name())
+			if artifact.HasNativeEntrypoint(pluginPath) {
+				continue
+			}
 			_ = filepath.WalkDir(pluginPath, func(path string, d os.DirEntry, walkErr error) error {
 				if walkErr != nil {
 					return nil

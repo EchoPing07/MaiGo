@@ -55,19 +55,27 @@ type RunnerHealth struct {
 	UptimeMS      int64    `json:"uptime_ms"`
 }
 
-// InvokePlugin 调用 Runner 内的插件组件（plugin.invoke_api / invoke_message_gateway 等）
+// InvokePlugin 调用插件注册的组件。
 func (h *Host) InvokePlugin(ctx context.Context, method, pluginID, componentName string, args map[string]any, timeoutMS int64) (protocol.Envelope, error) {
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return protocol.Envelope{}, fmt.Errorf("Runner 未连接")
-	}
 	if args == nil {
 		args = map[string]any{}
 	}
-	return rpc.SendRequest(ctx, method, strings.TrimSpace(pluginID), map[string]any{
+	return h.sendPluginRequest(ctx, method, pluginID, map[string]any{
 		"component_name": strings.TrimSpace(componentName),
 		"args":           args,
 	}, timeoutMS)
+}
+
+func (h *Host) sendPluginRequest(ctx context.Context, method, pluginID string, payload map[string]any, timeoutMS int64) (protocol.Envelope, error) {
+	id := strings.TrimSpace(pluginID)
+	if h.goPluginInstance(id) != nil {
+		return h.invokeGoPlugin(ctx, method, id, payload, timeoutMS)
+	}
+	rpc := h.activeRPCServer()
+	if rpc == nil {
+		return protocol.Envelope{}, fmt.Errorf("插件 %s 运行时未连接", id)
+	}
+	return rpc.SendRequest(ctx, method, id, payload, timeoutMS)
 }
 
 // InvokeAPI 调用插件声明的 API 方法；优先走 APIEntry.localHandler 本地短路
@@ -114,14 +122,10 @@ func (h *Host) InvokeMessageGateway(ctx context.Context, pluginID, componentName
 
 // InvokeLLMProvider 调用插件声明的 LLM Provider
 func (h *Host) InvokeLLMProvider(ctx context.Context, pluginID, clientType, operation string, request map[string]any, timeoutMS int64) (protocol.Envelope, error) {
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return protocol.Envelope{}, fmt.Errorf("Runner 未连接")
-	}
 	if request == nil {
 		request = map[string]any{}
 	}
-	return rpc.SendRequest(ctx, methodPluginInvokeLLMProvider, strings.TrimSpace(pluginID), map[string]any{
+	return h.sendPluginRequest(ctx, methodPluginInvokeLLMProvider, pluginID, map[string]any{
 		"client_type": strings.TrimSpace(clientType),
 		"operation":   strings.TrimSpace(operation),
 		"request":     request,
@@ -130,8 +134,23 @@ func (h *Host) InvokeLLMProvider(ctx context.Context, pluginID, clientType, oper
 
 // ReloadPlugin 按插件 ID 触发精确重载，对齐 supervisor.reload_plugin
 func (h *Host) ReloadPlugin(ctx context.Context, pluginID, reason string, externalAvailablePlugins map[string]string) (ReloadPluginResult, error) {
+	pluginID = strings.TrimSpace(pluginID)
 	if strings.TrimSpace(pluginID) == chinesetypo.PluginID {
 		return h.reloadBuiltinTypo()
+	}
+	if h.ManagesGoPlugin(pluginID) {
+		status, err := h.applyGoPlugin(ctx, pluginID, true)
+		h.rememberGoPluginStatus(pluginID, status, err)
+		result := ReloadPluginResult{Success: err == nil, RequestedPluginID: pluginID, FailedPlugins: map[string]string{}}
+		if err == nil {
+			if status == "inactive" {
+				result.InactivePlugins = []string{pluginID}
+				result.ExplicitlyDisabledPlugins = result.InactivePlugins
+			} else {
+				result.ReloadedPlugins = []string{pluginID}
+			}
+		}
+		return result, err
 	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {
@@ -182,10 +201,6 @@ func (h *Host) NotifyPluginConfigUpdated(ctx context.Context, pluginID string, c
 		status, err := h.activateBuiltinTypo(snapshot, settings)
 		return err == nil && (status == "success" || status == "inactive"), err
 	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return false, fmt.Errorf("Runner 未连接")
-	}
 	scope := protocol.ConfigReloadScope(strings.TrimSpace(configScope))
 	if scope == "" {
 		scope = protocol.ConfigReloadScopeSelf
@@ -198,7 +213,7 @@ func (h *Host) NotifyPluginConfigUpdated(ctx context.Context, pluginID string, c
 	if configData == nil {
 		configData = map[string]any{}
 	}
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginConfigUpdated, strings.TrimSpace(pluginID), map[string]any{
+	resp, err := h.sendPluginRequest(ctx, protocol.MethodPluginConfigUpdated, pluginID, map[string]any{
 		"plugin_id":      strings.TrimSpace(pluginID),
 		"config_scope":   string(scope),
 		"config_version": configVersion,
@@ -222,6 +237,13 @@ func (h *Host) ValidatePluginConfig(ctx context.Context, pluginID string, config
 	}
 	if IsNativeAdapter(pluginID) {
 		return validateNativePluginConfig(pluginID, configData)
+	}
+	if h.ManagesGoPlugin(pluginID) {
+		snapshot, err := h.inspectGoPlugin(ctx, pluginID, configData, true)
+		if err == nil && snapshot.ConfigError != "" {
+			err = fmt.Errorf("%s", snapshot.ConfigError)
+		}
+		return snapshot.NormalizedConfig, err
 	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {
@@ -295,15 +317,14 @@ func (h *Host) ConfigWidgets(ctx context.Context, pluginID, actionID string) (ma
 	if IsNativeAdapter(pluginID) {
 		return h.nativeConfigWidgets(ctx, pluginID, actionID)
 	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return nil, fmt.Errorf("Runner 未连接")
-	}
 	payload := map[string]any{"action_id": nil}
 	if strings.TrimSpace(actionID) != "" {
 		payload["action_id"] = strings.TrimSpace(actionID)
 	}
-	resp, err := rpc.SendRequest(ctx, methodPluginConfigWidgets, pluginID, payload, 10000)
+	if h.ManagesGoPlugin(pluginID) && h.goPluginInstance(pluginID) == nil {
+		return h.inspectGoPluginWidgets(ctx, pluginID, payload)
+	}
+	resp, err := h.sendPluginRequest(ctx, methodPluginConfigWidgets, pluginID, payload, 10000)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +346,9 @@ func (h *Host) InspectPluginConfig(ctx context.Context, pluginID string, configD
 	}
 	if IsNativeAdapter(pluginID) {
 		return h.inspectNativePluginConfig(pluginID, configData, useProvidedConfig)
+	}
+	if h.ManagesGoPlugin(pluginID) {
+		return h.inspectGoPlugin(ctx, pluginID, configData, useProvidedConfig)
 	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {

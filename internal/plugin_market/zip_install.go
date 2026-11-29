@@ -2,12 +2,15 @@ package pluginmarket
 
 import (
 	"archive/zip"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 const (
@@ -37,7 +40,7 @@ type zipEntry struct {
 }
 
 // InstallZipArchive 对齐 zip_install.install_zip_archive：隔离解压并校验后发布到 plugins
-func (s *Service) InstallZipArchive(readerAt io.ReaderAt, size int64) (map[string]any, error) {
+func (s *Service) InstallZipArchive(ctx context.Context, readerAt io.ReaderAt, size int64) (map[string]any, error) {
 	if size > MaxZipBytes {
 		return nil, &MarketError{StatusCode: 413, Message: "ZIP 文件不能超过 100 MB"}
 	}
@@ -79,6 +82,11 @@ func (s *Service) InstallZipArchive(readerAt io.ReaderAt, size int64) (map[strin
 		return nil, err
 	} else if installed != "" {
 		return nil, conflictError("插件 %s 已安装，请先卸载后再从 ZIP 安装", manifest.ID)
+	}
+	if artifact.HasNativeEntrypoint(candidate) {
+		if err := s.prepareGoPlugin(ctx, candidate); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.Rename(candidate, target); err != nil {
 		return nil, err

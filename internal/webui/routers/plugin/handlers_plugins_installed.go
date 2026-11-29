@@ -21,7 +21,9 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 	records := make(map[string]pluginmarketHostRecord)
 	if d.PluginHost != nil {
 		for _, record := range d.PluginHost.ListPlugins() {
-			records[record.PluginID] = pluginmarketHostRecord{loaded: true, configError: record.ConfigError}
+			records[record.PluginID] = pluginmarketHostRecord{
+				loaded: true, configError: record.ConfigError, version: record.PluginVersion, goPlugin: record.GoArtifactDigest != "",
+			}
 		}
 	}
 	usageAvailable := true
@@ -89,6 +91,9 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 			enabled = enabledValue
 		}
 		record, registered := records[pluginID]
+		if registered && record.goPlugin && record.version != "" {
+			manifest["version"] = record.version
+		}
 		loadStatus := "not_loaded"
 		loadError := ""
 		if d.PluginHost != nil {
@@ -156,6 +161,8 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 type pluginmarketHostRecord struct {
 	loaded      bool
 	configError string
+	version     string
+	goPlugin    bool
 }
 
 func loadErrorOrEmpty(loadError, status string) string {

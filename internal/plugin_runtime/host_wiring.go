@@ -11,12 +11,16 @@ package pluginruntime
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strings"
 
 	"go.uber.org/zap"
 
+	"MaiGo/internal/common/version"
 	"MaiGo/internal/plugin_runtime/capabilities"
 	"MaiGo/internal/plugin_runtime/host"
+	"MaiGo/plugins/sdk"
 )
 
 // Host 插件运行时宿主，定义在 host 子包
@@ -36,6 +40,23 @@ func NewHost() *host.Host {
 	instance := host.NewHost()
 	instance.SetDependencyRunner(NewPluginDependencyPipeline(""))
 	instance.SetManifestConflictScanner(manifestConflictScanner{})
+	instance.SetGoPluginValidator(func(source string, loaded map[string]string, checkDependencies bool) error {
+		validator := NewManifestValidator("")
+		validator.HostVersion = version.String()
+		validator.SDKVersion = sdk.ContractVersion
+		validator.ForcePluginCompatibility = instance.ForcePluginCompatibility()
+		validator.SkipPythonPackageDependencies = true
+		result := validator.LoadFromPluginPath(source, false)
+		if !result.OK() {
+			return fmt.Errorf("插件清单校验失败: %s", strings.Join(result.Errors, "；"))
+		}
+		if checkDependencies {
+			if missing := GetUnsatisfiedPluginDependencies(result.Manifest, loaded); len(missing) > 0 {
+				return host.MissingGoPluginDependency(strings.Join(missing, "；"))
+			}
+		}
+		return nil
+	})
 	return instance
 }
 

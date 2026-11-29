@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/bytedance/sonic"
 	"go.uber.org/zap"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 const (
@@ -153,6 +156,11 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 	if err != nil {
 		return InstallResult{}, err
 	}
+	native := artifact.HasNativeEntrypoint(candidate)
+	wasNative := existing != "" && artifact.HasNativeEntrypoint(target)
+	if wasNative && !native {
+		return InstallResult{}, badRequestError("新版本缺少当前平台的 Go 插件产物")
+	}
 	if existing != "" {
 		if err := s.checkExistingCode(commitCtx, target, candidate, force); err != nil {
 			return InstallResult{}, err
@@ -168,12 +176,14 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 			if err := checkTree(target); err != nil {
 				return err
 			}
-			s.reportStep(operation, pluginID, 90, "正在停止旧版本插件，等待插件退出...")
-			unloaded, err := s.unloadRuntime(commitCtx, canonicalID)
-			if err != nil {
-				return err
+			if !wasNative {
+				s.reportStep(operation, pluginID, 90, "正在停止旧版本插件，等待插件退出...")
+				unloaded, err := s.unloadRuntime(commitCtx, canonicalID)
+				if err != nil {
+					return err
+				}
+				stopped = unloaded
 			}
-			stopped = unloaded
 			s.reportStep(operation, pluginID, 92, "正在保留插件配置和本地数据...")
 			if !force {
 				if err := preserveUserFiles(commitCtx, target, candidate); err != nil {
@@ -181,16 +191,53 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 				}
 			}
 		}
+		if native {
+			if err := s.prepareGoPlugin(commitCtx, candidate); err != nil {
+				return err
+			}
+		}
 		s.reportStep(operation, pluginID, 95, "正在替换插件版本文件...")
+		var oldReceipt []byte
+		if native && existing != "" && force {
+			oldReceipt, err = os.ReadFile(filepath.Join(target, releaseReceiptName))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
 		if err := s.replaceFiles(commitCtx, candidate, target, backup, existing != "", force, canonicalID, entry, release); err != nil {
 			return err
 		}
 		swapped = true
-		if existing == "" {
+		if native || existing == "" {
 			// 整个目录移入时可能没有源码事件，首次安装必须主动同步运行时
 			s.reportStep(operation, pluginID, 98, "正在同步插件依赖并加载插件...")
 			if err := s.activateRuntime(commitCtx, canonicalID); err != nil {
+				if native {
+					var restoreErr error
+					switch {
+					case existing == "":
+						restoreErr = os.Rename(target, candidate)
+					case force:
+						restoreErr = restoreCode(commitCtx, target, backup)
+						receipt := filepath.Join(target, releaseReceiptName)
+						if oldReceipt != nil {
+							restoreErr = errors.Join(restoreErr, os.WriteFile(receipt, oldReceipt, 0o644))
+						} else {
+							restoreErr = errors.Join(restoreErr, os.Remove(receipt))
+						}
+					default:
+						restoreErr = restorePluginDirectory(target, candidate, backup)
+					}
+					if wasNative {
+						restoreErr = s.restoreGoPluginRuntime(commitCtx, canonicalID, restoreErr)
+					}
+					swapped = false
+					return nativeActivationFailure(err, restoreErr)
+				}
 				return &MarketError{StatusCode: 409, Message: "插件文件已安装，但运行时加载失败：" + err.Error()}
+			}
+			if native {
+				stopped = nil
 			}
 		}
 		return nil
@@ -240,6 +287,20 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 		result.BackupPath = &backup
 	}
 	return result, nil
+}
+
+func restorePluginDirectory(target, candidate, backup string) error {
+	if err := os.Rename(target, candidate); err != nil {
+		return err
+	}
+	return os.Rename(backup, target)
+}
+
+func nativeActivationFailure(activationErr, restoreErr error) *MarketError {
+	if restoreErr != nil {
+		return &MarketError{StatusCode: 500, Message: fmt.Sprintf("插件加载失败：%v；恢复原版本失败：%v", activationErr, restoreErr)}
+	}
+	return &MarketError{StatusCode: 409, Message: "插件加载失败：" + activationErr.Error()}
 }
 
 // replaceFiles 对齐 replace_files：写入安装记录并原子替换目录

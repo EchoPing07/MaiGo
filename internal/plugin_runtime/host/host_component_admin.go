@@ -130,6 +130,9 @@ func (h *Host) pluginConfigPath(pluginID string) (string, error) {
 	if pluginID == chinesetypo.PluginID {
 		return h.builtinTypoConfigPath(), nil
 	}
+	if source := h.goPluginSource(pluginID); source != "" {
+		return ResolvePluginConfigPath(source), nil
+	}
 	h.mu.RLock()
 	var dirs []string
 	for _, state := range h.runners {

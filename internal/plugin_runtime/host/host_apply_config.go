@@ -30,6 +30,11 @@ func (h *Host) ApplyPluginConfig(ctx context.Context, pluginID string) (string, 
 	if IsNativeAdapter(pluginID) {
 		return h.applyNativePluginConfig(ctx, pluginID)
 	}
+	if h.ManagesGoPlugin(pluginID) {
+		status, err := h.applyGoPlugin(ctx, pluginID, false)
+		h.rememberGoPluginStatus(pluginID, status, err)
+		return status, err
+	}
 	if h.activeRPCServer() == nil {
 		return "stopped", nil
 	}

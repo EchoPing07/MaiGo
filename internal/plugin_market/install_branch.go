@@ -2,8 +2,11 @@ package pluginmarket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // InstallFromBranch 对齐 management.install_plugin 的分支克隆安装路径
@@ -88,6 +91,15 @@ func (s *Service) InstallFromBranch(ctx context.Context, pluginID, repositoryURL
 	}
 	pluginName := safeString(manifest["name"])
 	version := safeString(manifest["version"])
+	if artifact.HasNativeEntrypoint(target) {
+		if err := s.prepareGoPlugin(ctx, target); err != nil {
+			return nil, errors.Join(err, RemoveTree(target))
+		}
+		s.reportStep("install", pluginID, 98, "正在加载新安装的插件...")
+		if err := s.activateRuntime(context.WithoutCancel(ctx), pluginID); err != nil {
+			return nil, errors.Join(conflictError("插件加载失败：%s", err.Error()), RemoveTree(target))
+		}
+	}
 	s.reportSuccess("install", pluginID, fmt.Sprintf("成功安装插件: %s v%s", pluginName, version))
 	return map[string]any{
 		"success":     true,

@@ -38,12 +38,12 @@ func (h *Host) HasActiveRunner() bool {
 	return h.activeRPCServer() != nil
 }
 
-// InvokeHookHandler 经 plugin.invoke_hook 调用 Runner 内 HOOK_HANDLER
+func (h *Host) HasPluginInvoker(pluginID string) bool {
+	return h.goPluginInstance(pluginID) != nil || h.HasActiveRunner()
+}
+
+// InvokeHookHandler 调用插件注册的 HOOK_HANDLER。
 func (h *Host) InvokeHookHandler(ctx context.Context, sub hooks.Subscription, hookName string, kwargs map[string]any) (hooks.HandlerResult, error) {
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return hooks.HandlerResult{}, fmt.Errorf("Runner 未连接")
-	}
 	args := map[string]any{"hook_name": hookName}
 	for k, v := range kwargs {
 		args[k] = v
@@ -53,7 +53,7 @@ func (h *Host) InvokeHookHandler(ctx context.Context, sub hooks.Subscription, ho
 		"args":           args,
 	}
 	timeoutMS := h.resolveHookHandlerTimeoutMS(sub, hookName)
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginInvokeHook, sub.PluginID, payload, timeoutMS)
+	resp, err := h.sendPluginRequest(ctx, protocol.MethodPluginInvokeHook, sub.PluginID, payload, timeoutMS)
 	if err != nil {
 		if strings.Contains(err.Error(), "超时") {
 			return hooks.HandlerResult{

@@ -33,6 +33,7 @@ type PluginRecord struct {
 	PluginVersion             string
 	PluginType                string
 	RunnerGroup               RunnerGroup
+	GoArtifactDigest          string
 	ConfigError               string
 	DefaultConfig             map[string]any
 	ConfigSchema              map[string]any
@@ -50,6 +51,7 @@ type Host struct {
 	capabilities        map[string]CapabilityHandler
 	nativeMessageLookup func(context.Context, string, string) (*database.MessageLog, error)
 	plugins             map[string]PluginRecord
+	goPlugins           goPluginRuntime
 	pluginRevision      map[string]uint64
 	runners             map[RunnerGroup]*RunnerState
 	hooks               *hooks.Registry
@@ -128,7 +130,8 @@ type Host struct {
 	// startupLoadResult 最近一次完成的加载结果（进度或 ready）
 	startupLoadResult map[RunnerGroup]protocol.RunnerReadyPayload
 	// runtimeLoadStatuses 热加载/卸载后的插件状态，覆盖启动快照
-	runtimeLoadStatuses map[string]string
+	runtimeLoadStatuses  map[string]string
+	goPluginLoadFailures map[string]string
 	// startupPending 尚未完成初始化的插件，对齐 _startup_pending_plugins
 	startupPending map[RunnerGroup]map[string]struct{}
 	// startupStartedAt 本轮开始等待的时刻，对齐 _startup_started_at
@@ -267,6 +270,7 @@ func (h *Host) RegisterPlugin(rec PluginRecord) {
 	h.pluginRevision[rec.PluginID]++
 	rec.Revision = h.pluginRevision[rec.PluginID]
 	h.plugins[rec.PluginID] = rec
+	delete(h.goPluginLoadFailures, rec.PluginID)
 	if h.runtimeLoadStatuses == nil {
 		h.runtimeLoadStatuses = make(map[string]string)
 	}
@@ -339,11 +343,12 @@ func (h *Host) shutdownRequestedNow() bool {
 func (h *Host) Stop(ctx context.Context) error {
 	h.RequestShutdown()
 	h.stopEventDispatch()
+	goPluginErr := h.StopGoPlugins(ctx)
 	usageErr := h.stopUsageTracking()
 	nativeErr := h.StopNativeAdapters(ctx)
 	gatewayErr := h.UnregisterAllPluginGatewayDrivers(ctx)
 	h.StopAllRunners()
-	return errors.Join(usageErr, nativeErr, gatewayErr)
+	return errors.Join(goPluginErr, usageErr, nativeErr, gatewayErr)
 }
 
 // stopEventDispatch 取消未完成的异步事件分发，对齐 EventDispatcher.stop

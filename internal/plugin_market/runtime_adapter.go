@@ -40,11 +40,12 @@ func (a *runtimeHostAdapter) ActivateInstalledPlugin(ctx context.Context, plugin
 	if a == nil || a.host == nil {
 		return nil
 	}
-	syncResult, changed := a.host.SyncPluginDependencies(ctx, a.pipeline, a.host.PluginDirs(), nil)
-	if syncResult.EnvironmentChanged || len(changed) > 0 {
-		// 依赖环境或隔离状态变化后，已有 Runner 进程需要读取最新状态
-		if err := a.host.RestartRunner(ctx, a.runnerOptions); err != nil {
-			return fmt.Errorf("安装后重启插件运行时失败: %w", err)
+	if !a.host.ManagesGoPlugin(pluginID) {
+		syncResult, changed := a.host.SyncPluginDependencies(ctx, a.pipeline, a.host.PluginDirs(), nil)
+		if syncResult.EnvironmentChanged || len(changed) > 0 {
+			if err := a.host.RestartRunner(ctx, a.runnerOptions); err != nil {
+				return fmt.Errorf("安装后重启插件运行时失败: %w", err)
+			}
 		}
 	}
 	result, err := a.host.ReloadPlugins(ctx, []string{pluginID}, "install", nil)
@@ -53,6 +54,44 @@ func (a *runtimeHostAdapter) ActivateInstalledPlugin(ctx context.Context, plugin
 	}
 	if !result.Success {
 		return fmt.Errorf("插件加载失败：%s", formatFailedPlugins(result.FailedPlugins))
+	}
+	return nil
+}
+
+func (a *runtimeHostAdapter) PrepareGoPlugin(ctx context.Context, source string) error {
+	if a == nil || a.host == nil {
+		return fmt.Errorf("Go 插件宿主未就绪")
+	}
+	return a.host.PrepareGoPlugin(ctx, source)
+}
+
+func (a *runtimeHostAdapter) RestoreGoPlugin(ctx context.Context, pluginID string) error {
+	_, err := a.host.ApplyPluginConfig(ctx, pluginID)
+	return err
+}
+
+func (s *Service) restoreGoPluginRuntime(ctx context.Context, pluginID string, filesErr error) error {
+	if filesErr != nil {
+		return filesErr
+	}
+	runtime, ok := s.runtimeCoordinator().(interface {
+		RestoreGoPlugin(context.Context, string) error
+	})
+	if !ok {
+		return nil
+	}
+	return runtime.RestoreGoPlugin(ctx, pluginID)
+}
+
+func (s *Service) prepareGoPlugin(ctx context.Context, source string) error {
+	runtime, ok := s.runtimeCoordinator().(interface {
+		PrepareGoPlugin(context.Context, string) error
+	})
+	if !ok {
+		return conflictError("Go 插件宿主未就绪")
+	}
+	if err := runtime.PrepareGoPlugin(ctx, source); err != nil {
+		return badRequestError("Go 插件校验失败：%s", err.Error())
 	}
 	return nil
 }

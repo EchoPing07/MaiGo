@@ -1637,19 +1637,6 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 					cancelWatch()
 					return nil
 				})
-				// 对齐 Python integration.py:1998-2043：每个插件的 config.toml 单独监听，变更只定向通知该插件
-				pluginruntime.StartPluginConfigWatcher(watchCtx, pluginruntime.PluginConfigWatcherOptions{
-					PluginDirs: func() []string {
-						dirs := pluginHost.PluginDirs()
-						return append(dirs, pluginHost.NativePluginConfigRoots()...)
-					},
-					OnConfigChanged: func(ctx context.Context, pluginID string) {
-						if _, err := pluginHost.ApplyPluginConfig(ctx, pluginID); err != nil {
-							zap.L().Warn("插件配置变更同步失败",
-								zap.String("plugin_id", pluginID), zap.Error(err))
-						}
-					},
-				})
 				pluginruntime.StartPluginSourceWatcher(watchCtx, pluginruntime.PluginSourceWatcherOptions{
 					PluginDirs: pluginHost.PluginDirs,
 					OnSourceChanged: func(ctx context.Context) {
@@ -1670,10 +1657,24 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 			}
 		}
 	} else {
-		zap.L().Info("插件运行时 Host 已就绪（MAIBOT_PLUGIN_SPAWN=0，仅宿主内置组件）",
+		zap.L().Info("插件运行时 Host 已就绪（MAIBOT_PLUGIN_SPAWN=0）",
 			zap.Int("hook_specs", len(pluginHost.HookSpecs().ListHookSpecs())),
 			zap.Strings("host_capabilities", registeredCaps))
 	}
+	pluginHost.StartGoPlugins(context.Background())
+	pluginruntime.StartPluginConfigWatcher(nativeWatchCtx, pluginruntime.PluginConfigWatcherOptions{
+		PluginDirs: func() []string {
+			return append(pluginHost.InstalledPluginDirs(), pluginHost.NativePluginConfigRoots()...)
+		},
+		OnConfigChanged: func(ctx context.Context, pluginID string) {
+			if pluginID == chinesetypo.PluginID || platformio.DefaultNativeRuntime().IsRegistered(pluginID) {
+				return
+			}
+			if _, err := pluginHost.ApplyPluginConfig(ctx, pluginID); err != nil {
+				zap.L().Warn("插件配置变更同步失败", zap.String("plugin_id", pluginID), zap.Error(err))
+			}
+		},
+	})
 	healthCtx, healthCancel := context.WithCancel(context.Background())
 	stopHealthMonitor := pluginHost.StartHealthMonitor(healthCtx, 0, func(ctx context.Context) error {
 		zap.L().Warn("Runner 健康检查连续失败，尝试重启")

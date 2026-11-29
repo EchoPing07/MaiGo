@@ -298,7 +298,11 @@ func (r *Registry) invokeBlocking(
 	if sub.Handler != nil {
 		return r.invokeLocalHandler(ctx, spec, sub, label, kwargs)
 	}
-	if sub.PluginID != "" && sub.HandlerName != "" && bridge != nil && bridge.HasActiveRunner() {
+	available := bridge != nil && bridge.HasActiveRunner()
+	if provider, ok := bridge.(interface{ HasPluginInvoker(string) bool }); ok {
+		available = provider.HasPluginInvoker(sub.PluginID)
+	}
+	if sub.PluginID != "" && sub.HandlerName != "" && available {
 		permit, err := circuitbreaker.Default().TryAcquire(sub.PluginID, label, "hook:"+hookName)
 		if err != nil {
 			return HandlerResult{}, label, err

@@ -120,7 +120,7 @@ func (h *Host) LoadedPluginVersions() map[string]string {
 	out := make(map[string]string, len(h.plugins))
 	for pluginID, rec := range h.plugins {
 		_, runnerLoaded := loaded[pluginID]
-		nativeLoaded := pluginID == chinesetypo.PluginID && h.chineseTypo.Load() != nil
+		nativeLoaded := rec.GoArtifactDigest != "" || (pluginID == chinesetypo.PluginID && h.chineseTypo.Load() != nil)
 		if (runnerLoaded || nativeLoaded) && rec.ConfigError == "" {
 			out[pluginID] = rec.PluginVersion
 		}
@@ -312,9 +312,15 @@ func (h *Host) pluginLoadStatusesLocked() map[string]string {
 			}
 		}
 		for pluginID, rec := range h.plugins {
+			if rec.GoArtifactDigest != "" {
+				out[pluginID] = "success"
+			}
 			if rec.ConfigError != "" {
 				out[pluginID] = "failed"
 			}
+		}
+		for pluginID := range h.goPluginLoadFailures {
+			out[pluginID] = "failed"
 		}
 		// Runner 把进程内承接记成 failed；WebUI 需伪装成普通已加载/未激活插件
 		h.applyNativeUIDisguiseLocked(out)
@@ -386,6 +392,9 @@ func (h *Host) pluginLoadStatusesLocked() map[string]string {
 			if rec.ConfigError != "" {
 				out[pluginID] = rec.ConfigError
 			}
+		}
+		for pluginID, reason := range h.goPluginLoadFailures {
+			out[pluginID] = reason
 		}
 		for pluginID, status := range h.pluginLoadStatusesLocked() {
 			if status == "timed_out" {

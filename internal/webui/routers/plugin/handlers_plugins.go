@@ -578,7 +578,7 @@ func (d Deps) handlePluginInstallZip(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"detail": "ZIP 解压失败：上传文件不可随机读取"})
 		return
 	}
-	result, err := service.InstallZipArchive(readerAt, size)
+	result, err := service.InstallZipArchive(r.Context(), readerAt, size)
 	if err != nil {
 		writeMarketFailure(w, err, "ZIP 解压失败：")
 		return

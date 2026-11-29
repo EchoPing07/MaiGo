@@ -11,6 +11,8 @@ import (
 
 	toml "github.com/pelletier/go-toml/v2"
 	"go.uber.org/zap"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // PythonPackageDependency 记录单个插件对某个 Python 包的依赖声明
@@ -54,6 +56,9 @@ func CollectPluginDependencyManifests(pluginDirs []string) map[string]PluginDepe
 		for _, entry := range entries {
 			pluginPath := filepath.Join(resolved, entry.Name())
 			if !entry.IsDir() || isReservedPluginDependencyDirectory(entry.Name()) {
+				continue
+			}
+			if artifact.HasNativeEntrypoint(pluginPath) {
 				continue
 			}
 			// 不是插件目录就跳过：插件根下既有 built_in 这类容器目录，也有插件数据目录

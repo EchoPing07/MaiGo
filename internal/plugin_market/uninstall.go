@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"go.uber.org/zap"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // Uninstall 对齐 management.uninstall_plugin：先禁用并停止运行时，再删除插件目录
@@ -37,7 +39,13 @@ func (s *Service) Uninstall(ctx context.Context, pluginID string) (map[string]an
 		return nil, err
 	}
 	s.reportStep("uninstall", pluginID, 30, "正在卸载运行中的插件: "+pluginName)
-	s.releaseRuntimeBeforeDelete(ctx, runtimePluginID, pluginPath)
+	if artifact.HasNativeEntrypoint(pluginPath) {
+		if _, err := s.unloadRuntime(ctx, runtimePluginID); err != nil {
+			return nil, err
+		}
+	} else {
+		s.releaseRuntimeBeforeDelete(ctx, runtimePluginID, pluginPath)
+	}
 	s.reportStep("uninstall", pluginID, 45, "正在删除插件文件: "+pluginPath)
 	s.reportStep("uninstall", pluginID, 50, "正在删除 "+pluginName+"...")
 	if err := RemoveTree(pluginPath); err != nil {

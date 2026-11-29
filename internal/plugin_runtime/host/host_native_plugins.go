@@ -8,6 +8,7 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 
 	"MaiGo/internal/platform_io"
+	"MaiGo/internal/plugin_runtime/artifact"
 	chinesetypo "MaiGo/plugins/built_in/chinese_typo"
 )
 
@@ -35,6 +36,9 @@ func (h *Host) HasEnabledNonNativePythonPlugins() bool {
 				continue
 			}
 			pluginPath := filepath.Join(root, entry.Name())
+			if artifact.HasNativeEntrypoint(pluginPath) {
+				continue
+			}
 			pluginID, ok := readManifestPluginID(pluginPath)
 			if !ok {
 				continue

@@ -64,10 +64,12 @@ func (h *Host) ReloadPlugins(ctx context.Context, pluginIDs []string, reason str
 		h.rememberReloadStatuses(reloaded)
 		return reloaded, nil
 	}
-	if index := slices.Index(ids, chinesetypo.PluginID); index >= 0 {
-		native, err := h.ReloadPlugins(ctx, []string{chinesetypo.PluginID}, reason, nil)
+	if index := slices.IndexFunc(ids, func(id string) bool {
+		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id)
+	}); index >= 0 {
+		native, err := h.ReloadPlugins(ctx, []string{ids[index]}, reason, nil)
 		if err != nil {
-			return ReloadPluginsResult{}, err
+			native.FailedPlugins = map[string]string{ids[index]: err.Error()}
 		}
 		remaining := slices.Delete(slices.Clone(ids), index, index+1)
 		others, err := h.ReloadPlugins(ctx, remaining, reason, externalAvailablePlugins)
@@ -79,7 +81,8 @@ func (h *Host) ReloadPlugins(ctx context.Context, pluginIDs []string, reason str
 		}
 		return ReloadPluginsResult{
 			Success: native.Success && others.Success, RequestedPluginIDs: ids,
-			ReloadedPlugins: append(native.ReloadedPlugins, others.ReloadedPlugins...), UnloadedPlugins: others.UnloadedPlugins,
+			ReloadedPlugins:           append(native.ReloadedPlugins, others.ReloadedPlugins...),
+			UnloadedPlugins:           append(native.UnloadedPlugins, others.UnloadedPlugins...),
 			InactivePlugins:           append(native.InactivePlugins, others.InactivePlugins...),
 			ExplicitlyDisabledPlugins: append(native.ExplicitlyDisabledPlugins, others.ExplicitlyDisabledPlugins...),
 			FailedPlugins:             mergeBlockedReasons(native.FailedPlugins, others.FailedPlugins),
@@ -153,11 +156,23 @@ func (h *Host) RecoverPlugins(ctx context.Context, pluginIDs []string, reason st
 // UnloadPlugins 批量卸载插件，对齐 supervisor.unload_plugins。
 func (h *Host) UnloadPlugins(ctx context.Context, pluginIDs []string, reason string) (UnloadPluginsResult, error) {
 	ids := normalizePluginIDs(pluginIDs)
-	if index := slices.Index(ids, chinesetypo.PluginID); index >= 0 {
-		h.pluginFileUpdateMu.Lock()
-		h.stopBuiltinTypoLocked()
-		h.pluginFileUpdateMu.Unlock()
-		native := UnloadPluginsResult{Success: true, RequestedPluginIDs: ids, UnloadedPlugins: []string{chinesetypo.PluginID}, FailedPlugins: map[string]string{}}
+	if index := slices.IndexFunc(ids, func(id string) bool {
+		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id)
+	}); index >= 0 {
+		id := ids[index]
+		native := UnloadPluginsResult{Success: true, RequestedPluginIDs: ids, FailedPlugins: map[string]string{}}
+		if id == chinesetypo.PluginID {
+			h.pluginFileUpdateMu.Lock()
+			h.stopBuiltinTypoLocked()
+			h.pluginFileUpdateMu.Unlock()
+		} else if err := h.unloadGoPlugin(ctx, id); err != nil {
+			native.Success = false
+			native.FailedPlugins[id] = err.Error()
+		}
+		if native.Success {
+			native.UnloadedPlugins = []string{id}
+			h.rememberUnloadedStatuses(native.UnloadedPlugins)
+		}
 		if len(ids) > 1 {
 			remaining := slices.Delete(slices.Clone(ids), index, index+1)
 			others, err := h.UnloadPlugins(ctx, remaining, reason)
@@ -166,7 +181,7 @@ func (h *Host) UnloadPlugins(ctx context.Context, pluginIDs []string, reason str
 					native.FailedPlugins[id] = err.Error()
 				}
 			}
-			native.Success = others.Success
+			native.Success = native.Success && others.Success
 			native.UnloadedPlugins = append(native.UnloadedPlugins, others.UnloadedPlugins...)
 			for id, failure := range others.FailedPlugins {
 				native.FailedPlugins[id] = failure

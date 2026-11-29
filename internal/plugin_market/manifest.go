@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/bytedance/sonic"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // 对齐 manifest_validator 的正则约束
@@ -64,14 +66,14 @@ func ParseManifest(raw map[string]any, hostVersion string) (*PluginManifest, []s
 	return result.manifest, result.errors
 }
 
-// LoadManifestFromPluginPath 对齐 load_from_plugin_path：要求 _manifest.json 与 plugin.py
+// LoadManifestFromPluginPath 校验 _manifest.json 及所选运行模式的入口。
 func LoadManifestFromPluginPath(pluginPath, hostVersion string, requireEntrypoint bool) (*PluginManifest, []string, error) {
 	manifestPath := filepath.Join(pluginPath, "_manifest.json")
 	info, err := os.Stat(manifestPath)
 	if err != nil || info.IsDir() {
 		return nil, []string{"缺少 _manifest.json"}, nil
 	}
-	if requireEntrypoint {
+	if requireEntrypoint && !artifact.HasNativeEntrypoint(pluginPath) {
 		entrypoint := filepath.Join(pluginPath, "plugin.py")
 		if stat, statErr := os.Stat(entrypoint); statErr != nil || stat.IsDir() {
 			return nil, []string{"缺少 plugin.py"}, nil
