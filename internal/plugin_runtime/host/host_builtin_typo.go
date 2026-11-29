@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,7 +79,7 @@ func (h *Host) activateBuiltinTypo(snapshot InspectPluginConfigResult, settings 
 		h.rememberNativeLoadStatus(id, "failed")
 		return "config_error", nil
 	}
-	if err := writeInitialBuiltinTypoConfig(h.builtinTypoConfigPath(), snapshot.DefaultConfig); err != nil {
+	if err := writeInitialPluginConfig(h.builtinTypoConfigPath(), snapshot.DefaultConfig); err != nil {
 		return "", err
 	}
 	loaded := h.chineseTypo.Load() != nil
@@ -149,30 +148,4 @@ func (h *Host) reloadBuiltinTypo() (ReloadPluginResult, error) {
 		result.FailedPlugins = map[string]string{id: h.PluginConfigError(id)}
 	}
 	return result, err
-}
-
-func writeInitialBuiltinTypoConfig(path string, config map[string]any) error {
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	data, err := toml.Marshal(config)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".chinese-typo-*.toml")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(data)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return err
-	}
-	if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("创建麦麦小工具配置失败: %w", err)
-	}
-	return nil
 }

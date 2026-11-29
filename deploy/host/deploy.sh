@@ -151,11 +151,6 @@ if [ -d "$target/host-scripts" ]; then
             install -m 755 "$target/host-scripts/$script" "$ROOT/deploy/$script"
         fi
     done
-    for req in requirements-plugin-runtime.txt requirements-pycompat.txt; do
-        if [ -f "$target/host-scripts/$req" ]; then
-            install -m 644 "$target/host-scripts/$req" "$ROOT/deploy/$req"
-        fi
-    done
     log "已刷新 $ROOT/deploy 宿主脚本"
 fi
 

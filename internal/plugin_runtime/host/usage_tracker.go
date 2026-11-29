@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -81,7 +82,7 @@ func (h *Host) attachUsageTracking(tracker *PluginUsageTracker, interval time.Du
 	return nil
 }
 
-// ensureUsageTracking 在首个 Runner 启动前加载记录器；已有记录器时不重复加载
+// ensureUsageTracking 加载当前实例的记录器，已启动时直接复用。
 func (h *Host) ensureUsageTracking() (bool, error) {
 	if h == nil {
 		return false, fmt.Errorf("Host 未初始化")
@@ -92,7 +93,8 @@ func (h *Host) ensureUsageTracking() (bool, error) {
 	if tracking {
 		return false, nil
 	}
-	if err := h.StartUsageTracking(DefaultPluginUsagePath()); err != nil {
+	path := filepath.Join(h.goPluginRoot(), "data", "plugin_runtime", "plugin_usage.json")
+	if err := h.StartUsageTracking(path); err != nil {
 		return false, err
 	}
 	return true, nil

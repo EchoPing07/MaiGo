@@ -13,16 +13,22 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+
+	"MaiGo/internal/plugin_runtime/translate"
 )
 
 type Manifest struct {
 	ID           string       `json:"id"`
 	Name         string       `json:"name"`
+	Description  string       `json:"description"`
 	Version      string       `json:"version"`
 	Type         string       `json:"plugin_type"`
 	Kind         string       `json:"type"`
 	Capabilities []string     `json:"capabilities"`
 	Dependencies []Dependency `json:"dependencies"`
+	Author       struct {
+		Name string `json:"name"`
+	} `json:"author"`
 }
 
 var pluginIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)+$`)
@@ -39,7 +45,15 @@ type Prepared struct {
 	Source     string
 	Executable string
 	Digest     string
+	Mode       Mode
 }
+
+type Mode string
+
+const (
+	ModeNative Mode = "go_native"
+	ModeStatic Mode = "python_static"
+)
 
 func executableName() string {
 	if runtime.GOOS == "windows" {
@@ -55,6 +69,17 @@ func NativeEntrypoint(dir string) string {
 func HasNativeEntrypoint(dir string) bool {
 	info, err := os.Lstat(NativeEntrypoint(dir))
 	return err == nil && info.Mode().IsRegular()
+}
+
+// PackageMode 在发现阶段识别候选包，产物和源码的有效性由 Prepare 校验。
+func PackageMode(dir string) Mode {
+	if HasNativeEntrypoint(dir) {
+		return ModeNative
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "plugin.py")); err == nil && info.Mode().IsRegular() {
+		return ModeStatic
+	}
+	return ""
 }
 
 func ReadManifest(dir string) (Manifest, error) {
@@ -102,7 +127,8 @@ func Prepare(ctx context.Context, dir, cache string) (Prepared, error) {
 	}
 	for _, dependency := range manifest.Dependencies {
 		if dependency.Type == "python_package" {
-			return Prepared{}, fmt.Errorf("Go 原生插件不能声明 Python 包依赖 %s", dependency.Name)
+			return Prepared{}, &translate.Diagnostic{File: "_manifest.json", Line: 1, Column: 1,
+				Reason: fmt.Sprintf("没有等价 Go 实现的 Python 包依赖 %s %s", dependency.Name, dependency.Version)}
 		}
 	}
 	root, err := os.OpenRoot(dir)
@@ -110,6 +136,23 @@ func Prepare(ctx context.Context, dir, cache string) (Prepared, error) {
 		return Prepared{}, err
 	}
 	defer root.Close()
+	if PackageMode(dir) == ModeStatic {
+		compiled, err := translate.Build(ctx, root.FS(), filepath.Join(cache, "static"), translate.Manifest{
+			ID: manifest.ID, Version: manifest.Version, Name: manifest.Name, Description: manifest.Description,
+			Author: manifest.Author.Name, Capabilities: manifest.Capabilities,
+		})
+		if err != nil {
+			return Prepared{}, err
+		}
+		if err := validateBinary(compiled.Path); err != nil {
+			return Prepared{}, err
+		}
+		return Prepared{Manifest: manifest, Source: dir, Executable: compiled.Path, Digest: compiled.Digest, Mode: ModeStatic}, nil
+	}
+	return prepareNative(ctx, root, dir, cache, manifest)
+}
+
+func prepareNative(ctx context.Context, root *os.Root, dir, cache string, manifest Manifest) (Prepared, error) {
 	relative := NativeEntrypoint("")
 	input, err := root.Open(relative)
 	if err != nil {
@@ -145,14 +188,14 @@ func Prepare(ctx context.Context, dir, cache string) (Prepared, error) {
 	digest := hex.EncodeToString(hash.Sum(nil))
 	executable := filepath.Join(cache, digest+"-"+executableName())
 	if matchesCacheDigest(executable, digest, stat.Size()) {
-		return Prepared{manifest, dir, executable, digest}, nil
+		return Prepared{Manifest: manifest, Source: dir, Executable: executable, Digest: digest, Mode: ModeNative}, nil
 	}
 	if err := os.Rename(stage.Name(), executable); err != nil {
 		if !matchesCacheDigest(executable, digest, stat.Size()) {
 			return Prepared{}, err
 		}
 	}
-	return Prepared{manifest, dir, executable, digest}, nil
+	return Prepared{Manifest: manifest, Source: dir, Executable: executable, Digest: digest, Mode: ModeNative}, nil
 }
 
 func matchesCacheDigest(path, digest string, size int64) bool {

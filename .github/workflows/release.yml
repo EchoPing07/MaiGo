@@ -63,6 +63,7 @@ jobs:
                 -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION} -X MaiGo/internal/common/version.revision=${GITHUB_SHA}" \
                 -o dist/maigo .
               cp -a /usr/local/share/licenses/rlottie dist/rlottie-licenses
+              cp -a /usr/local/go dist/go
             '
 
       - name: 验证二进制
@@ -82,6 +83,7 @@ jobs:
           mkdir -p "$stage"
 
           cp dist/maigo "$stage/maigo"
+          cp -a dist/go "$stage/go"
           cp -a dist/rlottie-licenses "$stage/rlottie-licenses"
           mkdir -p "$stage/plugin-licenses/chinese_typo"
           cp plugins/built_in/chinese_typo/{pinyin_tone3.LICENSE,typo_words.LICENSE,typo_words.NOTICE} "$stage/plugin-licenses/chinese_typo/"
@@ -103,7 +105,6 @@ jobs:
           cp src/common/{atomic_file,json_storage}.py "$stage/src/common/"
           cp src/desktop_pet/*.py "$stage/src/desktop_pet/"
           cp -a src/desktop_pet/web "$stage/src/desktop_pet/web"
-          cp deploy/host/requirements-plugin-runtime.txt "$stage/"
 
           # 仓库内非内置插件随包发布；deploy.sh 会同步到实例 plugins/
           mkdir -p "$stage/bundled-plugins"
@@ -133,12 +134,6 @@ jobs:
             cp "deploy/host/$script" "$stage/host-scripts/$script"
             chmod +x "$stage/host-scripts/$script"
           done
-          for req in requirements-plugin-runtime.txt requirements-pycompat.txt; do
-            if [ -f "deploy/host/$req" ]; then
-              cp "deploy/host/$req" "$stage/host-scripts/$req"
-            fi
-          done
-
           name="maigo-${version}-linux-amd64"
           tar -C "$stage" -czf "$name.tar.gz" .
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

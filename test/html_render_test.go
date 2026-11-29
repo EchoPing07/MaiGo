@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"MaiGo/internal/config/maibot"
+	pluginruntime "MaiGo/internal/plugin_runtime"
 	"MaiGo/internal/plugin_runtime/host"
 	"MaiGo/internal/plugin_runtime/hostports"
 	htmlrender "MaiGo/internal/services/html_render"
@@ -27,8 +28,6 @@ import (
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest"
 )
 
 func newHTMLRenderer(t *testing.T) (*htmlrender.Service, *htmlrender.Config) {
@@ -208,8 +207,9 @@ func browserPageIDs(t *testing.T, ctx context.Context, browser *chromedp.Browser
 
 func TestHTMLRenderPluginCapability(t *testing.T) {
 	service, _ := newHTMLRenderer(t)
-	pluginHost := host.NewHost()
-	pluginHost.SetInstanceRoot(t.TempDir())
+	pluginHost := pluginruntime.NewHost()
+	instance := t.TempDir()
+	pluginHost.SetInstanceRoot(instance)
 	if _, err := host.RegisterHostCapabilities(pluginHost, host.HostCapabilityDeps{Render: hostports.NewRender(service)}); err != nil {
 		t.Fatal(err)
 	}
@@ -225,48 +225,33 @@ func TestHTMLRenderPluginCapability(t *testing.T) {
 	}
 	checkRenderPayload(t, payload)
 
-	python, source := os.Getenv("MAIGO_TEST_RENDER_PYTHON"), os.Getenv("MAIGO_TEST_RENDER_MAIBOT")
-	if python == "" || source == "" {
-		t.Log("Python Runner probe needs MAIGO_TEST_RENDER_PYTHON and MAIGO_TEST_RENDER_MAIBOT")
-		return
-	}
-	restoreLogger := zap.ReplaceGlobals(zaptest.NewLogger(t))
-	t.Cleanup(restoreLogger)
-	plugins := t.TempDir()
-	writeRenderProbePlugin(t, plugins)
-	state, err := pluginHost.StartRunner(t.Context(), host.StartRunnerOptions{
-		PythonBin: python, ProjectRoot: source, SpawnPython: true, HostVersion: "1.4.8",
-		ScriptPath: "-m src.plugin_runtime.runner.runner_main",
-		PluginDirs: []string{plugins}, ExtraEnv: map[string]string{"MAIBOT_INSTANCE_DIR": plugins, "PYTHONDONTWRITEBYTECODE": "1"},
-	})
-	if err != nil {
+	plugins := filepath.Join(instance, "plugins")
+	if err := os.Mkdir(plugins, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	defer pluginHost.StopAllRunners()
-	if !state.PythonSpawned() {
-		t.Fatal("Python Runner process did not start")
+	writeRenderProbePlugin(t, plugins)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := pluginHost.Stop(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	pluginHost.StartGoPlugins(t.Context())
+	if pluginHost.LoadedPluginVersions()["test.render-probe"] != "1.0.0" {
+		t.Fatalf("static render probe did not load: %v", pluginHost.PluginLoadFailureReasons())
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	for pluginHost.LoadedPluginVersions()["test.render-probe"] != "1.0.0" {
-		if pluginHost.PluginLoadStatuses()["test.render-probe"] == "failed" {
-			t.Fatal("Python Runner rejected the render probe plugin")
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("Python probe plugin did not load: %v", pluginHost.PluginLoadStatuses())
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
 	response, err := pluginHost.InvokeAPI(ctx, "test.render-probe", "render_probe", map[string]any{"html": html}, 8000)
 	if err != nil || response.Error != nil {
-		t.Fatalf("Python plugin render: %+v, %v", response, err)
+		t.Fatalf("static plugin render: %+v, %v", response, err)
 	}
-	pythonPicture, ok := response.Payload["result"].(map[string]any)
+	pluginPicture, ok := response.Payload["result"].(map[string]any)
 	if !ok {
-		t.Fatalf("unexpected Python render response: %+v", response.Payload)
+		t.Fatalf("unexpected static plugin render response: %+v", response.Payload)
 	}
-	checkRenderedPicture(t, pythonPicture)
+	checkRenderedPicture(t, pluginPicture)
 }
 
 func checkRenderPayload(t *testing.T, payload map[string]any) {

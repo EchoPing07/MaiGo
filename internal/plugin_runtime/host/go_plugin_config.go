@@ -5,10 +5,37 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 
 	"github.com/pelletier/go-toml/v2"
 )
+
+func writeInitialPluginConfig(path string, config map[string]any) error {
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	data, err := toml.Marshal(config)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".plugin-config-*.toml")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("创建插件配置失败: %w", err)
+	}
+	return nil
+}
 
 func goPluginDefaults(raw map[string]any) map[string]any {
 	return mergeNativeConfig(map[string]any{

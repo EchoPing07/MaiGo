@@ -31,7 +31,6 @@ MAIGO_APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
 MAIGO_PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 MAIGO_GOPROXY=https://goproxy.cn,direct
 MAIGO_GOSUMDB=sum.golang.google.cn
-MAIBOT_PLUGIN_DEP_INDEX_URLS=https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 Docker Hub 拉取基础镜像失败时，把 `deploy/daemon.json.example` 的
@@ -48,8 +47,8 @@ MAIBOT_WEB_PORT=8080 docker compose up -d
 
 ### 非 Docker
 
-Linux 需 cgo 与 `libwebp`。装好 `maibot-dashboard==1.10.8` 后把 `MAIBOT_DASHBOARD_DIR` 指向其 `dist`；
-装好 `maibot==1.4.8` 后把 `MAIBOT_PLUGIN_PYTHON` 指向该解释器（依赖集合见 Dockerfile）。
+从源码构建的 Linux 环境需 cgo 与 `libwebp`。装好 `maibot-dashboard==1.10.8` 后把 `MAIBOT_DASHBOARD_DIR` 指向其 `dist`。
+静态插件构建使用 Go 1.26.5 或以上工具链，可用 `MAIGO_PLUGIN_GO` 指定路径。Docker 镜像和 Linux 发布包自带工具链。
 非 Docker 首次启动需设置 `MAIBOT_SECRET_KEY`（`openssl rand -base64 32`）。
 
 systemd 宿主部署（静态二进制 + 自动部署）见 [deploy/host/README.md](deploy/host/README.md)：
@@ -57,11 +56,11 @@ CI 在 push `main` 时构建并通知服务器，服务器从镜像加速源拉�
 
 ## 适配器生命周期
 
-与 MaiBot 一样，Platform IO 中的插件网关驱动仅负责路由与投递。Python Runner 管理 Python 适配器的连接；Go 进程内适配器的连接由 Host 管理。网关重连只更新路由绑定，不重新启停适配器；禁用、重载和关停才停止连接。
+Platform IO 中的插件网关驱动负责路由与投递，插件宿主管理适配器连接。网关重连只更新路由绑定，禁用、重载和关停时停止连接。
 
 ## 榫卯（Sunmao）· Go 平台特调系统
 
-榫卯把 Go 专属优化装配到类型化槽位。上游功能和修复进入基线，不依赖榫卯开关。榫卯的 `compatibility` 不切换插件后端，也不等于 Python Runner；原生插件与 Python 兼容插件各自加载、运行和验收。
+榫卯把 Go 专属优化装配到类型化槽位。上游功能和修复进入基线。插件宿主独立管理 Go 原生插件与 Python 静态转译插件。
 
 - `internal/runtime/execution` — 执行模式与功能开关
 - `internal/runtime/execution/policy` — 插槽与注册表（`Slot[T]` / `Registry`）

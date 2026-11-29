@@ -73,11 +73,8 @@ func LoadManifestFromPluginPath(pluginPath, hostVersion string, requireEntrypoin
 	if err != nil || info.IsDir() {
 		return nil, []string{"缺少 _manifest.json"}, nil
 	}
-	if requireEntrypoint && !artifact.HasNativeEntrypoint(pluginPath) {
-		entrypoint := filepath.Join(pluginPath, "plugin.py")
-		if stat, statErr := os.Stat(entrypoint); statErr != nil || stat.IsDir() {
-			return nil, []string{"缺少 plugin.py"}, nil
-		}
+	if requireEntrypoint && artifact.PackageMode(pluginPath) == "" {
+		return nil, []string{"缺少 plugin.py 或当前平台的 Go 插件产物"}, nil
 	}
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {

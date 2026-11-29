@@ -39,7 +39,7 @@ func (s *Service) Uninstall(ctx context.Context, pluginID string) (map[string]an
 		return nil, err
 	}
 	s.reportStep("uninstall", pluginID, 30, "正在卸载运行中的插件: "+pluginName)
-	if artifact.HasNativeEntrypoint(pluginPath) {
+	if artifact.PackageMode(pluginPath) != "" {
 		if _, err := s.unloadRuntime(ctx, runtimePluginID); err != nil {
 			return nil, err
 		}

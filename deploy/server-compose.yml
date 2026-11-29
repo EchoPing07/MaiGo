@@ -16,8 +16,6 @@ services:
       MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED: "1"
       # 未设置时由入口脚本生成并保存到 data 卷的 .secret_key
       MAIBOT_SECRET_KEY: ${MAIBOT_SECRET_KEY:-}
-      # 插件 Python 依赖安装走国内镜像，直连 PyPI 太慢会长时间阻塞启动
-      MAIBOT_PLUGIN_DEP_INDEX_URLS: ${MAIBOT_PLUGIN_DEP_INDEX_URLS:-https://pypi.tuna.tsinghua.edu.cn/simple}
       HTTP_HOST: 0.0.0.0
     extra_hosts:
       - host.docker.internal:host-gateway
@@ -37,8 +35,6 @@ services:
       - maibot-plugins:/app/plugins
       - stickers:/app/stickers
       - media:/app/media
-      # Runner venv 必须可写才能安装插件依赖
-      - plugin-runtime:/app/plugin-runtime
     tmpfs:
       - /tmp
       - /app/temp
@@ -58,4 +54,3 @@ volumes:
   maibot-plugins:
   stickers:
   media:
-  plugin-runtime:

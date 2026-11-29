@@ -156,10 +156,10 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 	if err != nil {
 		return InstallResult{}, err
 	}
-	native := artifact.HasNativeEntrypoint(candidate)
-	wasNative := existing != "" && artifact.HasNativeEntrypoint(target)
-	if wasNative && !native {
-		return InstallResult{}, badRequestError("新版本缺少当前平台的 Go 插件产物")
+	managed := artifact.PackageMode(candidate) != ""
+	wasManaged := existing != "" && artifact.PackageMode(target) != ""
+	if wasManaged && !managed {
+		return InstallResult{}, badRequestError("新版本缺少插件入口")
 	}
 	if existing != "" {
 		if err := s.checkExistingCode(commitCtx, target, candidate, force); err != nil {
@@ -176,7 +176,7 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 			if err := checkTree(target); err != nil {
 				return err
 			}
-			if !wasNative {
+			if !wasManaged {
 				s.reportStep(operation, pluginID, 90, "正在停止旧版本插件，等待插件退出...")
 				unloaded, err := s.unloadRuntime(commitCtx, canonicalID)
 				if err != nil {
@@ -191,14 +191,14 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 				}
 			}
 		}
-		if native {
+		if managed {
 			if err := s.prepareGoPlugin(commitCtx, candidate); err != nil {
 				return err
 			}
 		}
 		s.reportStep(operation, pluginID, 95, "正在替换插件版本文件...")
 		var oldReceipt []byte
-		if native && existing != "" && force {
+		if managed && existing != "" && force {
 			oldReceipt, err = os.ReadFile(filepath.Join(target, releaseReceiptName))
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
@@ -208,11 +208,11 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 			return err
 		}
 		swapped = true
-		if native || existing == "" {
+		if managed || existing == "" {
 			// 整个目录移入时可能没有源码事件，首次安装必须主动同步运行时
 			s.reportStep(operation, pluginID, 98, "正在同步插件依赖并加载插件...")
 			if err := s.activateRuntime(commitCtx, canonicalID); err != nil {
-				if native {
+				if managed {
 					var restoreErr error
 					switch {
 					case existing == "":
@@ -228,7 +228,7 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 					default:
 						restoreErr = restorePluginDirectory(target, candidate, backup)
 					}
-					if wasNative {
+					if wasManaged {
 						restoreErr = s.restoreGoPluginRuntime(commitCtx, canonicalID, restoreErr)
 					}
 					swapped = false
@@ -236,7 +236,7 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 				}
 				return &MarketError{StatusCode: 409, Message: "插件文件已安装，但运行时加载失败：" + err.Error()}
 			}
-			if native {
+			if managed {
 				stopped = nil
 			}
 		}

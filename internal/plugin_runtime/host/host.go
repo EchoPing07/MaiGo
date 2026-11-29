@@ -34,6 +34,7 @@ type PluginRecord struct {
 	PluginType                string
 	RunnerGroup               RunnerGroup
 	GoArtifactDigest          string
+	GoArtifactMode            string
 	ConfigError               string
 	DefaultConfig             map[string]any
 	ConfigSchema              map[string]any

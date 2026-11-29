@@ -30,14 +30,15 @@ type goPluginRuntime struct {
 }
 
 type goPlugin struct {
-	process  *artifact.Process
-	prepared artifact.Prepared
-	record   PluginRecord
-	comps    []protocol.ComponentDeclaration
-	webui    map[string]any
-	config   map[string]any
-	dataDir  string
-	calls    atomic.Bool
+	process    *artifact.Process
+	prepared   artifact.Prepared
+	record     PluginRecord
+	comps      []protocol.ComponentDeclaration
+	webui      map[string]any
+	config     map[string]any
+	dataDir    string
+	runtimeDir string
+	calls      atomic.Bool
 
 	mu      sync.Mutex
 	active  bool
@@ -137,7 +138,7 @@ func (h *Host) goPluginSource(id string) string {
 		return ""
 	}
 	for _, dir := range h.InstalledPluginDirs() {
-		if candidate := pluginDirByManifestID(dir, id); candidate != "" && artifact.HasNativeEntrypoint(candidate) {
+		if candidate := pluginDirByManifestID(dir, id); candidate != "" && artifact.PackageMode(candidate) != "" {
 			return candidate
 		}
 	}
@@ -158,7 +159,7 @@ func (h *Host) goPluginIDs() []string {
 				continue
 			}
 			path := filepath.Join(dir, entry.Name())
-			if !artifact.HasNativeEntrypoint(path) {
+			if artifact.PackageMode(path) == "" {
 				continue
 			}
 			if id, ok := readManifestPluginID(path); ok && id != chinesetypo.PluginID && !IsNativeAdapter(id) {
@@ -176,6 +177,9 @@ func (h *Host) goPluginIDs() []string {
 
 // StartGoPlugins loads installed executable plugins via the same path used by WebUI.
 func (h *Host) StartGoPlugins(ctx context.Context) {
+	if _, err := h.ensureUsageTracking(); err != nil {
+		zap.L().Warn("启动插件使用时长记录失败", zap.Error(err))
+	}
 	remaining := h.goPluginIDs()
 	for len(remaining) > 0 {
 		retry := []string{}
@@ -275,6 +279,7 @@ func (h *Host) describeGoPlugin(p *goPlugin) error {
 	p.record = PluginRecord{
 		PluginID: m.ID, PluginVersion: m.Version, DisplayName: m.Name, PluginType: m.Type,
 		GoArtifactDigest: p.prepared.Digest,
+		GoArtifactMode:   string(p.prepared.Mode),
 		ConfigSchema:     meta.ConfigSchema, DefaultConfig: goPluginDefaults(meta.DefaultConfig),
 		Capabilities: m.Capabilities, ConfigReloadSubscriptions: meta.ConfigScopes,
 	}
@@ -315,7 +320,7 @@ func (h *Host) describeGoPlugin(p *goPlugin) error {
 
 // PrepareGoPlugin validates the staged package before the market swaps or stops an installed version.
 func (h *Host) PrepareGoPlugin(ctx context.Context, source string) error {
-	if !artifact.HasNativeEntrypoint(source) {
+	if artifact.PackageMode(source) == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, goPluginOperationTimeout)
@@ -331,6 +336,9 @@ func (h *Host) PrepareGoPlugin(ctx context.Context, source string) error {
 	}
 	if snapshot.ConfigError != "" {
 		return errors.New(snapshot.ConfigError)
+	}
+	if plugin.prepared.Mode == artifact.ModeStatic {
+		return writeInitialPluginConfig(ResolvePluginConfigPath(source), snapshot.NormalizedConfig)
 	}
 	return nil
 }
@@ -376,6 +384,12 @@ func (h *Host) applyGoPlugin(ctx context.Context, id string, reload bool) (strin
 		}
 		return "config_error", err
 	}
+	if candidate.prepared.Mode == artifact.ModeStatic {
+		if err := writeInitialPluginConfig(ResolvePluginConfigPath(source), snapshot.NormalizedConfig); err != nil {
+			candidate.process.Close()
+			return "config_error", err
+		}
+	}
 	if !snapshot.Enabled {
 		candidate.process.Close()
 		return "inactive", h.stopGoPlugin(ctx, id, old)
@@ -393,10 +407,14 @@ func (h *Host) replaceGoPlugin(ctx context.Context, old, candidate *goPlugin) er
 	if err != nil {
 		dataDir = filepath.Join(h.goPluginRoot(), "data", "plugins", candidate.prepared.ID)
 	}
-	if err := os.MkdirAll(dataDir, 0o750); err != nil {
-		return err
+	runtimeDir := filepath.Join(h.goPluginRoot(), "temp", "plugins", candidate.prepared.ID)
+	for _, dir := range []string{dataDir, runtimeDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
 	}
 	candidate.dataDir = dataDir
+	candidate.runtimeDir = runtimeDir
 	if old != nil {
 		if err := deactivateGoPlugin(ctx, old); err != nil {
 			return err
@@ -423,7 +441,7 @@ func (h *Host) replaceGoPlugin(ctx context.Context, old, candidate *goPlugin) er
 func (p *goPlugin) activate(ctx context.Context) error {
 	p.calls.Store(true)
 	_, err := p.process.Call(ctx, "plugin.activate", map[string]any{
-		"config_data": p.config, "source_dir": p.prepared.Source, "data_dir": p.dataDir,
+		"config_data": p.config, "source_dir": p.prepared.Source, "data_dir": p.dataDir, "runtime_dir": p.runtimeDir,
 	})
 	if err == nil {
 		p.resume()
@@ -562,6 +580,13 @@ func (h *Host) invokeGoPlugin(ctx context.Context, method, id string, args map[s
 	if err != nil {
 		if ctx.Err() != nil {
 			return protocol.Envelope{}, ctx.Err()
+		}
+		if p.prepared.Mode == artifact.ModeStatic {
+			switch method {
+			case "plugin.invoke_command", "plugin.invoke_tool", "plugin.invoke_action", methodPluginInvokeAPI,
+				methodPluginInvokeReplyExtension, methodPluginInvokeMessageGateway:
+				return request.MakeResponse(map[string]any{"success": false, "result": err.Error()}, nil), nil
+			}
 		}
 		return request.MakeErrorResponse(string(protocol.ErrorCodeCapabilityFailed), err.Error(), nil), nil
 	}

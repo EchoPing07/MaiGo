@@ -11,42 +11,21 @@ import (
 
 // NewRuntimeCoordinator 用插件运行时 Host 构造安装链所需的运行时协调器
 func NewRuntimeCoordinator(host *pluginruntime.Host) RuntimeCoordinator {
-	return &runtimeHostAdapter{host: host, pipeline: pluginruntime.NewPluginDependencyPipeline("")}
-}
-
-// NewRuntimeCoordinatorWithRunner 构造协调器并带上重启 Runner 所需的启动参数
-// 依赖环境变化后按同一套参数重启，避免丢失分组与 Python 解释器配置
-func NewRuntimeCoordinatorWithRunner(host *pluginruntime.Host, runnerOptions pluginruntime.StartRunnerOptions) RuntimeCoordinator {
-	return &runtimeHostAdapter{
-		host:          host,
-		pipeline:      pluginruntime.NewPluginDependencyPipeline(""),
-		runnerOptions: runnerOptions,
-	}
+	return &runtimeHostAdapter{host: host}
 }
 
 // runtimeHostAdapter 把 pluginruntime.Host 适配为 RuntimeCoordinator
 type runtimeHostAdapter struct {
 	host *pluginruntime.Host
-	// pipeline 安装后同步插件 Python 依赖，对齐 Python _sync_plugin_dependencies
-	pipeline *pluginruntime.PluginDependencyPipeline
-	// runnerOptions 依赖环境变化后重启 Runner 使用；零值时按默认第三方分组重启
-	runnerOptions pluginruntime.StartRunnerOptions
 }
 
-// ActivateInstalledPlugin 同步依赖后通过 Runner 加载刚安装的插件
-// 对齐 Python integration.py:345-360 activate_installed_plugin：
-// 先跑依赖流水线，环境或阻止列表变化时重启运行时，否则直接加载目标插件
+// ActivateInstalledPlugin 通过宿主加载已校验的插件版本。
 func (a *runtimeHostAdapter) ActivateInstalledPlugin(ctx context.Context, pluginID string) error {
 	if a == nil || a.host == nil {
 		return nil
 	}
 	if !a.host.ManagesGoPlugin(pluginID) {
-		syncResult, changed := a.host.SyncPluginDependencies(ctx, a.pipeline, a.host.PluginDirs(), nil)
-		if syncResult.EnvironmentChanged || len(changed) > 0 {
-			if err := a.host.RestartRunner(ctx, a.runnerOptions); err != nil {
-				return fmt.Errorf("安装后重启插件运行时失败: %w", err)
-			}
-		}
+		return fmt.Errorf("插件 %s 缺少可加载入口", pluginID)
 	}
 	result, err := a.host.ReloadPlugins(ctx, []string{pluginID}, "install", nil)
 	if err != nil {

@@ -217,13 +217,18 @@ func runNativePluginCommand(t *testing.T, dir, name string, args ...string) {
 
 func nativePluginZipRequest(t *testing.T, source string) *http.Request {
 	t.Helper()
-	var archive bytes.Buffer
-	writer := zip.NewWriter(&archive)
-	for _, path := range []string{
+	return pluginZipRequest(t, source, []string{
 		filepath.Join(source, "_manifest.json"),
 		filepath.Join(source, "resource.txt"),
 		artifact.NativeEntrypoint(source),
-	} {
+	})
+}
+
+func pluginZipRequest(t *testing.T, source string, files []string) *http.Request {
+	t.Helper()
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	for _, path := range files {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

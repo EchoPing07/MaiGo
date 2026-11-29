@@ -91,7 +91,7 @@ func (s *Service) InstallFromBranch(ctx context.Context, pluginID, repositoryURL
 	}
 	pluginName := safeString(manifest["name"])
 	version := safeString(manifest["version"])
-	if artifact.HasNativeEntrypoint(target) {
+	if artifact.PackageMode(target) != "" {
 		if err := s.prepareGoPlugin(ctx, target); err != nil {
 			return nil, errors.Join(err, RemoveTree(target))
 		}

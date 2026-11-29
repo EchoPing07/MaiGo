@@ -10,7 +10,7 @@ Group=maibot
 WorkingDirectory=/opt/maigo/app
 EnvironmentFile=/opt/maigo/maigo.env
 ExecStart=/opt/maigo/current/maigo run -d /opt/maigo/app
-# Worker 停机关停预算 60s + Runner 75s，Docker 部署用 70s 会截断落盘
+# 给 Bot 的排空和落盘留出完整停机预算。
 TimeoutStopSec=120
 Restart=always
 RestartSec=3

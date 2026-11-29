@@ -27,8 +27,6 @@ services:
       MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED: "1"
       # 未设置时由入口脚本生成并保存到 data 卷的 .secret_key
       MAIBOT_SECRET_KEY: ${MAIBOT_SECRET_KEY:-}
-      # 插件 Python 依赖安装走国内镜像，避免首次启用插件时长时间阻塞
-      MAIBOT_PLUGIN_DEP_INDEX_URLS: ${MAIBOT_PLUGIN_DEP_INDEX_URLS:-https://pypi.tuna.tsinghua.edu.cn/simple}
       # 容器内必须监听全部网卡，否则端口映射访问不到（对齐 MaiBot compose 的 HTTP_HOST）
       HTTP_HOST: 0.0.0.0
       # Go 常驻进程的堆上限；不设时按 GOGC=100 会把堆放大到存活量的两倍
@@ -47,11 +45,8 @@ services:
       - maibot-plugins:/app/plugins
       - stickers:/app/stickers
       - media:/app/media
-      # Runner venv 必须可写才能安装插件依赖
-      - plugin-runtime:/app/plugin-runtime
     tmpfs:
       - /tmp
-      # Runner 的非持久运行时目录（Python build_plugin_paths 会写 temp/plugins）
       - /app/temp
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:7468/health >/dev/null"]
@@ -69,4 +64,3 @@ volumes:
   maibot-plugins:
   stickers:
   media:
-  plugin-runtime:

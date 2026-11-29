@@ -65,11 +65,12 @@ type Plugin struct {
 
 type Context struct {
 	context.Context
-	PluginID  string
-	DataDir   string
-	SourceDir string
-	Config    map[string]any
-	callHost  func(context.Context, string, map[string]any) (map[string]any, error)
+	PluginID   string
+	DataDir    string
+	RuntimeDir string
+	SourceDir  string
+	Config     map[string]any
+	callHost   func(context.Context, string, map[string]any) (map[string]any, error)
 }
 
 func (c *Context) Call(capability string, args map[string]any) (any, error) {
@@ -119,6 +120,7 @@ type worker struct {
 	running    int
 	idle       chan struct{}
 	dataDir    string
+	runtimeDir string
 	sourceDir  string
 	config     map[string]any
 }
@@ -183,7 +185,7 @@ func (w *worker) dispatch(ctx context.Context, method string, args map[string]an
 func (w *worker) context(ctx context.Context) *Context {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return &Context{Context: ctx, PluginID: w.plugin.ID, DataDir: w.dataDir, SourceDir: w.sourceDir, Config: cloneConfig(w.config), callHost: w.peer.Call}
+	return &Context{Context: ctx, PluginID: w.plugin.ID, DataDir: w.dataDir, RuntimeDir: w.runtimeDir, SourceDir: w.sourceDir, Config: cloneConfig(w.config), callHost: w.peer.Call}
 }
 
 func cloneConfig(config map[string]any) map[string]any {
@@ -211,6 +213,7 @@ func cloneConfigValue(value any) any {
 func (w *worker) activate(ctx context.Context, args map[string]any) (map[string]any, error) {
 	w.mu.Lock()
 	w.dataDir, _ = args["data_dir"].(string)
+	w.runtimeDir, _ = args["runtime_dir"].(string)
 	w.sourceDir, _ = args["source_dir"].(string)
 	w.config, _ = args["config_data"].(map[string]any)
 	w.mu.Unlock()

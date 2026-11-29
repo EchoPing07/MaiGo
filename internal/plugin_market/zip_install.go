@@ -83,7 +83,7 @@ func (s *Service) InstallZipArchive(ctx context.Context, readerAt io.ReaderAt, s
 	} else if installed != "" {
 		return nil, conflictError("插件 %s 已安装，请先卸载后再从 ZIP 安装", manifest.ID)
 	}
-	if artifact.HasNativeEntrypoint(candidate) {
+	if artifact.PackageMode(candidate) != "" {
 		if err := s.prepareGoPlugin(ctx, candidate); err != nil {
 			return nil, err
 		}

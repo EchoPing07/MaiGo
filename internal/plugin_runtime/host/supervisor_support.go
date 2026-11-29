@@ -616,9 +616,14 @@ func (h *Host) ReconcileUsage() {
 	tracker.Reconcile(active)
 }
 
-// usageActivePluginIDsLocked 返回 Runner 已上报加载、未阻塞且无配置错误的插件；调用方需持有 h.mu
+// usageActivePluginIDsLocked 返回实际加载的插件，调用方持有 h.mu。
 func (h *Host) usageActivePluginIDsLocked() []string {
 	active := make(map[string]struct{})
+	for pluginID, rec := range h.plugins {
+		if rec.GoArtifactDigest != "" && rec.ConfigError == "" {
+			active[pluginID] = struct{}{}
+		}
+	}
 	for group, state := range h.runners {
 		if state == nil || !state.Started {
 			continue

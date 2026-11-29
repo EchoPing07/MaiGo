@@ -201,12 +201,12 @@ func (s *Service) updateNonGitPlugin(ctx context.Context, pluginID, pluginPath, 
 	if err := restoreKnownUserFiles(pluginPath, candidatePath); err != nil {
 		return nil, err
 	}
-	native := artifact.HasNativeEntrypoint(candidatePath)
-	wasNative := artifact.HasNativeEntrypoint(pluginPath)
-	if wasNative && !native {
-		return nil, badRequestError("新版本缺少当前平台的 Go 插件产物")
+	managed := artifact.PackageMode(candidatePath) != ""
+	wasManaged := artifact.PackageMode(pluginPath) != ""
+	if wasManaged && !managed {
+		return nil, badRequestError("新版本缺少插件入口")
 	}
-	if native {
+	if managed {
 		if err := s.prepareGoPlugin(ctx, candidatePath); err != nil {
 			return nil, err
 		}
@@ -221,12 +221,12 @@ func (s *Service) updateNonGitPlugin(ctx context.Context, pluginID, pluginPath, 
 	if err := os.Rename(candidatePath, pluginPath); err != nil {
 		return nil, fmt.Errorf("更新插件失败: %w", err)
 	}
-	if native {
+	if managed {
 		s.reportStep("update", pluginID, 98, "正在加载新版本插件...")
 		commitCtx := context.WithoutCancel(ctx)
 		if err := s.activateRuntime(commitCtx, oldManifestID); err != nil {
 			restoreErr := restorePluginDirectory(pluginPath, candidatePath, backupPath)
-			if wasNative {
+			if wasManaged {
 				restoreErr = s.restoreGoPluginRuntime(commitCtx, oldManifestID, restoreErr)
 			}
 			return nil, nativeActivationFailure(err, restoreErr)
@@ -407,7 +407,12 @@ func (s *Service) applyPluginCode(ctx context.Context, repositoryPath, target st
 		}
 	}
 	backup := filepath.Join(filepath.Dir(repositoryPath), ".update_backups", filepath.Base(repositoryPath)+"."+randomHex(16))
-	wasNative := artifact.HasNativeEntrypoint(repositoryPath)
+	wasManaged := artifact.PackageMode(repositoryPath) != ""
+	if wasManaged {
+		if err := s.prepareGitPlugin(applyCtx, repositoryPath, selected); err != nil {
+			return pullOutcome{Error: err.Error(), StatusCode: http.StatusConflict}
+		}
+	}
 	if err := backupCode(applyCtx, repositoryPath, backup, selected); err != nil {
 		return pullOutcome{Error: err.Error(), StatusCode: http.StatusInternalServerError}
 	}
@@ -417,16 +422,21 @@ func (s *Service) applyPluginCode(ctx context.Context, repositoryPath, target st
 		}
 		return pullOutcome{Error: err.Error(), StatusCode: http.StatusInternalServerError}
 	}
-	if native := artifact.HasNativeEntrypoint(repositoryPath); wasNative || native {
+	if managed := artifact.PackageMode(repositoryPath) != ""; wasManaged || managed {
 		var err error
-		if !native {
-			err = badRequestError("新版本缺少当前平台的 Go 插件产物")
-		} else if err = s.prepareGoPlugin(applyCtx, repositoryPath); err == nil {
-			err = s.activateRuntime(applyCtx, safeString(manifest["id"]))
+		if !managed {
+			err = badRequestError("新版本缺少插件入口")
+		} else {
+			if !wasManaged {
+				err = s.prepareGoPlugin(applyCtx, repositoryPath)
+			}
+			if err == nil {
+				err = s.activateRuntime(applyCtx, safeString(manifest["id"]))
+			}
 		}
 		if err != nil {
 			restoreErr := restoreCode(applyCtx, repositoryPath, backup)
-			if wasNative {
+			if wasManaged {
 				restoreErr = s.restoreGoPluginRuntime(applyCtx, safeString(installed["id"]), restoreErr)
 			}
 			failure := nativeActivationFailure(err, restoreErr)
@@ -434,6 +444,32 @@ func (s *Service) applyPluginCode(ctx context.Context, repositoryPath, target st
 		}
 	}
 	return pullOutcome{Success: true, BackupPath: backup}
+}
+
+func (s *Service) prepareGitPlugin(ctx context.Context, repositoryPath, commit string) error {
+	dir, err := workDirectory(filepath.Dir(repositoryPath), updateTmpDirectory)
+	if err != nil {
+		return err
+	}
+	candidate := filepath.Join(dir, filepath.Base(repositoryPath)+"."+randomHex(16))
+	if _, err := runPluginGit(ctx, repositoryPath, "worktree", "add", "--detach", candidate, commit); err != nil {
+		return err
+	}
+	defer func() {
+		if _, err := runPluginGit(ctx, repositoryPath, "worktree", "remove", "--force", candidate); err != nil {
+			zap.L().Warn("清理插件预检工作树失败", zap.String("path", candidate), zap.Error(err))
+		}
+	}()
+	if artifact.PackageMode(candidate) == "" {
+		return badRequestError("新版本缺少插件入口")
+	}
+	if err := checkTree(candidate); err != nil {
+		return err
+	}
+	if err := restoreKnownUserFiles(repositoryPath, candidate); err != nil {
+		return err
+	}
+	return s.prepareGoPlugin(ctx, candidate)
 }
 
 // gitFailureDetail 对齐 stderr.strip() or stdout.strip()
