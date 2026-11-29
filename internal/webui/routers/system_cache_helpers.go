@@ -589,7 +589,7 @@ func openSQLiteFile(path string) (*sql.DB, error) {
 		return nil, errors.New("数据库路径不是普通文件")
 	}
 	// mode=rwc 允许 VACUUM；只读统计也走同一打开方式，文件不存在时上层已判断
-	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(5000)"
+	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(30000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -879,6 +879,25 @@ func removeDirectoryContents(directory string) (int, int64) {
 		_ = os.Remove(dir)
 	}
 	return removedFiles, removedBytes
+}
+
+// removeEmptyParentDirs 对齐 Python _remove_empty_parent_dirs：自 start 向上删除空目录，止于 stop
+func removeEmptyParentDirs(startDir, stopDir string) {
+	stop := filepath.Clean(stopDir)
+	current := filepath.Clean(startDir)
+	for current != stop {
+		if !isPathWithin(current, stop) {
+			break
+		}
+		if err := os.Remove(current); err != nil {
+			break
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current = parent
+	}
 }
 
 func removeDirectFiles(directory string) (int, int64) {

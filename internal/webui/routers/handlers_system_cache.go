@@ -82,7 +82,24 @@ func (d Deps) handleSystemLocalCache(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, cached)
 		return
 	}
-	writeJSON(w, http.StatusOK, storeLocalCacheStats(buildLocalCacheStatsResponse(paths)))
+	response := buildLocalCacheStatsResponse(paths)
+	d.enrichCacheDirectoryDBRecords(r.Context(), &response)
+	writeJSON(w, http.StatusOK, storeLocalCacheStats(response))
+}
+
+func (d Deps) enrichCacheDirectoryDBRecords(ctx context.Context, response *localCacheStatsResponse) {
+	if d.Memory == nil || d.Memory.GetDB() == nil {
+		return
+	}
+	db := d.Memory.GetDB().WithContext(ctx)
+	for i := range response.Directories {
+		switch response.Directories[i].Key {
+		case "images":
+			response.Directories[i].DBRecords = countImageRecords(db, imagesystem.ImageTypeImage)
+		case "emoji":
+			response.Directories[i].DBRecords = countImageRecords(db, imagesystem.ImageTypeEmoji)
+		}
+	}
 }
 
 func (d Deps) handleSystemDatabaseStats(w http.ResponseWriter, r *http.Request) {
@@ -484,15 +501,17 @@ func (d Deps) handleSystemCacheImageDelete(w http.ResponseWriter, r *http.Reques
 	if !valid {
 		return
 	}
+	cacheRoot, _, _ := d.cacheImageRoot(paths, request.Target)
 	info, err := os.Stat(file)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "删除本地缓存图片失败: " + err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "删除" + label + "缓存文件失败"})
 		return
 	}
 	if err := os.Remove(file); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "删除本地缓存图片失败: " + err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "删除" + label + "缓存文件失败"})
 		return
 	}
+	removeEmptyParentDirs(filepath.Dir(file), cacheRoot)
 	imageType, _ := cacheImageRecordType(request.Target)
 	deleted, _ := d.deleteImageRecordsForFile(r.Context(), paths.Root, imageType, file)
 	invalidateLocalCacheStatsCache()
@@ -531,12 +550,12 @@ func (d Deps) handleSystemCacheImagesBulkDelete(w http.ResponseWriter, r *http.R
 		writeSystemBadJSON(w, err)
 		return
 	}
-	root, _, valid := d.cacheImageRoot(paths, request.Target)
+	cacheRoot, _, valid := d.cacheImageRoot(paths, request.Target)
 	if !valid {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "target 必须是 images 或 emoji"})
 		return
 	}
-	allItems := buildCacheImageItems(root)
+	allItems := buildCacheImageItems(cacheRoot)
 	items := allItems
 	message := ""
 	switch request.Mode {
@@ -575,7 +594,7 @@ func (d Deps) handleSystemCacheImagesBulkDelete(w http.ResponseWriter, r *http.R
 		return
 	}
 	imageType, _ := cacheImageRecordType(request.Target)
-	removedFiles, removedBytes, removedRecords := deleteCacheImageItemsWithRecords(r.Context(), d, paths.Root, imageType, items)
+	removedFiles, removedBytes, removedRecords := deleteCacheImageItemsWithRecords(r.Context(), d, paths.Root, cacheRoot, imageType, items)
 	invalidateLocalCacheStatsCache()
 	writeJSON(w, http.StatusOK, withRemovedRecords(
 		cacheCleanupResult(request.Target, message, removedFiles, removedBytes), removedRecords))

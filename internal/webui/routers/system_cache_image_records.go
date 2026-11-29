@@ -3,10 +3,13 @@ package webuiapi
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"MaiGo/internal/chat/image_system"
 	emojisystem "MaiGo/internal/emoji_system"
+
+	"gorm.io/gorm"
 )
 
 type imageRecordDeleteResult struct {
@@ -107,8 +110,16 @@ func deleteEmojiThumbnailFiles(hashes []string) (files int, bytes int64) {
 	return files, bytes
 }
 
+func countImageRecords(db *gorm.DB, imageType string) int64 {
+	var total int64
+	if err := db.Model(&imagesystem.ImageRecord{}).Where("image_type = ?", imageType).Count(&total).Error; err != nil {
+		return 0
+	}
+	return total
+}
+
 func deleteCacheImageItemsWithRecords(
-	ctx context.Context, d Deps, root, imageType string, items []cacheImageItem,
+	ctx context.Context, d Deps, instanceRoot, cacheRoot, imageType string, items []cacheImageItem,
 ) (int, int64, int) {
 	removedFiles, removedBytes, removedRecords := 0, int64(0), 0
 	for _, item := range items {
@@ -119,9 +130,10 @@ func deleteCacheImageItemsWithRecords(
 		if err := os.Remove(item.FullPath); err != nil {
 			continue
 		}
+		removeEmptyParentDirs(filepath.Dir(item.FullPath), cacheRoot)
 		removedFiles++
 		removedBytes += info.Size()
-		deleted, err := d.deleteImageRecordsForFile(ctx, root, imageType, item.FullPath)
+		deleted, err := d.deleteImageRecordsForFile(ctx, instanceRoot, imageType, item.FullPath)
 		if err == nil {
 			removedRecords += deleted.removedRecords
 			removedFiles += deleted.thumbnailFiles
