@@ -23,19 +23,18 @@ import (
 func TestNativeChineseTypoWebUI(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(host.EnvPluginProjectRoot, "")
-	t.Setenv(host.EnvPluginSpawn, "0")
 	h := host.NewHost()
 	h.SetInstanceRoot(root)
 	ctx := context.Background()
 	const id = chinesetypo.PluginID
 	status, err := h.ApplyPluginConfig(ctx, id)
-	if err != nil || status != "success" || h.HasActiveRunner() {
+	if err != nil || status != "success" {
 		t.Fatalf("cold start without Python: %q, %v", status, err)
 	}
 	if h.LoadedPluginVersions()[id] != "1.0.0" {
 		t.Fatalf("native plugin version is missing from the Host catalog: %#v", h.LoadedPluginVersions())
 	}
-	h.SyncPluginDependencies(ctx, nil, nil, nil)
+	h.SyncPluginDependencies(ctx, nil, nil)
 	if h.BlockedPluginReasons()[id] == "" {
 		t.Fatal("Python Runner may load a second copy of the plugin")
 	}

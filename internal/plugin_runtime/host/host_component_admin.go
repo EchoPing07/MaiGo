@@ -125,7 +125,7 @@ func (a *hostComponentAdmin) UpdatePluginConfig(ctx context.Context, pluginID, k
 	return configData, nil
 }
 
-// pluginConfigPath 按 Runner 插件目录定位 <plugin_dir>/<plugin_id>/config.toml
+// pluginConfigPath 按插件目录定位 <plugin_dir>/<plugin_id>/config.toml
 func (h *Host) pluginConfigPath(pluginID string) (string, error) {
 	if pluginID == chinesetypo.PluginID {
 		return h.builtinTypoConfigPath(), nil
@@ -133,25 +133,7 @@ func (h *Host) pluginConfigPath(pluginID string) (string, error) {
 	if source := h.goPluginSource(pluginID); source != "" {
 		return ResolvePluginConfigPath(source), nil
 	}
-	h.mu.RLock()
-	var dirs []string
-	for _, state := range h.runners {
-		if state != nil {
-			dirs = append(dirs, state.PluginDirs...)
-			dirs = append(dirs, state.TrustedPluginDirs...)
-		}
-	}
-	h.mu.RUnlock()
-	if len(dirs) == 0 {
-		for _, dir := range filepath.SplitList(os.Getenv(EnvPluginDirs)) {
-			if strings.TrimSpace(dir) != "" {
-				dirs = append(dirs, dir)
-			}
-		}
-	}
-	if len(dirs) == 0 {
-		dirs = []string{filepath.Join("data", "plugins"), "plugins"}
-	}
+	dirs := h.PluginDirs()
 	for _, root := range dirs {
 		root = strings.TrimSpace(root)
 		if root == "" {

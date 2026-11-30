@@ -33,13 +33,9 @@ func (h *Host) hookSubscriptionEnabled(sub hooks.Subscription) bool {
 	return !found || enabled
 }
 
-// HasActiveRunner 是否存在已握手的 Runner 连接
-func (h *Host) HasActiveRunner() bool {
-	return h.activeRPCServer() != nil
-}
-
+// HasPluginInvoker 报告指定插件是否具备可直接调用的运行时。
 func (h *Host) HasPluginInvoker(pluginID string) bool {
-	return h.goPluginInstance(pluginID) != nil || h.HasPluginBackend(pluginID) || h.HasActiveRunner()
+	return h.goPluginInstance(pluginID) != nil || h.HasPluginBackend(pluginID)
 }
 
 // InvokeHookHandler 调用插件注册的 HOOK_HANDLER。
@@ -96,20 +92,6 @@ func hookHandlerFullName(sub hooks.Subscription) string {
 		return sub.HandlerName
 	}
 	return sub.PluginID
-}
-
-func (h *Host) activeRPCServer() *RPCServer {
-	if h == nil {
-		return nil
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for _, state := range h.runners {
-		if state != nil && state.rpc != nil && state.rpc.HasActiveConnection() {
-			return state.rpc
-		}
-	}
-	return nil
 }
 
 func parseHookHandlerPayload(payload map[string]any) hooks.HandlerResult {

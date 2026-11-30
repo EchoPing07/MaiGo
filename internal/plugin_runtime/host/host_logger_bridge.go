@@ -12,7 +12,7 @@ import (
 
 const runnerRuntimeLoggerName = "plugin_runtime.runtime"
 
-// SetLogSink 注入 Runner 日志出口；为 nil 时写入全局 zap logger
+// SetLogSink 注入插件日志出口；为 nil 时写入全局 zap logger
 func (h *Host) SetLogSink(sink func(pluginID string, entry protocol.RunnerLogEntry)) {
 	if h == nil {
 		return
@@ -22,7 +22,7 @@ func (h *Host) SetLogSink(sink func(pluginID string, entry protocol.RunnerLogEnt
 	h.mu.Unlock()
 }
 
-// HandleRunnerLogs 处理 runner.log_batch 广播，返回接受条数；对齐 host/logger_bridge.py
+// HandleRunnerLogs 处理 bridge.log_batch 日志批次，返回接受条数；对齐 host/logger_bridge.py
 func (h *Host) HandleRunnerLogs(pluginID string, entries []protocol.RunnerLogEntry) int {
 	if h == nil {
 		return 0
@@ -45,7 +45,7 @@ func (h *Host) HandleRunnerLogs(pluginID string, entries []protocol.RunnerLogEnt
 
 func normalizeRunnerLogEntry(entry protocol.RunnerLogEntry) protocol.RunnerLogEntry {
 	name := strings.TrimSpace(entry.LoggerName)
-	// 对齐 Python RunnerLogBridge：Runner 内部运行时日志统一归到 plugin_runtime.runtime，插件日志保留原名
+	// 对齐 Python RunnerLogBridge：运行时内部日志统一归到 plugin_runtime.runtime，插件日志保留原名
 	if strings.HasPrefix(name, "plugin_runtime.") {
 		name = runnerRuntimeLoggerName
 	}
@@ -73,7 +73,7 @@ func writeRunnerLogRecord(entry protocol.RunnerLogEntry) {
 	if entry.LoggerName != "" {
 		logger = logger.Named(entry.LoggerName)
 	}
-	// Python 把 timestamp_ms 写回 LogRecord.created/msecs，日志时刻取 Runner 侧而非宿主收到时刻
+	// Python 把 timestamp_ms 写回 LogRecord.created/msecs，日志时刻取插件运行时侧而非宿主收到时刻
 	fields := make([]zap.Field, 0, 3)
 	if entry.TimestampMS != 0 {
 		fields = append(fields, zap.Int64("timestamp_ms", entry.TimestampMS))

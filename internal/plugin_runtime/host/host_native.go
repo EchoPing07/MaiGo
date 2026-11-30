@@ -143,7 +143,7 @@ func (h *Host) ResolveNativePluginConfigPath(pluginID string) (string, error) {
 	return h.resolveNativePluginConfigPath(pluginID)
 }
 
-// resolveNativePluginConfigPath 解析原生适配器 config.toml；无 Runner 时也能落盘
+// resolveNativePluginConfigPath 解析原生适配器 config.toml；无外部运行时也能落盘
 func (h *Host) resolveNativePluginConfigPath(pluginID string) (string, error) {
 	pluginID = strings.TrimSpace(pluginID)
 	if pluginID == "" {

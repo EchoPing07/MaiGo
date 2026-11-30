@@ -251,7 +251,7 @@ func decodeSpeechPreset(raw map[string]any) providerformats.SpeechPreset {
 	return preset
 }
 
-// hostPluginLLMInvoker 把 internal/llm 的 Provider 调用桥接回 Runner RPC
+// hostPluginLLMInvoker 把 internal/llm 的 Provider 调用桥接回插件运行时
 type hostPluginLLMInvoker struct {
 	host *Host
 }

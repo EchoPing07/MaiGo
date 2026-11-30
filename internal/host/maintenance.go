@@ -5,7 +5,6 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,15 +21,12 @@ import (
 
 // HostMaintenance 串行执行会改动共享环境的维护操作
 type HostMaintenance struct {
-	supervisor               *Supervisor
-	mu                       sync.Mutex
-	depMu                    sync.Mutex
-	busy                     atomic.Bool
-	dependencyWG             sync.WaitGroup
-	dependencyRunning        atomic.Bool
-	updateRequested          atomic.Bool
-	dependencyError          string
-	failedDependencySnapshot string
+	supervisor      *Supervisor
+	mu              sync.Mutex
+	depMu           sync.Mutex
+	busy            atomic.Bool
+	updateRequested atomic.Bool
+	dependencyError string
 }
 
 // NewHostMaintenance 创建维护控制器
@@ -89,34 +85,9 @@ func (m *HostMaintenance) ManageBot(botID, action, name string) (map[string]any,
 	return m.supervisor.Manage(botID, action, name)
 }
 
-// QueuePluginDependencies 在控制回执后异步准备插件依赖
-func (m *HostMaintenance) QueuePluginDependencies() {
-	if !m.dependencyRunning.CompareAndSwap(false, true) {
-		return
-	}
-	m.dependencyWG.Add(1)
-	go func() {
-		defer m.dependencyWG.Done()
-		defer m.dependencyRunning.Store(false)
-		if _, err := m.InstallPluginDependencies(context.Background()); err != nil {
-			m.depMu.Lock()
-			m.dependencyError = err.Error()
-			m.depMu.Unlock()
-		}
-	}()
-}
-
-// Finish 等待后台依赖准备结束，避免安装中途关闭宿主
+// Finish 等待维护操作结束，避免关闭宿主时截断落盘
 func (m *HostMaintenance) Finish(ctx context.Context) {
-	done := make(chan struct{})
-	go func() {
-		m.dependencyWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
+	_ = ctx
 }
 
 // UpdateRoot 自更新检查的代码根目录
@@ -246,7 +217,7 @@ func (m *HostMaintenance) TransferData(botID string, operation func() error) err
 	return nil
 }
 
-// PluginDependencyReport 汇总全部 Bot 的依赖声明
+// PluginDependencyReport 汇总全部 Bot 的插件依赖声明
 type PluginDependencyReport struct {
 	Bots            []map[string]any `json:"bots"`
 	Requirements    []map[string]any `json:"requirements"`
@@ -254,154 +225,70 @@ type PluginDependencyReport struct {
 	Conflicts       []string         `json:"conflicts"`
 }
 
-// AnalyzePluginDependencies 只读汇总所有已初始化 Bot 的完整插件依赖声明
+// AnalyzePluginDependencies 只读汇总所有已初始化 Bot 的插件 Manifest 依赖声明。
+// Python 包由 python_bridge 在加载时安装，宿主不再探测共享环境。
 func (m *HostMaintenance) AnalyzePluginDependencies(ctx context.Context) (PluginDependencyReport, error) {
+	_ = ctx
 	bots, err := m.supervisor.workspace.Registry.ListBots()
 	if err != nil {
 		return PluginDependencyReport{}, err
 	}
 	report := PluginDependencyReport{Bots: []map[string]any{}, Requirements: []map[string]any{}, AllRequirements: []map[string]any{}, Conflicts: []string{}}
-	merged := map[string]*pluginruntime.PluginRequirement{}
+	merged := map[string]*pluginDependencyDeclaration{}
 	for _, bot := range bots {
 		if bot.Initialization != "initialized" {
 			continue
 		}
 		dirs := pluginDirsForBot(bot.Directory)
-		analysis, err := pluginruntime.AnalyzePluginRequirements(ctx, maintenanceRoot(), dirs)
-		if err != nil {
-			return PluginDependencyReport{}, err
-		}
-		names := make([]string, 0, len(analysis.Requirements))
-		for _, item := range analysis.Requirements {
+		names := make([]string, 0)
+		for _, item := range pluginruntime.ScanPythonPackageRequirements(dirs) {
 			names = append(names, item.Requirement)
 			entry := merged[item.Requirement]
 			if entry == nil {
-				copyItem := item
-				entry = &copyItem
-				entry.PluginIDs = nil
+				entry = &pluginDependencyDeclaration{Requirement: item.Requirement, PackageName: item.PackageName, VersionSpec: item.VersionSpec}
 				merged[item.Requirement] = entry
 			}
-			for _, pluginID := range item.PluginIDs {
-				origin := bot.Name + " (" + bot.BotID + ") / " + pluginID
-				entry.PluginIDs = append(entry.PluginIDs, origin)
-				if item.InstalledVersion != nil && !item.Satisfied {
-					report.Conflicts = append(report.Conflicts, origin+" 要求 "+item.Requirement+"，当前安装 "+*item.InstalledVersion)
-				}
-			}
+			entry.PluginIDs = append(entry.PluginIDs, bot.Name+" ("+bot.BotID+") / "+item.PluginID)
 		}
 		report.Bots = append(report.Bots, map[string]any{"bot_id": bot.BotID, "name": bot.Name, "requirements": names})
 	}
 	for _, entry := range merged {
 		sort.Strings(entry.PluginIDs)
 		entry.PluginIDs = uniqueStringValues(entry.PluginIDs)
-		payload := map[string]any{
+		report.AllRequirements = append(report.AllRequirements, map[string]any{
 			"requirement": entry.Requirement, "package": entry.PackageName, "version_spec": entry.VersionSpec,
-			"satisfied": entry.Satisfied, "installed_version": entry.InstalledVersion, "plugin_ids": entry.PluginIDs,
-		}
-		report.AllRequirements = append(report.AllRequirements, payload)
-		if entry.InstalledVersion == nil {
-			report.Requirements = append(report.Requirements, payload)
-		}
+			"plugin_ids": entry.PluginIDs,
+		})
 	}
 	sort.Slice(report.AllRequirements, func(i, j int) bool {
 		return report.AllRequirements[i]["requirement"].(string) < report.AllRequirements[j]["requirement"].(string)
 	})
-	sort.Slice(report.Requirements, func(i, j int) bool {
-		return report.Requirements[i]["requirement"].(string) < report.Requirements[j]["requirement"].(string)
-	})
 	return report, nil
 }
 
-// InstallPluginDependencies 停止全部 Bot 后安装共享环境缺失依赖
+type pluginDependencyDeclaration struct {
+	Requirement string
+	PackageName string
+	VersionSpec string
+	PluginIDs   []string
+}
+
+// InstallPluginDependencies 报告依赖声明；实际安装由 python_bridge 在插件加载时完成。
 func (m *HostMaintenance) InstallPluginDependencies(ctx context.Context) (map[string]any, error) {
-	return m.installPluginDependencies(ctx, false)
-}
-
-// InstallPluginDependenciesAutomatic 启动流程自动补装；相同失败声明只自动尝试一次
-func (m *HostMaintenance) InstallPluginDependenciesAutomatic(ctx context.Context) (map[string]any, error) {
-	return m.installPluginDependencies(ctx, true)
-}
-
-func (m *HostMaintenance) installPluginDependencies(ctx context.Context, automatic bool) (result map[string]any, err error) {
-	unlock, err := m.tryLock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
 	report, err := m.AnalyzePluginDependencies(ctx)
 	if err != nil {
 		return nil, err
 	}
-	snapshotBytes, _ := json.Marshal(report.Bots)
-	snapshot := string(snapshotBytes)
-	if automatic {
-		m.depMu.Lock()
-		failed := m.failedDependencySnapshot
-		message := m.dependencyError
-		m.depMu.Unlock()
-		if failed == snapshot && (len(report.Requirements) > 0 || len(report.Conflicts) > 0) {
-			if message == "" {
-				message = "插件依赖准备失败"
-			}
-			return nil, errors.New(message)
-		}
-	}
-	defer func() {
-		m.depMu.Lock()
-		if err != nil {
-			m.failedDependencySnapshot = snapshot
-			m.dependencyError = err.Error()
-		} else {
-			m.failedDependencySnapshot = ""
-			m.dependencyError = ""
-		}
-		m.depMu.Unlock()
-	}()
-	if len(report.Conflicts) > 0 {
-		return nil, errors.New("插件依赖与共享环境冲突，未修改环境：\n" + strings.Join(report.Conflicts, "\n"))
-	}
-	if len(report.Requirements) == 0 {
-		return map[string]any{"installed": false, "bots": report.Bots, "requirements": report.Requirements, "conflicts": report.Conflicts}, nil
-	}
-	if err := m.supervisor.EnterMaintenance(); err != nil {
-		return nil, err
-	}
-	installed := false
-	defer m.supervisor.LeaveMaintenance()
-	// 停止期间插件可能变化，安装前重新读取
-	current, err := m.AnalyzePluginDependencies(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(current.Requirements) != len(report.Requirements) {
-		return nil, errors.New("插件依赖发生变化，已取消安装，请重新检查")
-	}
-	bots, err := m.supervisor.workspace.Registry.ListBots()
-	if err != nil {
-		return nil, err
-	}
-	dirs := make([]string, 0, len(bots))
-	for _, bot := range bots {
-		if bot.Initialization == "initialized" {
-			dirs = append(dirs, pluginDirsForBot(bot.Directory)...)
-		}
-	}
-	changed, message, err := pluginruntime.InstallMissingRequirements(ctx, maintenanceRoot(), dirs)
-	if err != nil {
-		return nil, err
-	}
-	if !changed && message != "" {
-		return nil, errors.New(message)
-	}
-	installed = changed
-	verified, err := m.AnalyzePluginDependencies(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(verified.Requirements) > 0 || len(verified.Conflicts) > 0 {
-		return nil, errors.New("安装后依赖检查未通过")
-	}
-	return map[string]any{"installed": installed, "bots": verified.Bots, "requirements": verified.Requirements, "conflicts": verified.Conflicts}, nil
+	return map[string]any{
+		"installed": false, "bots": report.Bots, "requirements": report.Requirements,
+		"all_requirements": report.AllRequirements, "conflicts": report.Conflicts,
+		"message": "Python 插件依赖由 python_bridge 在插件加载时安装",
+	}, nil
+}
+
+// InstallPluginDependenciesAutomatic 启动流程调用；依赖由 python_bridge 管理，无需宿主安装。
+func (m *HostMaintenance) InstallPluginDependenciesAutomatic(ctx context.Context) (map[string]any, error) {
+	return m.InstallPluginDependencies(ctx)
 }
 
 func pluginDirsForBot(directory string) []string {

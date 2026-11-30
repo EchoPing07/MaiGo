@@ -64,14 +64,14 @@ type HandlerResult struct {
 // HandlerFunc 进程内 Hook 回调
 type HandlerFunc func(ctx context.Context, kwargs map[string]any) (HandlerResult, error)
 
-// Subscription Hook 订阅：本地 Handler 和/或 Runner 侧 HOOK_HANDLER（PluginID+HandlerName）
+// Subscription Hook 订阅：本地 Handler 和/或插件侧 HOOK_HANDLER（PluginID+HandlerName）
 type Subscription struct {
 	HookName    string
 	PluginID    string
 	HandlerName string
 	Mode        HandlerMode
 	Priority    HandlerPriority
-	SourceRank  int // 0 内置 Runner 组，1 第三方
+	SourceRank  int // 0 内置组，1 第三方
 	ErrorPolicy string
 	TimeoutMS   int64 // 处理器级超时，0 表示回退 Hook 默认
 	Handler     HandlerFunc

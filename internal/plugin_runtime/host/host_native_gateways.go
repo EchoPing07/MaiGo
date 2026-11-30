@@ -13,7 +13,7 @@ import (
 )
 
 // EnsureNativeMessageGateways 为进程内适配器登记 MESSAGE_GATEWAY 组件声明
-// Python Runner 被 block 后不会再 register_components；原生侧必须本地声明，否则
+// Python 插件被阻断后不会再 register_components；原生侧必须本地声明，否则
 // UpdateMessageGatewayState / RouteMessage 会因「未声明消息网关」失败。
 func (h *Host) EnsureNativeMessageGateways() {
 	if h == nil || h.components == nil {

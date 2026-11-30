@@ -123,7 +123,7 @@ func (h *Host) goPluginRoot() string {
 	return root
 }
 
-// InstalledPluginDirs includes the instance plugin directory with or without a Runner.
+// InstalledPluginDirs 返回实例插件目录与 Host.PluginDirs 的合集。
 func (h *Host) InstalledPluginDirs() []string {
 	dirs := h.PluginDirs()
 	instance := filepath.Join(h.goPluginRoot(), "plugins")

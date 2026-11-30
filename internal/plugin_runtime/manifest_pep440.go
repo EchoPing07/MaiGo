@@ -1,15 +1,13 @@
 package pluginruntime
 
 import (
-	"fmt"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
 
-// PEP440Version 是插件依赖分析所需的 Python 版本子集
-// 覆盖 epoch、release、pre/post/dev 与 local 标记，比较顺序对齐 packaging
+// PEP440Version 是 Manifest 版本约束匹配所需的 Python 版本子集。
+// 覆盖 epoch、release、pre/post/dev 与 local 标记，比较顺序对齐 packaging。
 type PEP440Version struct {
 	Epoch   int
 	Release []int
@@ -242,12 +240,6 @@ func compareInt(left, right int) int {
 	}
 }
 
-func pep440VersionKey(version PEP440Version) string {
-	return fmt.Sprintf("%d!%v|%s:%d:%t|%d:%t|%d:%t|%s", version.Epoch, version.Release,
-		version.PreKind, version.PreNum, version.HasPre, version.PostNum, version.HasPost,
-		version.DevNum, version.HasDev, version.Local)
-}
-
 // PEP440Specifier 是单个版本约束子句
 type PEP440Specifier struct {
 	Operator string
@@ -395,60 +387,29 @@ func (set PEP440SpecifierSet) ContainsText(raw string, version PEP440Version) bo
 	return true
 }
 
-// RequirementsMayOverlap 粗略判断两个约束集合是否存在交集
-// 对齐 Python ManifestValidator 的候选版本探测法
-func RequirementsMayOverlap(left, right PEP440SpecifierSet) bool {
-	candidates := buildPEP440CandidateVersions(left, right)
-	for _, candidate := range candidates {
-		if left.Contains(candidate) && right.Contains(candidate) {
-			return true
+var pep440PackageNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+var pep440PluginIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)+$`)
+
+// CanonicalizePythonPackageName 对齐 packaging.utils.canonicalize_name
+func CanonicalizePythonPackageName(name string) string {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	var builder strings.Builder
+	previousSeparator := false
+	for _, char := range normalized {
+		switch char {
+		case '-', '_', '.':
+			if !previousSeparator {
+				builder.WriteByte('-')
+			}
+			previousSeparator = true
+		default:
+			builder.WriteRune(char)
+			previousSeparator = false
 		}
 	}
-	return false
+	return strings.Trim(builder.String(), "-")
 }
 
-func buildPEP440CandidateVersions(sets ...PEP440SpecifierSet) []PEP440Version {
-	candidates := []PEP440Version{{Release: []int{0, 0, 0}}}
-	seen := map[string]struct{}{pep440VersionKey(candidates[0]): {}}
-	for _, set := range sets {
-		for _, specifier := range set.Specifiers {
-			if specifier.Operator == "===" {
-				continue
-			}
-			release := specifier.Version.Release
-			if specifier.HasWild {
-				release = specifier.Wildcard
-			}
-			for _, candidate := range expandPEP440Boundary(release) {
-				key := pep440VersionKey(candidate)
-				if _, exists := seen[key]; exists {
-					continue
-				}
-				seen[key] = struct{}{}
-				candidates = append(candidates, candidate)
-			}
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return ComparePEP440(candidates[i], candidates[j]) < 0
-	})
-	return candidates
-}
-
-func expandPEP440Boundary(release []int) []PEP440Version {
-	parts := make([]int, 3)
-	copy(parts, release)
-	candidates := []PEP440Version{
-		{Release: []int{parts[0], parts[1], parts[2]}},
-		{Release: []int{parts[0], parts[1], parts[2] + 1}},
-	}
-	switch {
-	case parts[2] > 0:
-		candidates = append(candidates, PEP440Version{Release: []int{parts[0], parts[1], parts[2] - 1}})
-	case parts[1] > 0:
-		candidates = append(candidates, PEP440Version{Release: []int{parts[0], parts[1] - 1, 999}})
-	case parts[0] > 0:
-		candidates = append(candidates, PEP440Version{Release: []int{parts[0] - 1, 999, 999}})
-	}
-	return candidates
+func isSafePythonPluginID(pluginID string) bool {
+	return pep440PluginIDPattern.MatchString(pluginID)
 }

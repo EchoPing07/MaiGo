@@ -1,4 +1,4 @@
-// Package protocol 定义 Host ↔ Runner RPC 信封与载荷，对齐 src/plugin_runtime/protocol/
+// Package protocol 定义 Host ↔ 插件运行时 RPC 信封与载荷，对齐 src/plugin_runtime/protocol/
 package protocol
 
 import (
@@ -30,17 +30,17 @@ const (
 	ConfigReloadScopeModel ConfigReloadScope = "model"
 )
 
-// Envelope RPC 统一消息封装；序列化：Envelope → map → MsgPack
+// Envelope RPC 统一消息封装；go_native 走 JSON-RPC，gRPC Bridge 走强类型帧与 JSON 负载
 type Envelope struct {
-	ProtocolVersion string         `msgpack:"protocol_version" json:"protocol_version"`
-	RequestID       int64          `msgpack:"request_id" json:"request_id"`
-	MessageType     MessageType    `msgpack:"message_type" json:"message_type"`
-	Method          string         `msgpack:"method" json:"method"`
-	PluginID        string         `msgpack:"plugin_id" json:"plugin_id"`
-	TimestampMS     int64          `msgpack:"timestamp_ms" json:"timestamp_ms"`
-	TimeoutMS       int64          `msgpack:"timeout_ms" json:"timeout_ms"`
-	Payload         map[string]any `msgpack:"payload" json:"payload"`
-	Error           map[string]any `msgpack:"error,omitempty" json:"error,omitempty"`
+	ProtocolVersion string         `json:"protocol_version"`
+	RequestID       int64          `json:"request_id"`
+	MessageType     MessageType    `json:"message_type"`
+	Method          string         `json:"method"`
+	PluginID        string         `json:"plugin_id"`
+	TimestampMS     int64          `json:"timestamp_ms"`
+	TimeoutMS       int64          `json:"timeout_ms"`
+	Payload         map[string]any `json:"payload"`
+	Error           map[string]any `json:"error,omitempty"`
 }
 
 // NewRequestEnvelope 构造出站请求信封

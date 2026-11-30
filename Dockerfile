@@ -43,7 +43,8 @@ ARG APK_MIRROR
 ENV TZ=Asia/Shanghai
 # 数据库是 SQLite（对齐 MaiBot src/common/database/database.py:33），
 # 库文件在 /app/data/MaiBot.db，随 data 卷一起备份，无需 postgresql 客户端
-# git 供插件市场下载/更新插件使用
+# git 供插件市场下载/更新插件使用；python3 供可选桌宠脚本。
+# Python 插件由独立 python_bridge 运行：托管模式需挂载 python_bridge/ 并安装 uv，远程模式由外部容器拨号接入。
 RUN if [ "$APK_MIRROR" != "dl-cdn.alpinelinux.org" ]; then \
         sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories; \
     fi && \
@@ -55,8 +56,6 @@ COPY --from=build /usr/local/share/licenses/rlottie /usr/share/licenses/rlottie
 COPY internal/services/html_render/playwright/LICENSE internal/services/html_render/playwright/NOTICE /usr/share/licenses/maigo/playwright/
 COPY plugins/built_in/chinese_typo/*.LICENSE plugins/built_in/chinese_typo/*.NOTICE /usr/share/licenses/maigo/chinese_typo/
 COPY --chown=maibot:maibot --from=dashboard /out/maibot_dashboard/dist /app/dashboard/dist
-# 插件转译使用随宿主发布的 Go 工具链，构建缓存写入实例数据目录。
-COPY --from=build /usr/local/go /app/go
 COPY --chown=maibot:maibot internal/desktop_pet/presets /app/desktop_pet/presets
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # config/data/logs/plugins 与 media/stickers 一样预建并改属主，供命名卷首次挂载时继承

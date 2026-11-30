@@ -80,7 +80,7 @@ func (i qqOfficialAPIInvoker) InvokeAPI(ctx context.Context, pluginID, component
 	if i.host == nil {
 		return nil, fmt.Errorf("Host 未初始化")
 	}
-	// identity 只走 snowluma LocalAPI 短路；未就绪则跳过，绝不落到 Python Runner
+	// identity 只走 snowluma LocalAPI 短路；未就绪则跳过，绝不落到 Python 插件运行时
 	apis := i.host.APIRegistry()
 	if apis == nil {
 		return nil, fmt.Errorf("snowluma LocalAPI 未就绪")

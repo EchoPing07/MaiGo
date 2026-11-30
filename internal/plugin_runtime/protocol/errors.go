@@ -28,7 +28,7 @@ const (
 	ErrorCodeWebConfigInvalid ErrorCode = "E_WEB_SERVICE_CONFIG_INVALID"
 )
 
-// RPCError Host ↔ Runner RPC 异常
+// RPCError Host ↔ 插件运行时 RPC 异常
 type RPCError struct {
 	Code    ErrorCode
 	Message string

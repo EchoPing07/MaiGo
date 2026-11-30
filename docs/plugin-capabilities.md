@@ -40,19 +40,21 @@
 
 `send.forward` 经 `platformio.ForwardNodesFromPluginMessages` 转成 `SegmentForward`，由 Platform IO 选择 onebot/maim 合并转发出站；空节点或非法消息段返回真实错误，不降级为多条文本。
 
-## Supervisor
+## 插件运行时
 
-`Host` 维护每个 RunnerGroup 的阶段状态（`starting`/`waiting_ready`/`running`/`stopping`/`restarting`/`failed`），`StartRunner` 在 Python 子进程模式下进入 `waiting_ready`，`runner.ready` 到达后转 `running`；`WaitForRunnerReady` 支持启动超时。`StartRunnerGroups` 按内置、第三方顺序启动，失败或就绪超时逆序回滚；`StopRunnerGroupsReverse` 逆序关停。`DefaultRunnerGroupPlan` 给内置组传入 trusted 目录与 `trusted_or_adapter` 过滤，第三方组使用 `not_adapter`。`RestartRunner` 受 `SetMaxRestartAttempts` 限制，重启成功后按已注册但未加载的插件调用 `plugin.recover`，并清零重启计数。
+`Host` 通过 `PluginBackend` 选择插件后端：`go_native` 由 `host/go_plugins.go` 的进程内客户端承接，Python 插件由 `grpcbridge.Server` 注册的后端承接。`sendPluginRequest` 统一分发 `plugin.invoke_*` 与 `plugin.config_*`；后端未连接时返回明确的运行时未连接错误。
+
+gRPC Bridge 由 `MAIGO_GRPC_BRIDGE_MODE` 控制：`managed` 只在存在启用中的 Python 插件时拉起 `python_bridge`，`remote` 监听固定地址等待外部进程拨号，`disabled` 关闭监听。`Host.EnsurePythonBridgePlugin` 供插件市场与启停流程等待目标插件注册完成。
 
 ## 插件组件
 
-六类组件均可注册、查询与执行：ACTION（转 legacy TOOL，`Host.ExecuteAction`）、TOOL（`plugin.invoke_tool`）、COMMAND（`plugin.invoke_command`）、MESSAGE_GATEWAY（`host.route_message` / `host.update_message_gateway_state`）、HOME_CARD（`Host.HomeCards`）、REPLY_EXTENSION（`plugin.invoke_reply_extension`）。HOOK_HANDLER/EVENT_HANDLER 由 Hook 注册表与事件分发处理，API 由 API 注册表处理。
+六类组件均可注册、查询与执行：ACTION（转 legacy TOOL，`Host.ExecuteTool`）、TOOL（`plugin.invoke_tool`）、COMMAND（`plugin.invoke_command`）、MESSAGE_GATEWAY（`host.route_message` / `host.update_message_gateway_state`）、HOME_CARD（`Host.HomeCards`）、REPLY_EXTENSION（`plugin.invoke_reply_extension`）。HOOK_HANDLER/EVENT_HANDLER 由 Hook 注册表与事件分发处理，API 由 API 注册表处理。
 
 LLM Provider 由 `LLMProviderRegistry` 管理并按插件替换/清理，冲突与重复声明返回与 Python 一致的错误；插件 Provider 同步到主 LLM 解析器。`plugin.register_components` 返回 `registered_components/registered_apis/llm_providers/message_gateways`，`plugin.unregister_plugin` 返回 `removed_apis/removed_llm_providers`。
 
 ## 插件工具执行（LLM tool）
 
-`Host.ExecuteTool` 对齐 `component_query.invoke_tool_as_tool`：按短名查找当前会话可用的 TOOL，校验 `platforms`，构造 `stream_id`/`chat_id`/`group_id`/`user_id`/`platform` 上下文（`plugin.invoke_action` 额外写 `action_data`），调用 Runner 的 `plugin.invoke_tool`，并解析 dict、`[success, message]`、`content_items` 等返回形状。
+`Host.ExecuteTool` 对齐 `component_query.invoke_tool_as_tool`：按短名查找当前会话可用的 TOOL，校验 `platforms`，构造 `stream_id`/`chat_id`/`group_id`/`user_id`/`platform` 上下文（`plugin.invoke_action` 额外写 `action_data`），调用插件运行时的 `plugin.invoke_tool`，并解析 dict、`[success, message]`、`content_items` 等返回形状。
 
 文件能力开启且会话非空时，`Host` 会通过 `FileScopeIssuer`（由 `filesvc.Service` 实现）签发 1 小时 `file_scope`，写入 payload 的 `_file_scope`，执行结束 defer `Revoke`。Agent 的 `pluginTool` 用真实 `chat_sessions.session_id` 作为 scope 会话，因此 `files.*` 能按聊天流隔离。
 
@@ -60,11 +62,11 @@ Agent 只暴露 Host 中 `enabled`、非 legacy ACTION、非 `visibility=hidden`
 
 ## 插件命令执行（聊天命令）
 
-`Host.ExecuteCommand` 对齐 `component_query._build_command_executor`：按短名匹配 COMMAND 后，向 Runner 发送 `plugin.invoke_command`，参数为 `text`、`stream_id`、`group_id`、`platform`、`user_id`、`is_local_operator`、`matched_groups`，并附 `message`（不含二进制）与可用时的 `plugin_config`。
+`Host.ExecuteCommand` 对齐 `component_query._build_command_executor`：按短名匹配 COMMAND 后，向插件运行时发送 `plugin.invoke_command`，参数为 `text`、`stream_id`、`group_id`、`platform`、`user_id`、`is_local_operator`、`matched_groups`，并附 `message`（不含二进制）与可用时的 `plugin_config`。
 
 返回值解析 `payload.success` 与 `payload.result`：`[success, response, intercept]` 取 response 与 intercept，其他值作为文本；RPC 异常按失败、拦截等级 1 处理。Agent 在 `chat.receive.after_process` 后调用，先检查聊天级禁用命令、`plugin.disabled_commands` 与 `permission=operator` 白名单，再触发 `chat.command.before_execute` / `chat.command.after_execute`，`continue_process=false` 时落库并跳过思考链。
 
-`/pm` 插件管理命令优先走 Python 侧内置插件 `src/plugins/built_in/plugin_management`。Runner 未显式传入插件目录时，`StartRunnerOptionsFromSpawnConfig` 会按 Python 语义自动发现内置目录 `src/plugins/built_in`、实例 `plugins` 目录与 `MAIBOT_PLUGIN_DIRS`；Host 提供 `DefaultRunnerGroupPlan` 的内置/第三方双 Supervisor 计划（内置组 trusted 目录、第三方组独立），main 尚未切换时仍可由单个 third_party Runner 同时承载两类插件。Python 插件未加载时，Host 在 `NewHost` 注册本地 COMMAND 组件 `builtin.plugin-management.management` 兜底，支持 `/pm help`、`/pm plugin list|list_enabled|load|unload|reload`、`/pm component list|enable|disable`、`/pm config get|set`、`/pm alias list|add|remove` 与 `/pm cmd|command` 目录；若 Python 插件随后注册同名组件，会按既有替换语义覆盖本地兜底。本地别名持久化到插件 `config.toml`（保注释 merge），`/pm cmd pic` 读取 `webui.webui_style` 后经 `render.html2png` 生成目录图片，单图走 `send.image`、多图走 `send.forward`；事件处理器的 `local` 启停按会话生效。
+`/pm` 插件管理命令由 Host 在 `NewHost` 注册的本地 COMMAND 组件 `builtin.plugin-management.management` 提供兜底，支持 `/pm help`、`/pm plugin list|list_enabled|load|unload|reload`、`/pm component list|enable|disable`、`/pm config get|set`、`/pm alias list|add|remove` 与 `/pm cmd|command` 目录；若插件注册同名组件则按既有替换语义覆盖本地兜底。插件目录由 `Host.PluginDirs()` 汇总 `MAIBOT_PLUGIN_DIRS`、内置目录与实例 `plugins`。本地别名持久化到插件 `config.toml`（保注释 merge），`/pm cmd pic` 读取 `webui.webui_style` 后经 `render.html2png` 生成目录图片，单图走 `send.image`、多图走 `send.forward`；事件处理器的 `local` 启停按会话生效。
 
 ## 核心抽象
 
@@ -74,9 +76,9 @@ Agent 只暴露 Host 中 `enabled`、非 legacy ACTION、非 `visibility=hidden`
 
 `cap.call` 成功时 Envelope payload 为 `{ "success": true, "result": <能力处理器返回值> }`；各能力处理器返回值对齐 Python mixin（通常内含 `"success": true` 与 `value`/`messages`/`result` 字段）。
 
-## 依赖流水线
+## 依赖管理
 
-`internal/plugin_runtime/dependency_pipeline.go` 移植 `src/plugin_runtime/dependency_pipeline.py`：扫描插件 `_manifest.json`（跳过明确禁用插件与保留目录），按 PEP 440 解析版本约束，检测主程序约束冲突与插件间冲突，合并缺失依赖并用 `uv pip install` 或 `python -m pip install` 补装。安装按 `[tool.uv].index` 顺序逐源尝试，附带 `constraint-dependencies` 与当前环境全量版本约束文件；失败只记录并让插件继续尝试加载。`Host.SyncPluginDependencies` 把最终阻止列表写回 Host 并返回变化插件。
+`Host.SyncPluginDependencies` 只汇总 Manifest 冲突、适配器迁移与进程内承接原因，并把阻止列表写回 Host。Python 包依赖由 `python_bridge/maigo_bridge/env_manager.py` 在插件加载时安装，宿主不再调用 `pip`/`uv`，也不再探测共享 Python 环境。`/api/host/maintenance/plugin-dependencies` 返回各 Bot 的依赖声明摘要，安装操作提示依赖归属 `python_bridge`。
 
 ## Docker 布局迁移
 

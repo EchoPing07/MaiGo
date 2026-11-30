@@ -1,14 +1,14 @@
 package pluginruntime
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
+
+	"MaiGo/plugins/sdk"
 )
 
 // ManifestValidator 是插件 Manifest v2 的严格校验器
@@ -16,22 +16,13 @@ type ManifestValidator struct {
 	ProjectRoot string
 	HostVersion string
 	SDKVersion  string
-	PythonBin   string
 	// ForcePluginCompatibility 跳过 Host / SDK 版本范围校验，仅记录告警
 	ForcePluginCompatibility bool
-	// SkipPythonPackageDependencies 关闭 Python 包依赖与运行环境校验
+	// SkipPythonPackageDependencies 保留调用方开关；Python 包依赖由 python_bridge 安装，宿主不做环境探测
 	SkipPythonPackageDependencies bool
-	// InstalledVersions 用于测试或宿主已有环境快照；非 nil 时不再启动 Python 查询
-	InstalledVersions map[string]string
-	// InstalledVersionsLoader 可覆盖默认的 Python 环境查询
-	InstalledVersionsLoader func(ctx context.Context) (map[string]string, error)
 
-	hostResolved       bool
-	sdkResolved        bool
-	installedResolved  bool
-	installedVersions  map[string]string
-	hostRequirements   map[string]pythonRequirement
-	requirementsLoaded bool
+	hostResolved bool
+	sdkResolved  bool
 }
 
 // NewManifestValidator 构造默认校验器
@@ -39,11 +30,7 @@ func NewManifestValidator(projectRoot string) *ManifestValidator {
 	if strings.TrimSpace(projectRoot) == "" {
 		projectRoot = ResolveInstanceRoot()
 	}
-	pythonBin := strings.TrimSpace(os.Getenv(EnvPluginPython))
-	if pythonBin == "" {
-		pythonBin = defaultPythonBin(projectRoot)
-	}
-	return &ManifestValidator{ProjectRoot: projectRoot, PythonBin: pythonBin}
+	return &ManifestValidator{ProjectRoot: projectRoot}
 }
 
 // ParseManifest 校验原始 Manifest 字典，skipRuntimeValidation 用于解析禁用插件
@@ -122,47 +109,6 @@ func (validator *ManifestValidator) validateRuntimeCompatibility(manifest *Plugi
 			*warnings = append(*warnings, "SDK 版本超出插件声明范围，已放行: "+message+" (当前 SDK: "+sdkVersion+")")
 		}
 	}
-	if validator.SkipPythonPackageDependencies {
-		return
-	}
-	validator.validatePythonPackageDependencies(manifest, errors, warnings)
-}
-
-func (validator *ManifestValidator) validatePythonPackageDependencies(manifest *PluginManifest, errors *[]string, warnings *[]string) {
-	if len(manifest.PythonPackageDependencies) == 0 {
-		return
-	}
-	installed := validator.resolveInstalledVersions()
-	hostRequirements := validator.resolveHostRequirements()
-	for _, dependency := range manifest.PythonPackageDependencies {
-		spec, valid := ParsePEP440SpecifierSet(dependency.VersionSpec)
-		if !valid {
-			*errors = append(*errors, "Python 包依赖 "+dependency.PackageName+" 的版本约束无效: "+dependency.VersionSpec)
-			continue
-		}
-		normalizedName := CanonicalizePythonPackageName(dependency.PackageName)
-		installedVersion, installedOK := installed[normalizedName]
-		if installedOK && strings.TrimSpace(installedVersion) != "" {
-			if !manifestVersionMatchesSpecifier(installedVersion, dependency.VersionSpec) {
-				*warnings = append(*warnings, "Python 包依赖版本不匹配: "+dependency.PackageName+
-					" 需要 "+dependency.VersionSpec+"，当前运行环境为 "+installedVersion+"，沿用已安装版本并尝试加载")
-			}
-			continue
-		}
-		hostRequirement, exists := hostRequirements[normalizedName]
-		if !exists {
-			continue
-		}
-		if RequirementsMayOverlap(hostRequirement.SpecSet, spec) {
-			continue
-		}
-		hostSpecifier := strings.TrimSpace(hostRequirement.Specifier)
-		if hostSpecifier == "" {
-			hostSpecifier = "任意版本"
-		}
-		*errors = append(*errors, "Python 包依赖冲突: "+dependency.PackageName+" 需要 "+dependency.VersionSpec+
-			"，主程序依赖约束为 "+hostSpecifier)
-	}
 }
 
 func (validator *ManifestValidator) resolveHostVersion() string {
@@ -185,57 +131,8 @@ func (validator *ManifestValidator) resolveSDKVersion() string {
 		return ""
 	}
 	validator.sdkResolved = true
-	validator.SDKVersion = validator.pipeline().localSDKVersion()
+	validator.SDKVersion = sdk.ContractVersion
 	return validator.SDKVersion
-}
-
-func (validator *ManifestValidator) resolveInstalledVersions() map[string]string {
-	if validator.installedResolved {
-		return validator.installedVersions
-	}
-	validator.installedResolved = true
-	installed := map[string]string{}
-	if validator.InstalledVersions != nil {
-		for name, version := range validator.InstalledVersions {
-			installed[CanonicalizePythonPackageName(name)] = version
-		}
-	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		var loaded map[string]string
-		var err error
-		if validator.InstalledVersionsLoader != nil {
-			loaded, err = validator.InstalledVersionsLoader(ctx)
-		} else {
-			loaded, err = validator.pipeline().installedVersionMap(ctx)
-		}
-		if err == nil {
-			for name, version := range loaded {
-				installed[CanonicalizePythonPackageName(name)] = version
-			}
-		}
-	}
-	if sdkVersion := validator.pipeline().localSDKVersion(); sdkVersion != "" {
-		installed[CanonicalizePythonPackageName("maibot-plugin-sdk")] = sdkVersion
-	}
-	validator.installedVersions = installed
-	return installed
-}
-
-func (validator *ManifestValidator) resolveHostRequirements() map[string]pythonRequirement {
-	if validator.requirementsLoaded {
-		return validator.hostRequirements
-	}
-	validator.requirementsLoaded = true
-	validator.hostRequirements = validator.pipeline().loadHostDependencyRequirements()
-	return validator.hostRequirements
-}
-
-func (validator *ManifestValidator) pipeline() *PluginDependencyPipeline {
-	return &PluginDependencyPipeline{
-		ProjectRoot: validator.projectRoot(),
-		PythonBin:   strings.TrimSpace(validator.PythonBin),
-	}
 }
 
 func (validator *ManifestValidator) projectRoot() string {

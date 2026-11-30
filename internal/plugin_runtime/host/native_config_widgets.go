@@ -244,11 +244,11 @@ func (h *Host) qqOfficialConfigWidgets(ctx context.Context, actionID string) (ma
 	return map[string]any{
 		"widgets": widgets,
 		"states": map[string]any{
-			"connection":  widgetState(connectionText, tone, false, true, nil, nil),
-			"login":       widgetState(loginSnap.Message, "neutral", false, loginVisible, image, expires),
-			"login_start": widgetState("", "neutral", loginSnap.State == "creating" || loginSnap.State == "saving", true, nil, nil),
+			"connection":   widgetState(connectionText, tone, false, true, nil, nil),
+			"login":        widgetState(loginSnap.Message, "neutral", false, loginVisible, image, expires),
+			"login_start":  widgetState("", "neutral", loginSnap.State == "creating" || loginSnap.State == "saving", true, nil, nil),
 			"login_cancel": widgetState("", "neutral", !active, true, nil, nil),
-			"reconnect":   widgetState("", "neutral", !configured || active, true, nil, nil),
+			"reconnect":    widgetState("", "neutral", !configured || active, true, nil, nil),
 		},
 	}, nil
 }

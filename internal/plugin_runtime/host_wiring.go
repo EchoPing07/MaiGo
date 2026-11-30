@@ -29,16 +29,12 @@ import (
 // pluginruntime.Host 引用与全部方法保持不变。
 type Host = host.Host
 
-// RunnerState Runner 组运行状态
-type RunnerState = host.RunnerState
-
 // NewHost 构造插件运行时宿主
 //
-// 构造后立即注入集成层能力：依赖流水线与 manifest 冲突扫描器。
-// 未注入时 Host 会跳过对应步骤而不是报错，保证单测与最小化部署可用。
+// 构造后注入 manifest 冲突扫描器。未注入时 Host 会跳过对应步骤而不是报错，
+// 保证单测与最小化部署可用。
 func NewHost() *host.Host {
 	instance := host.NewHost()
-	instance.SetDependencyRunner(NewPluginDependencyPipeline(""))
 	instance.SetManifestConflictScanner(manifestConflictScanner{})
 	instance.SetGoPluginValidator(func(source string, loaded map[string]string, checkDependencies bool) error {
 		validator := NewManifestValidator("")
@@ -106,26 +102,6 @@ const (
 	desktopPetBlockedReason = "桌宠已合并到主程序，请在主程序配置中启用 desktop_pet.enabled；旧待办和窗口位置继续沿用。"
 )
 
-// SyncBlockedReasons 实现 host.DependencyRunner
-//
-// 把流水线的完整结果投影成 Host 关心的三项：阻止原因、环境是否变化、
-// 安装失败原因。InstallRequirements 只用于流水线内部日志，不外传。
-func (p *PluginDependencyPipeline) SyncBlockedReasons(
-	ctx context.Context,
-	pluginDirs []string,
-	initialBlocked map[string]string,
-) host.DependencySyncResult {
-	if p == nil {
-		return host.DependencySyncResult{BlockedPluginReasons: initialBlocked}
-	}
-	result := p.Execute(ctx, pluginDirs, initialBlocked)
-	return host.DependencySyncResult{
-		BlockedPluginReasons: result.BlockedPluginReasons,
-		EnvironmentChanged:   result.EnvironmentChanged,
-		InstallError:         result.InstallError,
-	}
-}
-
 // logBlockedPluginDetails 把阻止原因明细打到日志，便于运维定位
 func logBlockedPluginDetails(reasons map[string]string) {
 	if len(reasons) == 0 {
@@ -149,8 +125,6 @@ func logBlockedPluginDetails(reasons map[string]string) {
 type InstanceBotConfig = host.InstanceBotConfig
 
 const (
-	// EnvLocalPluginSDKPath 本地插件 SDK 路径环境变量
-	EnvLocalPluginSDKPath = host.EnvLocalPluginSDKPath
 	// EnvPluginPython 插件使用的 Python 解释器环境变量
 	EnvPluginPython = host.EnvPluginPython
 )
@@ -160,8 +134,13 @@ func ResolveInstanceRoot() string {
 	return host.ResolveInstanceRoot()
 }
 
-// defaultPythonBin 返回默认的 Python 解释器；projectRoot 有 .venv 时优先使用
-func defaultPythonBin(projectRoot string) string {
+// ResolvePluginProjectRoot 解析 MaiBot / MaiGo Python 项目根
+func ResolvePluginProjectRoot() string {
+	return host.ResolvePluginProjectRoot()
+}
+
+// DefaultPythonBin 返回项目使用的 Python 解释器
+func DefaultPythonBin(projectRoot string) string {
 	return host.DefaultPythonBin(projectRoot)
 }
 
@@ -173,8 +152,6 @@ func defaultPythonBin(projectRoot string) string {
 type (
 	// DesktopPetButtonContribution 桌宠按钮贡献
 	DesktopPetButtonContribution = host.DesktopPetButtonContribution
-	// StartRunnerOptions 启动 Runner 子进程的参数
-	StartRunnerOptions = host.StartRunnerOptions
 	// PluginMessageGatewayPort 消息网关端口
 	PluginMessageGatewayPort = host.PluginMessageGatewayPort
 	// PluginGatewayDriverSpec 插件网关驱动注册参数
@@ -201,11 +178,6 @@ const (
 	// EnvPluginProjectRoot 插件项目根目录环境变量
 	EnvPluginProjectRoot = host.EnvPluginProjectRoot
 )
-
-// LoadSpawnConfigFromEnv 从环境变量加载 Runner 启动配置
-func LoadSpawnConfigFromEnv() host.SpawnConfig {
-	return host.LoadSpawnConfigFromEnv()
-}
 
 type (
 	// PluginSessionFilter 会话过滤条件
@@ -284,8 +256,6 @@ const (
 	MaxWebUIArgumentBytes = host.MaxWebUIArgumentBytes
 	// MaxWebUIArgumentDepth WebUI 参数嵌套上限
 	MaxWebUIArgumentDepth = host.MaxWebUIArgumentDepth
-	// RunnerGroupThirdParty 第三方插件分组
-	RunnerGroupThirdParty = host.RunnerGroupThirdParty
 )
 
 var (
@@ -293,17 +263,12 @@ var (
 	NewUploadStore = host.NewUploadStore
 	// WebUIRequiredCapabilities WebUI 扩展所需能力
 	WebUIRequiredCapabilities = host.WebUIRequiredCapabilities
-	// DefaultRunnerPluginDirs 按分组返回缺省插件目录与受信目录
-	DefaultRunnerPluginDirs = host.DefaultRunnerPluginDirs
 	// ResolvePluginConfigPath 解析插件配置文件位置
 	ResolvePluginConfigPath = host.ResolvePluginConfigPath
 )
 
 // DefaultRuntimeSettings 返回默认运行时配置
 func DefaultRuntimeSettings() RuntimeSettings { return host.DefaultRuntimeSettings() }
-
-// LogSpawnSkipped 记录跳过启动 Runner 的原因
-func LogSpawnSkipped(cfg host.SpawnConfig, reason error) { host.LogSpawnSkipped(cfg, reason) }
 
 // RegisterHostCapabilities 注册全部 Host 能力实现
 func RegisterHostCapabilities(h *host.Host, deps HostCapabilityDeps) ([]string, error) {
@@ -313,11 +278,6 @@ func RegisterHostCapabilities(h *host.Host, deps HostCapabilityDeps) ([]string, 
 // SetAdapterPolicyBlockedCloser 设置适配器策略被阻止时的清理回调
 func SetAdapterPolicyBlockedCloser(closer func(ctx context.Context) error) {
 	host.SetAdapterPolicyBlockedCloser(closer)
-}
-
-// StartRunnerOptionsFromSpawnConfig 从 spawn 配置构造启动参数
-func StartRunnerOptionsFromSpawnConfig(cfg host.SpawnConfig, base StartRunnerOptions) StartRunnerOptions {
-	return host.StartRunnerOptionsFromSpawnConfig(cfg, base)
 }
 
 // RuntimeSettingsFromConfig 从配置构造运行时设置

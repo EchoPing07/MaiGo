@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     init: true
     read_only: true
-    # 进程关停预算是 Worker 50s + Runner 15s，Docker 默认 10s 会截断落盘
+    # 进程关停预算是 Worker 50s + 插件运行时 15s，Docker 默认 10s 会截断落盘
     stop_grace_period: 70s
     environment:
       MAIBOT_INSTANCE_DIR: /app
@@ -17,6 +17,10 @@ services:
       # 未设置时由入口脚本生成并保存到 data 卷的 .secret_key
       MAIBOT_SECRET_KEY: ${MAIBOT_SECRET_KEY:-}
       HTTP_HOST: 0.0.0.0
+      # Python 插件 gRPC Bridge：managed 按需拉起本地 python_bridge，remote 由外部容器拨号
+      MAIGO_GRPC_BRIDGE_MODE: ${MAIGO_GRPC_BRIDGE_MODE:-managed}
+      MAIGO_GRPC_BRIDGE_LISTEN: ${MAIGO_GRPC_BRIDGE_LISTEN:-}
+      MAIGO_GRPC_BRIDGE_TOKEN: ${MAIGO_GRPC_BRIDGE_TOKEN:-}
     extra_hosts:
       - host.docker.internal:host-gateway
     # 宿主机首个 DNS 会把 cnb.cool 解析成 169.254.1.44（被 SSRF 防护拦下），

@@ -28,7 +28,7 @@ type APIEntry struct {
 	TimeoutMS       int64
 	FullName        string
 	RegistryKey     string
-	// localHandler 进程内本地 API 执行器；非空时 InvokeAPI 短路，不走 Runner。
+	// localHandler 进程内本地 API 执行器；非空时 InvokeAPI 短路，不走插件运行时。
 	// 返回值为业务结果 V（可为 map/list/nil），由 InvokeAPI 包装为 {success,result}。
 	localHandler func(ctx context.Context, pluginID, componentName string, args map[string]any) (any, error)
 }

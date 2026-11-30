@@ -33,6 +33,13 @@ type PluginManifestDependency struct {
 	VersionSpec string `json:"version_spec"`
 }
 
+// PythonPackageDependency 记录单个插件对某个 Python 包的依赖声明
+type PythonPackageDependency struct {
+	Type        string `json:"type"`
+	PackageName string `json:"name"`
+	VersionSpec string `json:"version_spec"`
+}
+
 // PluginManifestLLMProvider 是 Manifest 中静态声明的 LLM Provider
 type PluginManifestLLMProvider struct {
 	ClientType  string `json:"client_type"`

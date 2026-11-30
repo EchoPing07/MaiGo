@@ -14,16 +14,16 @@ import (
 	"github.com/google/uuid"
 	toml "github.com/pelletier/go-toml/v2"
 
-	"MaiGo/internal/plugin_runtime/runner"
+	"MaiGo/internal/plugin_runtime/host"
 )
 
 const (
-	qqOfficialAdapterPluginID   = "Mai-with-u.qq-adapter"
-	telegramAdapterPluginID     = "maibot-team.telegram-adapter"
-	telegramAdapterLegacyID     = "Sengoku.telegram-adapter"
+	qqOfficialAdapterPluginID    = "Mai-with-u.qq-adapter"
+	telegramAdapterPluginID      = "maibot-team.telegram-adapter"
+	telegramAdapterLegacyID      = "Sengoku.telegram-adapter"
 	weixinClawbotAdapterPluginID = "maibot-team.weixin-clawbot-adapter"
 	weixinClawbotAdapterLegacyID = "local.weixin-clawbot-adapter"
-	builtinAdapterBackupRoot    = ".builtin-backups"
+	builtinAdapterBackupRoot     = ".builtin-backups"
 )
 
 // MigrateQQOfficialAdapter 迁移 QQ 官方适配器的外部安装
@@ -42,7 +42,7 @@ func MigrateWeixinClawbotAdapter(projectRoot, instanceRoot string) (string, erro
 }
 
 func migrateBuiltinAdapter(projectRoot, instanceRoot, pluginID, directoryName, displayName string, legacyIDs ...string) (string, error) {
-	builtinRoot := runner.DefaultBuiltinPluginDir(projectRoot)
+	builtinRoot := host.DefaultBuiltinPluginDir(projectRoot)
 	if strings.TrimSpace(builtinRoot) == "" {
 		return "", nil
 	}
@@ -50,7 +50,7 @@ func migrateBuiltinAdapter(projectRoot, instanceRoot, pluginID, directoryName, d
 	if !isRegularFile(filepath.Join(builtin, "_manifest.json")) {
 		return "", nil
 	}
-	root := runner.DefaultThirdPartyPluginDir(instanceRoot)
+	root := host.DefaultThirdPartyPluginDir(instanceRoot)
 	if strings.TrimSpace(root) == "" {
 		return "", nil
 	}

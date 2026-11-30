@@ -46,7 +46,7 @@ func normalizeComponentType(raw string) (string, error) {
 	return componentType, nil
 }
 
-// ApplyPluginComponents 应用 Runner 上报的组件声明，返回写入的 Hook 订阅数量
+// ApplyPluginComponents 应用插件上报的组件声明，返回写入的 Hook 订阅数量
 //
 // 语义对齐 component_registry.register_plugin_components：先校验全部声明，任一不合法则整体失败且不改动
 // 既有订阅；全部通过后整体替换该插件的 Hook 订阅、事件处理器与通用组件索引（重复注册不会残留旧条目）。
@@ -140,7 +140,6 @@ func (h *Host) UnregisterPlugin(pluginID string) (int, bool) {
 	if err := h.UnregisterPluginGatewayDrivers(context.Background(), pluginID); err != nil {
 		zap.L().Warn("注销插件消息网关驱动失败", zap.String("plugin_id", pluginID), zap.Error(err))
 	}
-	h.dropPluginRecoveryTarget(pluginID)
 	if h.authorization != nil {
 		h.authorization.Revoke(pluginID)
 	}

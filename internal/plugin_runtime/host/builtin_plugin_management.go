@@ -8,8 +8,8 @@ import (
 
 // installPluginManagementCommand 注册 Go 宿主内置 /pm 命令
 //
-// MaiBot 的 /pm 由 plugins/built_in/plugin_management 提供；Go 宿主在 Runner 未加载该插件时
-// 用同一组件模型提供本地兜底，保证插件管理命令可用。Runner 注册同名内置插件后会通过
+// MaiBot 的 /pm 由 plugins/built_in/plugin_management 提供；Go 宿主在该插件未加载时
+// 用同一组件模型提供本地兜底，保证插件管理命令可用。插件注册同名组件后会通过
 // ReplacePluginComponents 覆盖此本地组件。
 func (h *Host) installPluginManagementCommand() {
 	if h == nil || h.components == nil {

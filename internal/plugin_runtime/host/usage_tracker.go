@@ -140,3 +140,52 @@ func (h *Host) stopUsageTracking() error {
 	}
 	return nil
 }
+
+// UsageSnapshot 返回插件累计使用时长
+func (h *Host) UsageSnapshot() map[string]float64 {
+	if h == nil {
+		return nil
+	}
+	h.ReconcileUsage()
+	h.mu.RLock()
+	tracker := h.usage
+	h.mu.RUnlock()
+	if tracker == nil {
+		return map[string]float64{}
+	}
+	return tracker.Snapshot()
+}
+
+// ReconcileUsage 按当前真实运行且无配置错误的插件结算使用时长
+func (h *Host) ReconcileUsage() {
+	if h == nil {
+		return
+	}
+	h.mu.RLock()
+	tracker := h.usage
+	tracking := h.usageTracking
+	active := h.usageActivePluginIDsLocked()
+	h.mu.RUnlock()
+	if tracker == nil {
+		return
+	}
+	if !tracking {
+		active = nil
+	}
+	tracker.Reconcile(active)
+}
+
+// usageActivePluginIDsLocked 返回实际加载的插件，调用方持有 h.mu。
+func (h *Host) usageActivePluginIDsLocked() []string {
+	active := make([]string, 0, len(h.plugins))
+	for pluginID, rec := range h.plugins {
+		if rec.ConfigError != "" {
+			continue
+		}
+		if rec.GoArtifactDigest == "" && h.runtimeLoadStatuses[pluginID] != "success" {
+			continue
+		}
+		active = append(active, pluginID)
+	}
+	return active
+}

@@ -8,7 +8,7 @@
 
 ## 测量口径
 
-- 生产部署的一个 `maigo.service` 包含 Go 宿主、每个 Bot 的 Go Worker，以及有启用中的 Python 插件时启动的 Runner。当前 Go 启动主线调用一次 `StartRunner`，使用 `third_party` 组同时加载所需内置与社区插件。仓库中有双分组实现，当前主线的实测只有一个 Python 进程。 [系统服务](../deploy/host/maigo.service) · [启动装配](../internal/bootstrap/main.go) · [Runner 插件目录](../internal/plugin_runtime/host/plugin_dirs.go)
+- 生产部署的一个 `maigo.service` 包含 Go 宿主与每个 Bot 的 Go Worker；存在启用中的 Python 插件时，主核按需拉起一个 `python_bridge` 进程（或由远程容器接入）。内置插件与 `go_native` 插件不产生额外 Python 进程。 [系统服务](../deploy/host/maigo.service) · [启动装配](../internal/bootstrap/main.go) · [插件目录解析](../internal/plugin_runtime/host/plugin_dirs.go)
 - 服务内存预算以 cgroup v2 的 `memory.current`、`memory.peak` 为准，同时看 `memory.stat` 的 `anon`、`file`、`inactive_file` 和 `kernel`。RSS 相加会把宿主和 Worker 的共享代码页重复计算。PSS 将共享页按使用者分摊，适合定位进程贡献。Go pprof 的 `inuse_space` 是采样后的活对象堆，可用于归因，范围比进程或服务内存小。
 - 线上后台只读确认了一个运行中的 Bot、原生 SnowLuma 与 QQ 官方适配器，以及启用中的「麦麦小工具」和 `partner-game 2.0.2`。A_Memorix 自检显示 1,024 维、混合检索就绪。该后台接口提供功能和版本状态，线上 Linux PSS、cgroup 内存及真实向量条数尚未取得。
 - 本地使用 Linux/amd64、Go 1.26.5、CPython 3.12、MaiBot wheel 1.4.5、插件 SDK 2.23.0，固定 `GOMAXPROCS=2`。开发构建带调试信息，生产发布采用 Alpine 静态构建。表中 RSS 和 PSS 样本来自本地，不能直接替代生产 cgroup 数据。

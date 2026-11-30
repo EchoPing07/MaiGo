@@ -78,7 +78,6 @@ docker run --rm -v "$PWD":/src -w /src golang:1.24-alpine sh -ec '
 
 运行前基线（首轮提交 `1a5fc0a` 已复现）：
 
-- `internal/plugin_runtime/translate`：`methods.go:24` 格式串 vet 错误，构建失败。
 - `internal/prompt`：`TestResolveTemplateLocatesMainAndInstructions`、`TestListTemplatesAndMetadataUseCategories`。
 - `internal/webui/routers`：`TestConfigPromptsListUsesEmbeddedCategorizedTemplates`。
 

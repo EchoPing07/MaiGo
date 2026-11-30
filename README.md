@@ -15,7 +15,7 @@ MaiBot 拥有丰富的功能模块，支持 QQ 群聊/私聊智能对话、多�
 
 以下两份文档分别作为 MaiGo 与 MaiBot 上游差异最大的两个模块的唯一专属介绍文档（基于当前 Go 原生架构编写）：
 
-- [插件系统（PLUGINS.md）](./PLUGINS.md)：Go 原生插件（`MaiGo/plugins/sdk`）与 Python 静态转译编译产物（`translate.Build`）、`Host` 生命周期、105 项宿主能力与静态兼容边界。
+- [插件系统（PLUGINS.md）](./PLUGINS.md)：进程内原生插件、`go_native`（`MaiGo/plugins/sdk`）与独立 gRPC `python_bridge` 双模式、`Host` 生命周期与 105 项宿主能力。
 - [适配器与 Platform I/O 系统（ADAPTERS.md）](./ADAPTERS.md)：`Platform I/O` 路由与策略中枢、四大进程内 Go 原生适配器（SnowLuma/OneBot、QQ 官方、Telegram、微信 ClawBot）、`maim_bridge` 与入/出站全链路。
 
 
@@ -55,7 +55,7 @@ MAIBOT_WEB_PORT=8080 docker compose up -d
 ### 非 Docker
 
 从源码构建的 Linux 环境需 cgo 与 `libwebp`。装好 `maibot-dashboard==1.10.8` 后把 `MAIBOT_DASHBOARD_DIR` 指向其 `dist`。
-静态插件构建使用 Go 1.26.5 或以上工具链，可用 `MAIGO_PLUGIN_GO` 指定路径。Docker 镜像和 Linux 发布包自带工具链。
+Python 插件由独立 `python_bridge` 运行：默认 `MAIGO_GRPC_BRIDGE_MODE=managed`，存在启用中的 Python 插件时按需拉起 `python_bridge/`（需 `uv`）；也可设为 `remote` 由外部容器拨号接入，详见 [python_bridge/README.md](python_bridge/README.md)。
 非 Docker 首次启动需设置 `MAIBOT_SECRET_KEY`（`openssl rand -base64 32`）。
 
 systemd 宿主部署（静态二进制 + 自动部署）见 [docs/host-deploy.md](docs/host-deploy.md)：

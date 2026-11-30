@@ -10,51 +10,41 @@ import (
 	"MaiGo/internal/common/version"
 )
 
-// SyncPluginDependencies 执行插件 Python 依赖分析/补装，并把最终阻止列表写回 Host
-// 返回执行结果与本次发生变化的插件 ID，对齐 integration._sync_plugin_dependencies
+// DependencySyncResult 依赖扫描的结果摘要。
+type DependencySyncResult struct {
+	BlockedPluginReasons map[string]string
+}
+
+// SyncPluginDependencies 汇总冲突、适配器迁移与进程内承接原因，并把阻止列表写回 Host。
+// Python 包依赖由 python_bridge 负责安装，宿主只做 manifest 级冲突扫描。
 func (h *Host) SyncPluginDependencies(
 	ctx context.Context,
-	runner DependencyRunner,
 	pluginDirs []string,
 	initialBlockedPluginReasons map[string]string,
 ) (DependencySyncResult, []string) {
-	if runner == nil {
-		runner = h.dependencyRunner
-	}
-if runner == nil {
-			// 未注入流水线时只做冲突扫描，返回空结果而不是 panic：
-			// 单测与最小化部署不加载依赖流水线，插件仍应能按现状启动。
-			blocked := mergeBlockedReasons(initialBlockedPluginReasons, h.conflictBlockedReasons(pluginDirs))
-			blocked = mergeBlockedReasons(blocked, h.adapterMigrationReasons())
-			blocked = mergeBlockedReasons(blocked, h.nativeInProcessReasonsSnapshot())
-			h.SetBlockedPluginReasons(blocked)
-			return DependencySyncResult{BlockedPluginReasons: blocked}, nil
-		}
-		// 对齐 Python integration.py:639-663：先扫重复插件 ID 与 LLM Provider 冲突，再交给依赖流水线
-		merged := mergeBlockedReasons(initialBlockedPluginReasons, h.conflictBlockedReasons(pluginDirs))
-		merged = mergeBlockedReasons(merged, h.adapterMigrationReasons())
-		merged = mergeBlockedReasons(merged, h.nativeInProcessReasonsSnapshot())
-		result := runner.SyncBlockedReasons(ctx, pluginDirs, merged)
+	_ = ctx
+	merged := mergeBlockedReasons(initialBlockedPluginReasons, h.conflictBlockedReasons(pluginDirs))
+	merged = mergeBlockedReasons(merged, h.adapterMigrationReasons())
+	merged = mergeBlockedReasons(merged, h.nativeInProcessReasonsSnapshot())
 	previous := h.BlockedPluginReasons()
-	next := result.BlockedPluginReasons
+	h.SetBlockedPluginReasons(merged)
 	changedSet := make(map[string]struct{})
 	for pluginID, reason := range previous {
-		if next[pluginID] != reason {
+		if merged[pluginID] != reason {
 			changedSet[pluginID] = struct{}{}
 		}
 	}
-	for pluginID, reason := range next {
+	for pluginID, reason := range merged {
 		if previous[pluginID] != reason {
 			changedSet[pluginID] = struct{}{}
 		}
 	}
-	h.SetBlockedPluginReasons(next)
 	changed := make([]string, 0, len(changedSet))
 	for pluginID := range changedSet {
 		changed = append(changed, pluginID)
 	}
 	sort.Strings(changed)
-	return result, changed
+	return DependencySyncResult{BlockedPluginReasons: merged}, changed
 }
 
 // conflictBlockedReasons 扫描重复插件 ID 与 LLM Provider client_type 冲突

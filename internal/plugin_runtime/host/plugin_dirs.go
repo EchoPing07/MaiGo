@@ -3,6 +3,7 @@ package host
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -66,47 +67,62 @@ func ResolveInstanceRoot() string {
 	return ""
 }
 
-// DefaultRunnerPluginDirs 按分组返回缺省插件目录与受信目录
-// Go 宿主目前只启动一个 Runner，third_party 组同时加载内置插件以保持功能对等
-func DefaultRunnerPluginDirs(projectRoot string, group RunnerGroup, instanceRoot string) (dirs []string, trusted []string) {
-	builtin := DefaultBuiltinPluginDir(projectRoot)
-	if group == RunnerGroupBuiltin {
-		if builtin != "" {
-			return []string{builtin}, []string{builtin}
+// ResolvePluginProjectRoot 解析 Python 项目根：优先 MAIBOT_PLUGIN_PROJECT_ROOT，
+// 其次当前工作目录及其相邻的 MaiBot / MaiGo 检出目录。
+func ResolvePluginProjectRoot() string {
+	if value := strings.TrimSpace(os.Getenv(EnvPluginProjectRoot)); value != "" {
+		return filepath.Clean(value)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		for _, rel := range []string{".", "../MaiBot", "../../MaiBot", "../MaiGo", "../../MaiGo", "MaiBot"} {
+			candidate := filepath.Clean(filepath.Join(cwd, rel))
+			if isPythonProjectRoot(candidate) {
+				return candidate
+			}
 		}
-		return nil, nil
 	}
-	if builtin != "" {
-		dirs = append(dirs, builtin)
-		trusted = append(trusted, builtin)
-	}
-	if thirdParty := DefaultThirdPartyPluginDir(instanceRoot); thirdParty != "" {
-		dirs = append(dirs, thirdParty)
-	}
-	return dirs, trusted
+	return ""
 }
 
-// applyDefaultPluginDirs 在未显式配置插件目录时补齐内置与实例插件目录
-func applyDefaultPluginDirs(base StartRunnerOptions) StartRunnerOptions {
-	if len(base.PluginDirs) == 0 {
-		if envDirs := strings.TrimSpace(os.Getenv(EnvPluginDirs)); envDirs != "" {
-			base.PluginDirs = filepath.SplitList(envDirs)
+func isPythonProjectRoot(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	markers := []string{
+		filepath.Join("plugins", "built_in"),
+		filepath.Join("src", "desktop_pet", "pet_window.py"),
+		filepath.Join("src", "plugin_runtime", "runner", "runner_main.py"),
+	}
+	for _, marker := range markers {
+		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			return true
 		}
 	}
-	if len(base.TrustedPluginDirs) == 0 {
-		if envTrusted := strings.TrimSpace(os.Getenv(EnvTrustedPluginDirs)); envTrusted != "" {
-			base.TrustedPluginDirs = filepath.SplitList(envTrusted)
+	return false
+}
+
+// DefaultPythonBin 返回插件与桌宠子进程使用的 Python 解释器。
+// MAIBOT_PLUGIN_PYTHON 优先；项目根存在 .venv 时使用其中的解释器，否则回退 PATH。
+func DefaultPythonBin(projectRoot string) string {
+	if bin := strings.TrimSpace(os.Getenv(EnvPluginPython)); bin != "" {
+		return bin
+	}
+	projectRoot = strings.TrimSpace(projectRoot)
+	if projectRoot != "" {
+		var venvPython string
+		if runtime.GOOS == "windows" {
+			venvPython = filepath.Join(projectRoot, ".venv", "Scripts", "python.exe")
+		} else {
+			venvPython = filepath.Join(projectRoot, ".venv", "bin", "python")
+		}
+		if st, err := os.Stat(venvPython); err == nil && !st.IsDir() {
+			return venvPython
 		}
 	}
-	if len(base.PluginDirs) != 0 {
-		return base
+	if runtime.GOOS == "windows" {
+		return "python"
 	}
-	dirs, trusted := DefaultRunnerPluginDirs(base.ProjectRoot, base.Group, ResolveInstanceRoot())
-	base.PluginDirs = dirs
-	if len(base.TrustedPluginDirs) == 0 {
-		base.TrustedPluginDirs = trusted
-	}
-	return base
+	return "python3"
 }
 
 func isDirectory(path string) bool {

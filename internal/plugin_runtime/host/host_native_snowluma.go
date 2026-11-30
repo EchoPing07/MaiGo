@@ -125,7 +125,7 @@ func (h *Host) ensureSnowlumaFactoryWithHooks() error {
 	return platformio.DefaultNativeRuntime().Register(reg)
 }
 
-// EnsureSnowlumaLocalAPIs 即使 enabled=false 也注册 LocalAPI，避免 Invoke 打到 Python Runner
+// EnsureSnowlumaLocalAPIs 即使 enabled=false 也注册 LocalAPI，避免 Invoke 打到 Python 插件运行时
 func (h *Host) EnsureSnowlumaLocalAPIs() {
 	if h == nil || h.APIRegistry() == nil {
 		return

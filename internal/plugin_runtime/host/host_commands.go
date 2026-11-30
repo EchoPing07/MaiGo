@@ -28,7 +28,7 @@ type CommandExecutionResult struct {
 	InterceptMessageLevel int
 }
 
-// ExecuteCommand 调用 Runner 的 plugin.invoke_command，对齐 component_query._build_command_executor
+// ExecuteCommand 调用插件运行时的 plugin.invoke_command，对齐 component_query._build_command_executor
 func (h *Host) ExecuteCommand(ctx context.Context, command *ComponentEntry, execCtx CommandExecutionContext) CommandExecutionResult {
 	result := CommandExecutionResult{
 		InterceptMessageLevel: 1,

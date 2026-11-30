@@ -79,22 +79,7 @@ func (h *Host) TakeAdaptersOffline(ctx context.Context) (AdapterTransitionResult
 		changed = append(changed, pluginID)
 		recordOfflineAdapterID(pluginID)
 	}
-	h.SyncPluginDependencies(ctx, h.dependencyRunner, h.PluginDirs(), nil)
-
-	if h.activeRPCServer() == nil {
-		sort.Strings(changed)
-		closePolicyBlockedChats(ctx)
-		h.notifyStatusChanges()
-		if len(failed) == 0 && len(changed) == 0 {
-			failed["plugin_runtime"] = "插件运行时尚未启动"
-		}
-		return AdapterTransitionResult{
-			Success:          len(failed) == 0,
-			ChangedPluginIDs: changed,
-			PendingPluginIDs: pendingOfflineAdapterIDs(),
-			FailedPlugins:    failed,
-		}, nil
-	}
+	h.SyncPluginDependencies(ctx, h.PluginDirs(), nil)
 
 	for _, pluginID := range h.LoadedPluginIDsByType("adapter") {
 		if IsNativeAdapter(pluginID) {
@@ -159,42 +144,38 @@ func (h *Host) BringAdaptersOnline(ctx context.Context) (AdapterTransitionResult
 				failed[pluginID] = err.Error()
 				continue
 			}
-if !enabled {
-					h.rememberNativeLoadStatus(pluginID, "inactive")
-					clearOfflineAdapterID(pluginID)
-					continue
-				}
-				if err := h.StartNativeRuntimeIfEnabled(ctx, pluginID); err != nil {
-					h.rememberNativeLoadStatus(pluginID, "failed")
-					failed[pluginID] = err.Error()
-					continue
-				}
-				h.SetNativeInProcessReason(pluginID, "已由进程内 Go 适配器承接")
-				h.rememberNativeLoadStatus(pluginID, "success")
-				changed = append(changed, pluginID)
+			if !enabled {
+				h.rememberNativeLoadStatus(pluginID, "inactive")
 				clearOfflineAdapterID(pluginID)
 				continue
+			}
+			if err := h.StartNativeRuntimeIfEnabled(ctx, pluginID); err != nil {
+				h.rememberNativeLoadStatus(pluginID, "failed")
+				failed[pluginID] = err.Error()
+				continue
+			}
+			h.SetNativeInProcessReason(pluginID, "已由进程内 Go 适配器承接")
+			h.rememberNativeLoadStatus(pluginID, "success")
+			changed = append(changed, pluginID)
+			clearOfflineAdapterID(pluginID)
+			continue
 		}
 		pythonPending = append(pythonPending, pluginID)
 	}
-	h.SyncPluginDependencies(ctx, h.dependencyRunner, h.PluginDirs(), nil)
+	h.SyncPluginDependencies(ctx, h.PluginDirs(), nil)
 
 	if len(pythonPending) > 0 {
-		if h.activeRPCServer() == nil {
-			failed["plugin_runtime"] = "插件运行时尚未启动"
+		result, err := h.ReloadPlugins(ctx, pythonPending, "local_operator_online", nil)
+		if err != nil {
+			zap.L().Error("适配器插件重新加载失败", zap.Strings("plugins", pythonPending), zap.Error(err))
+			failed["plugin_runtime"] = err.Error()
 		} else {
-			result, err := h.ReloadPlugins(ctx, pythonPending, "local_operator_online", nil)
-			if err != nil {
-				zap.L().Error("适配器插件重新加载失败", zap.Strings("plugins", pythonPending), zap.Error(err))
-				failed["plugin_runtime"] = err.Error()
-			} else {
-				for _, pluginID := range result.ReloadedPlugins {
-					changed = append(changed, pluginID)
-					clearOfflineAdapterID(pluginID)
-				}
-				for failedID, reason := range result.FailedPlugins {
-					failed[failedID] = reason
-				}
+			for _, pluginID := range result.ReloadedPlugins {
+				changed = append(changed, pluginID)
+				clearOfflineAdapterID(pluginID)
+			}
+			for failedID, reason := range result.FailedPlugins {
+				failed[failedID] = reason
 			}
 		}
 	}

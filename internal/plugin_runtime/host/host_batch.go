@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -34,7 +33,7 @@ type UnloadPluginsResult struct {
 }
 
 // ReloadPlugins 批量重载插件，对齐 supervisor.reload_plugins：
-// 空列表表示当前已注册的全部插件；单插件直接走 plugin.reload。
+// 空列表表示当前已注册的全部插件；每个插件按其运行时后端重载。
 func (h *Host) ReloadPlugins(ctx context.Context, pluginIDs []string, reason string, externalAvailablePlugins map[string]string) (ReloadPluginsResult, error) {
 	ids := normalizePluginIDs(pluginIDs)
 	if len(ids) == 0 {
@@ -60,47 +59,32 @@ func (h *Host) ReloadPlugins(ctx context.Context, pluginIDs []string, reason str
 			ExplicitlyDisabledPlugins: result.ExplicitlyDisabledPlugins,
 			FailedPlugins:             result.FailedPlugins,
 		}
-		h.applyPluginRecoveryResult(reloaded)
 		h.rememberReloadStatuses(reloaded)
 		return reloaded, nil
 	}
-	if index := slices.IndexFunc(ids, func(id string) bool {
-		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id) || h.HasPluginBackend(id)
-	}); index >= 0 {
-		native, err := h.ReloadPlugins(ctx, []string{ids[index]}, reason, nil)
+	merged := ReloadPluginsResult{
+		Success:            true,
+		RequestedPluginIDs: ids,
+		FailedPlugins:      map[string]string{},
+	}
+	for _, id := range ids {
+		result, err := h.ReloadPlugin(ctx, id, reason, externalAvailablePlugins)
 		if err != nil {
-			native.FailedPlugins = map[string]string{ids[index]: err.Error()}
+			merged.Success = false
+			merged.FailedPlugins[id] = err.Error()
+			continue
 		}
-		remaining := slices.Delete(slices.Clone(ids), index, index+1)
-		others, err := h.ReloadPlugins(ctx, remaining, reason, externalAvailablePlugins)
-		if err != nil {
-			others.FailedPlugins = make(map[string]string, len(remaining))
-			for _, id := range remaining {
-				others.FailedPlugins[id] = err.Error()
-			}
+		merged.Success = merged.Success && result.Success
+		merged.ReloadedPlugins = append(merged.ReloadedPlugins, result.ReloadedPlugins...)
+		merged.UnloadedPlugins = append(merged.UnloadedPlugins, result.UnloadedPlugins...)
+		merged.InactivePlugins = append(merged.InactivePlugins, result.InactivePlugins...)
+		merged.ExplicitlyDisabledPlugins = append(merged.ExplicitlyDisabledPlugins, result.ExplicitlyDisabledPlugins...)
+		for pluginID, failure := range result.FailedPlugins {
+			merged.FailedPlugins[pluginID] = failure
 		}
-		return ReloadPluginsResult{
-			Success: native.Success && others.Success, RequestedPluginIDs: ids,
-			ReloadedPlugins:           append(native.ReloadedPlugins, others.ReloadedPlugins...),
-			UnloadedPlugins:           append(native.UnloadedPlugins, others.UnloadedPlugins...),
-			InactivePlugins:           append(native.InactivePlugins, others.InactivePlugins...),
-			ExplicitlyDisabledPlugins: append(native.ExplicitlyDisabledPlugins, others.ExplicitlyDisabledPlugins...),
-			FailedPlugins:             mergeBlockedReasons(native.FailedPlugins, others.FailedPlugins),
-		}, nil
 	}
-
-	resp, err := h.sendRunnerPayloadRequest(ctx, protocol.MethodPluginReloadBatch, ids, reason, externalAvailablePlugins, pluginBatchTimeoutMS)
-	if err != nil {
-		return ReloadPluginsResult{}, err
-	}
-	if resp.Error != nil {
-		return ReloadPluginsResult{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件批量重载失败"))
-	}
-	reloaded := decodeReloadPluginsResult(resp.Payload, ids)
-	// 对齐 Python supervisor.py:424：显式禁用与已重载插件不再属于恢复目标
-	h.applyPluginRecoveryResult(reloaded)
-	h.rememberReloadStatuses(reloaded)
-	return reloaded, nil
+	h.rememberReloadStatuses(merged)
+	return merged, nil
 }
 
 // rememberReloadStatuses 记录热加载/卸载结果，供 /plugins/installed 立即反映
@@ -131,97 +115,27 @@ func (h *Host) rememberReloadStatuses(result ReloadPluginsResult) {
 	h.notifyStatusChanges()
 }
 
-// RecoverPlugins 请求 Runner 恢复指定插件，复刻 supervisor._recover_missing_plugins 的 plugin.recover 调用。
-func (h *Host) RecoverPlugins(ctx context.Context, pluginIDs []string, reason string, externalAvailablePlugins map[string]string) (ReloadPluginsResult, error) {
-	ids := normalizePluginIDs(pluginIDs)
-	if len(ids) == 0 {
-		return ReloadPluginsResult{Success: true, RequestedPluginIDs: []string{}, FailedPlugins: map[string]string{}}, nil
-	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "automatic_recovery"
-	}
-	resp, err := h.sendRunnerPayloadRequest(ctx, protocol.MethodPluginRecover, ids, reason, externalAvailablePlugins, pluginBatchTimeoutMS)
-	if err != nil {
-		return ReloadPluginsResult{}, err
-	}
-	if resp.Error != nil {
-		return ReloadPluginsResult{}, &RunnerRPCError{
-			Code:    payloadText(resp.Error, "code"),
-			Message: envelopeErrorMessage(resp.Error, "插件恢复失败"),
-		}
-	}
-	return decodeReloadPluginsResult(resp.Payload, ids), nil
-}
-
 // UnloadPlugins 批量卸载插件，对齐 supervisor.unload_plugins。
 func (h *Host) UnloadPlugins(ctx context.Context, pluginIDs []string, reason string) (UnloadPluginsResult, error) {
 	ids := normalizePluginIDs(pluginIDs)
-	if index := slices.IndexFunc(ids, func(id string) bool {
-		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id) || h.HasPluginBackend(id)
-	}); index >= 0 {
-		id := ids[index]
-		native := UnloadPluginsResult{Success: true, RequestedPluginIDs: ids, FailedPlugins: map[string]string{}}
+	if strings.TrimSpace(reason) == "" {
+		reason = "manual"
+	}
+	result := UnloadPluginsResult{Success: true, RequestedPluginIDs: ids, FailedPlugins: map[string]string{}}
+	for _, id := range ids {
 		if id == chinesetypo.PluginID {
 			h.pluginFileUpdateMu.Lock()
 			h.stopBuiltinTypoLocked()
 			h.pluginFileUpdateMu.Unlock()
 		} else if err := h.unloadSinglePlugin(ctx, id, reason); err != nil {
-			native.Success = false
-			native.FailedPlugins[id] = err.Error()
+			result.Success = false
+			result.FailedPlugins[id] = err.Error()
+			continue
 		}
-		if native.Success {
-			native.UnloadedPlugins = []string{id}
-			h.rememberUnloadedStatuses(native.UnloadedPlugins)
-		}
-		if len(ids) > 1 {
-			remaining := slices.Delete(slices.Clone(ids), index, index+1)
-			others, err := h.UnloadPlugins(ctx, remaining, reason)
-			if err != nil {
-				for _, id := range remaining {
-					native.FailedPlugins[id] = err.Error()
-				}
-			}
-			native.Success = native.Success && others.Success
-			native.UnloadedPlugins = append(native.UnloadedPlugins, others.UnloadedPlugins...)
-			for id, failure := range others.FailedPlugins {
-				native.FailedPlugins[id] = failure
-			}
-		}
-		return native, nil
+		result.UnloadedPlugins = append(result.UnloadedPlugins, id)
 	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "manual"
-	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return UnloadPluginsResult{}, fmt.Errorf("Runner 未连接")
-	}
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginUnloadBatch, "", map[string]any{
-		"plugin_ids": ids,
-		"reason":     reason,
-	}, pluginBatchTimeoutMS)
-	if err != nil {
-		return UnloadPluginsResult{}, err
-	}
-	if resp.Error != nil {
-		return UnloadPluginsResult{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件批量卸载失败"))
-	}
-	requested := payloadTexts(resp.Payload, "requested_plugin_ids")
-	if len(requested) == 0 {
-		requested = ids
-	}
-	unloaded := payloadTexts(resp.Payload, "unloaded_plugins")
-	// 对齐 Python supervisor.py:443：已卸载插件不再属于恢复目标
-	for _, pluginID := range unloaded {
-		h.dropPluginRecoveryTarget(pluginID)
-	}
-	h.rememberUnloadedStatuses(unloaded)
-	return UnloadPluginsResult{
-		Success:            payloadBool(resp.Payload, "success", false),
-		RequestedPluginIDs: requested,
-		UnloadedPlugins:    unloaded,
-		FailedPlugins:      payloadTextMap(resp.Payload, "failed_plugins"),
-	}, nil
+	h.rememberUnloadedStatuses(result.UnloadedPlugins)
+	return result, nil
 }
 
 // unloadSinglePlugin 卸载单个 Go 原生或 gRPC Bridge 插件。
@@ -267,45 +181,6 @@ func (h *Host) rememberUnloadedStatuses(pluginIDs []string) {
 	}
 	h.mu.Unlock()
 	h.notifyStatusChanges()
-}
-
-func (h *Host) sendRunnerPayloadRequest(ctx context.Context, method string, pluginIDs []string, reason string, externalAvailablePlugins map[string]string, timeoutMS int64) (protocol.Envelope, error) {
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return protocol.Envelope{}, fmt.Errorf("Runner 未连接")
-	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "manual"
-	}
-	external := map[string]any{}
-	for key, value := range externalAvailablePlugins {
-		external[key] = value
-	}
-	return rpc.SendRequest(ctx, method, "", map[string]any{
-		"plugin_ids":                 append([]string(nil), pluginIDs...),
-		"reason":                     reason,
-		"external_available_plugins": external,
-	}, timeoutMS)
-}
-
-func decodeReloadPluginsResult(payload map[string]any, fallbackIDs []string) ReloadPluginsResult {
-	requested := payloadTexts(payload, "requested_plugin_ids")
-	if len(requested) == 0 {
-		requested = fallbackIDs
-	}
-	failed := payloadTextMap(payload, "failed_plugins")
-	if failed == nil {
-		failed = map[string]string{}
-	}
-	return ReloadPluginsResult{
-		Success:                   payloadBool(payload, "success", false),
-		RequestedPluginIDs:        requested,
-		ReloadedPlugins:           payloadTexts(payload, "reloaded_plugins"),
-		UnloadedPlugins:           payloadTexts(payload, "unloaded_plugins"),
-		InactivePlugins:           payloadTexts(payload, "inactive_plugins"),
-		ExplicitlyDisabledPlugins: payloadTexts(payload, "explicitly_disabled_plugins"),
-		FailedPlugins:             failed,
-	}
 }
 
 func normalizePluginIDs(pluginIDs []string) []string {

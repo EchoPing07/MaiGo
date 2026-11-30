@@ -11,7 +11,7 @@ import (
 
 // DeclaredRPCError 携带 RPC 错误码的注册/能力调用错误。
 //
-// 各传输层（旧 RPC、gRPC Bridge）用它把 Host 公共入口的失败还原成协议信封。
+// gRPC Bridge 用它把 Host 公共入口的失败还原成协议信封。
 type DeclaredRPCError struct {
 	Code    protocol.ErrorCode
 	Message string
@@ -22,7 +22,7 @@ func (e *DeclaredRPCError) Error() string { return e.Message }
 
 // RegisterPluginDeclaration 注册插件声明，对齐 plugin.register_plugin 的校验与落地顺序。
 //
-// 传输无关：旧 RPC、gRPC Bridge 与 go_native 都走这里，再各自封装响应。
+// 传输无关：gRPC Bridge 与 go_native 都走这里，再各自封装响应。
 func (h *Host) RegisterPluginDeclaration(ctx context.Context, group RunnerGroup, reg protocol.RegisterPluginPayload) (map[string]any, error) {
 	pluginID := strings.TrimSpace(reg.PluginID)
 	if pluginID == "" {
@@ -99,6 +99,16 @@ func (h *Host) RegisterPluginDeclaration(ctx context.Context, group RunnerGroup,
 		"llm_providers":            llmProviders,
 		"registered_hook_handlers": hookHandlers,
 	}, nil
+}
+
+func countRuntimeComponents(components []protocol.ComponentDeclaration) int {
+	count := 0
+	for _, component := range components {
+		if !IsAPIComponent(component.ComponentType) {
+			count++
+		}
+	}
+	return count
 }
 
 // UnregisterPluginDeclaration 注销插件并返回清理统计，对齐 plugin.unregister。

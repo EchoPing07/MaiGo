@@ -5,8 +5,16 @@ import (
 	"time"
 )
 
-// DefaultHookBlockingTimeout Hook 阻塞处理的全局默认超时，对齐 hook_dispatcher 的 60s
-const DefaultHookBlockingTimeout = 60 * time.Second
+const (
+	// DefaultHookBlockingTimeout Hook 阻塞处理的全局默认超时，对齐 hook_dispatcher 的 60s
+	DefaultHookBlockingTimeout = 60 * time.Second
+	// DefaultRunnerHealthInterval Python 运行时健康检查间隔，对齐 PluginRuntimeConfig.health_check_interval_sec
+	DefaultRunnerHealthInterval = 30 * time.Second
+	// DefaultRunnerSpawnWait Python 运行时拉起与就绪等待上限
+	DefaultRunnerSpawnWait = 30 * time.Second
+	// DefaultMaxRestartAttempt Python 运行时自动重启上限
+	DefaultMaxRestartAttempt = 3
+)
 
 // RuntimeSettings 插件运行时可配置项，字段语义对齐 MaiBot PluginRuntimeConfig
 type RuntimeSettings struct {
@@ -85,7 +93,7 @@ func (h *Host) RuntimeSettings() RuntimeSettings {
 	}
 }
 
-// SetRunnerHealthInterval 设置健康巡检间隔，非正数回退默认 30s
+// SetRunnerHealthInterval 设置 Python 运行时健康巡检间隔，非正数回退默认 30s
 func (h *Host) SetRunnerHealthInterval(interval time.Duration) {
 	if h == nil {
 		return
@@ -115,7 +123,7 @@ func (h *Host) runnerHealthIntervalValueLocked() time.Duration {
 	return h.runnerHealthInterval
 }
 
-// SetRunnerSpawnTimeout 设置等待 Runner 就绪超时，非正数回退默认 30s
+// SetRunnerSpawnTimeout 设置等待 Python 运行时就绪超时，非正数回退默认 30s
 func (h *Host) SetRunnerSpawnTimeout(timeout time.Duration) {
 	if h == nil {
 		return
@@ -128,7 +136,7 @@ func (h *Host) SetRunnerSpawnTimeout(timeout time.Duration) {
 	h.mu.Unlock()
 }
 
-// RunnerSpawnTimeout 返回等待 Runner 就绪超时
+// RunnerSpawnTimeout 返回等待 Python 运行时就绪超时
 func (h *Host) RunnerSpawnTimeout() time.Duration {
 	if h == nil {
 		return DefaultRunnerSpawnWait
@@ -143,6 +151,19 @@ func (h *Host) runnerSpawnTimeoutValueLocked() time.Duration {
 		return DefaultRunnerSpawnWait
 	}
 	return h.runnerSpawnTimeout
+}
+
+// SetMaxRestartAttempts 设置自动重启上限
+func (h *Host) SetMaxRestartAttempts(attempts int) {
+	if h == nil {
+		return
+	}
+	if attempts < 0 {
+		attempts = 0
+	}
+	h.mu.Lock()
+	h.maxRestartAttempts = attempts
+	h.mu.Unlock()
 }
 
 // SetHookBlockingTimeout 设置 Hook 默认阻塞超时，非正数回退默认 60s
@@ -224,19 +245,4 @@ func (h *Host) IPCSocketPath() string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.ipcSocketPath
-}
-
-// configuredRunnerIPCAddress 按分组拼接 IPC 地址，对齐 integration.py 的 -builtin / -third_party 后缀
-func (h *Host) configuredRunnerIPCAddress(group RunnerGroup) string {
-	if h == nil {
-		return ""
-	}
-	group = runnerGroupOrDefault(group)
-	h.mu.RLock()
-	base := strings.TrimSpace(h.ipcSocketPath)
-	h.mu.RUnlock()
-	if base == "" {
-		return ""
-	}
-	return base + "-" + string(group)
 }

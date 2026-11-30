@@ -2,7 +2,7 @@ package host
 
 // 插件配置版本修复。
 //
-// Runner 的版本策略不接受缺少 plugin.config_version 的 config.toml，而市场上
+// 插件运行时的版本策略不接受缺少 plugin.config_version 的 config.toml，而市场上
 // 部分插件仍以「只有 [plugin] enabled」的模板分发。宿主在这里按插件自身的
 // 默认配置模型重建一次，并保留原有的 [plugin].enabled。
 
@@ -42,7 +42,7 @@ func pluginConfigVersion(config map[string]any) string {
 
 // RepairVersionlessPluginConfig 用插件默认配置重建缺少 config_version 的 config.toml。
 //
-// 调用 Runner 的 inspect（use_provided_config=true 会跳过版本校验）取得按
+// 调用插件运行时的 inspect（use_provided_config=true 会跳过版本校验）取得按
 // 插件配置模型归一化后的完整配置，写入前备份原文件为 config.toml.bak。
 // 返回 true 表示发生了重建。
 func (h *Host) RepairVersionlessPluginConfig(ctx context.Context, pluginID string) (bool, error) {
@@ -63,7 +63,7 @@ func (h *Host) RepairVersionlessPluginConfig(ctx context.Context, pluginID strin
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			// 没有配置文件时 Runner 会用默认配置生成，不需要修复
+			// 没有配置文件时运行时会用默认配置生成，不需要修复
 			return false, nil
 		}
 		return false, err

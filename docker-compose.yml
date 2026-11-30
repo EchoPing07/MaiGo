@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
     init: true
     read_only: true
-    # 进程关停预算是 Worker 50s + Runner 15s；Docker 默认只给 10s 就 SIGKILL，
+    # 进程关停预算是 Worker 50s + 插件运行时 15s；Docker 默认只给 10s 就 SIGKILL，
     # 会截断正在落盘的 SQLite 与配置写回（对齐 MaiBot compose 的 70s）
     stop_grace_period: 70s
     environment:
@@ -32,6 +32,10 @@ services:
       # Go 常驻进程的堆上限；不设时按 GOGC=100 会把堆放大到存活量的两倍
       GOMEMLIMIT: ${MAIGO_GOMEMLIMIT:-384MiB}
       GOGC: ${MAIGO_GOGC:-80}
+      # Python 插件 gRPC Bridge：managed 按需拉起本地 python_bridge，remote 由外部容器拨号
+      MAIGO_GRPC_BRIDGE_MODE: ${MAIGO_GRPC_BRIDGE_MODE:-managed}
+      MAIGO_GRPC_BRIDGE_LISTEN: ${MAIGO_GRPC_BRIDGE_LISTEN:-}
+      MAIGO_GRPC_BRIDGE_TOKEN: ${MAIGO_GRPC_BRIDGE_TOKEN:-}
     extra_hosts:
       - host.docker.internal:host-gateway
     ports:
@@ -54,6 +58,25 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  # 可选：独立部署 python_bridge 容器（remote 模式）。启用前给 maigo 设置
+  # MAIGO_GRPC_BRIDGE_MODE=remote、MAIGO_GRPC_BRIDGE_LISTEN=0.0.0.0:7469 与同一个 TOKEN。
+  # python-bridge:
+  #   image: maigo-python-bridge:local
+  #   build:
+  #     context: python_bridge
+  #   pull_policy: never
+  #   restart: unless-stopped
+  #   environment:
+  #     MAIGO_BRIDGE_MODE: remote
+  #     MAIGO_GRPC_BRIDGE_TARGET: maigo:7469
+  #     MAIGO_GRPC_BRIDGE_TOKEN: ${MAIGO_GRPC_BRIDGE_TOKEN}
+  #     MAIGO_INSTANCE_DIR: /app
+  #     MAIBOT_INSTANCE_DIR: /app
+  #     MAIBOT_PLUGIN_DIRS: /app/plugins
+  #   volumes:
+  #     - maibot-plugins:/app/plugins
+  #     - maibot-data:/app/data
 
 volumes:
   maibot-config:

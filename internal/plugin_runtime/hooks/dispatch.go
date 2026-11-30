@@ -202,7 +202,7 @@ func (r *Registry) Subscriptions(hookName string) []Subscription {
 	return r.snapshotSubscriptions(name)
 }
 
-// Emit 触发命名 Hook：进程内回调 fan-out，Runner 已连接时经 bridge 发送 plugin.invoke_hook
+// Emit 触发命名 Hook：进程内回调 fan-out，插件运行时已连接时经 bridge 发送 plugin.invoke_hook
 func (r *Registry) Emit(ctx context.Context, bridge RunnerBridge, hookName string, kwargs map[string]any) DispatchResult {
 	return r.EmitFiltered(ctx, bridge, hookName, kwargs, nil)
 }
@@ -298,9 +298,11 @@ func (r *Registry) invokeBlocking(
 	if sub.Handler != nil {
 		return r.invokeLocalHandler(ctx, spec, sub, label, kwargs)
 	}
-	available := bridge != nil && bridge.HasActiveRunner()
-	if provider, ok := bridge.(interface{ HasPluginInvoker(string) bool }); ok {
-		available = provider.HasPluginInvoker(sub.PluginID)
+	available := false
+	if bridge != nil {
+		if provider, ok := bridge.(interface{ HasPluginInvoker(string) bool }); ok {
+			available = provider.HasPluginInvoker(sub.PluginID)
+		}
 	}
 	if sub.PluginID != "" && sub.HandlerName != "" && available {
 		permit, err := circuitbreaker.Default().TryAcquire(sub.PluginID, label, "hook:"+hookName)

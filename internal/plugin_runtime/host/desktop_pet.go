@@ -109,7 +109,7 @@ func (h *Host) DesktopPetButtonPlugins() map[string]any {
 	return out
 }
 
-// DesktopPetButtons 请求 Runner 读取桌宠按钮快照（buttonID 非空时先触发点击再读回），
+// DesktopPetButtons 请求插件运行时读取桌宠按钮快照（buttonID 非空时先触发点击再读回），
 // 对齐 supervisor.desktop_pet_buttons 的全部守卫。
 func (h *Host) DesktopPetButtons(ctx context.Context, pluginID, buttonID string) (protocol.DesktopPetButtonSnapshot, error) {
 	pluginID = strings.TrimSpace(pluginID)
@@ -245,19 +245,4 @@ func equalDesktopPetButtons(left, right []protocol.DesktopPetButton) bool {
 		}
 	}
 	return true
-}
-
-// rpcServerForGroup 返回指定 Runner 分组的 RPC 服务器，未找到时回退到任一可用分组。
-func (h *Host) rpcServerForGroup(group RunnerGroup) *RPCServer {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if state, ok := h.runners[group]; ok && state != nil && state.rpc != nil {
-		return state.rpc
-	}
-	for _, state := range h.runners {
-		if state != nil && state.rpc != nil {
-			return state.rpc
-		}
-	}
-	return nil
 }

@@ -1,6 +1,6 @@
 package pluginruntime
 
-// 内置插件目录解析；安装版 Runner 的源码位于 site-packages。
+// 内置插件目录解析。
 
 import (
 	"encoding/json"
@@ -13,7 +13,7 @@ import (
 
 // BuiltinPluginDir 返回内置插件代码目录
 func BuiltinPluginDir() string {
-	return host.DefaultBuiltinPluginDir(strings.TrimSpace(os.Getenv(host.EnvPluginProjectRoot)))
+	return host.DefaultBuiltinPluginDir(host.ResolvePluginProjectRoot())
 }
 
 // FindBuiltinPluginPath 按 manifest ID 在内置插件目录中查找插件路径

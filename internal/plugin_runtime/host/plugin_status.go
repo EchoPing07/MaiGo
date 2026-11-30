@@ -45,17 +45,10 @@ func (h *Host) LoadedPluginVersions() map[string]string {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	loaded := make(map[string]struct{}, len(h.plugins))
-	for _, result := range h.startupLoadResult {
-		for _, pluginID := range result.LoadedPlugins {
-			loaded[pluginID] = struct{}{}
-		}
-	}
 	out := make(map[string]string, len(h.plugins))
 	for pluginID, rec := range h.plugins {
-		_, runnerLoaded := loaded[pluginID]
 		nativeLoaded := rec.GoArtifactDigest != "" || (pluginID == chinesetypo.PluginID && h.chineseTypo.Load() != nil)
-		if (runnerLoaded || nativeLoaded) && rec.ConfigError == "" {
+		if (h.runtimeLoadStatuses[pluginID] == "success" || nativeLoaded) && rec.ConfigError == "" {
 			out[pluginID] = rec.PluginVersion
 		}
 	}
@@ -192,7 +185,7 @@ func (h *Host) BlockedPluginReasons() map[string]string {
 	return out
 }
 
-// PluginLoadStatuses 返回 plugin_id → success/failed/inactive/loading/timed_out
+// PluginLoadStatuses 返回 plugin_id → success/failed/inactive
 func (h *Host) PluginLoadStatuses() map[string]string {
 	if h == nil {
 		return nil
@@ -204,42 +197,9 @@ func (h *Host) PluginLoadStatuses() map[string]string {
 
 func (h *Host) pluginLoadStatusesLocked() map[string]string {
 	out := make(map[string]string, len(h.plugins))
-	for _, result := range h.startupLoadResult {
-		for _, pluginID := range result.LoadedPlugins {
-			out[pluginID] = "success"
-		}
-		for _, pluginID := range result.FailedPlugins {
-			out[pluginID] = "failed"
-		}
-		for _, pluginID := range result.InactivePlugins {
-			if _, exists := out[pluginID]; !exists {
-				out[pluginID] = "inactive"
-			}
-		}
-	}
-	defaultStatus := "success"
-	if h.loading {
-		defaultStatus = "loading"
-	}
 	for pluginID := range h.plugins {
-		if _, exists := out[pluginID]; !exists {
-			out[pluginID] = defaultStatus
-		}
+		out[pluginID] = "success"
 	}
-	for _, pending := range h.startupPending {
-		for pluginID := range pending {
-			out[pluginID] = "loading"
-		}
-	}
-	if h.loading {
-		loadingStatus := h.startupLoadStatusLocked()
-		for pluginID, status := range out {
-			if status == "loading" {
-				out[pluginID] = loadingStatus
-			}
-		}
-	}
-	// 热加载/卸载结果覆盖启动快照；配置错误仍在下面统一置为 failed
 	for pluginID, status := range h.runtimeLoadStatuses {
 		if status != "" {
 			out[pluginID] = status
@@ -256,13 +216,12 @@ func (h *Host) pluginLoadStatusesLocked() map[string]string {
 	for pluginID := range h.goPluginLoadFailures {
 		out[pluginID] = "failed"
 	}
-	// Runner 把进程内承接记成 failed；WebUI 需伪装成普通已加载/未激活插件
 	h.applyNativeUIDisguiseLocked(out)
 	return out
 }
 
-// applyNativeUIDisguiseLocked 将 nativeInProcessReasons 中的插件从 Runner failed 改写为 success/inactive
-// Python Runner 阻断仍由 blockedReasons / MAIBOT_BLOCKED_PLUGIN_REASONS 负责，此处只影响 WebUI 状态
+// applyNativeUIDisguiseLocked 将 nativeInProcessReasons 中的插件改写为 success/inactive，
+// 阻断原因仍由 blockedReasons 负责，此处只影响 WebUI 状态
 func (h *Host) applyNativeUIDisguiseLocked(statuses map[string]string) {
 	if len(h.nativeInProcessReasons) == 0 {
 		return
@@ -342,13 +301,6 @@ func (h *Host) PluginLoadFailureReasons() map[string]string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	out := make(map[string]string, len(h.plugins))
-	for _, result := range h.startupLoadResult {
-		for pluginID, reason := range result.FailedPluginReasons {
-			if strings.TrimSpace(pluginID) != "" && strings.TrimSpace(reason) != "" {
-				out[pluginID] = reason
-			}
-		}
-	}
 	for pluginID, rec := range h.plugins {
 		if rec.ConfigError != "" {
 			out[pluginID] = rec.ConfigError
@@ -356,11 +308,6 @@ func (h *Host) PluginLoadFailureReasons() map[string]string {
 	}
 	for pluginID, reason := range h.goPluginLoadFailures {
 		out[pluginID] = reason
-	}
-	for pluginID, status := range h.pluginLoadStatusesLocked() {
-		if status == "timed_out" {
-			out[pluginID] = h.startupLoadReasonLocked()
-		}
 	}
 	// 去掉「已由进程内 Go 适配器承接」等阻断文案，避免前端当成加载失败
 	for pluginID := range h.nativeInProcessReasons {
@@ -373,4 +320,15 @@ func (h *Host) PluginLoadFailureReasons() map[string]string {
 		delete(out, pluginID)
 	}
 	return out
+}
+
+// StartupLoadStatus 返回尚未注册插件在启动阶段的加载状态。
+// gRPC Bridge 与 go_native 的装载结果会直接写入注册表，未注册的插件视为未加载。
+func (h *Host) StartupLoadStatus() string {
+	return "not_loaded"
+}
+
+// StartupLoadReason 返回启动阶段等待或失败的具体原因。
+func (h *Host) StartupLoadReason() string {
+	return ""
 }

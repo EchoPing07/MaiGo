@@ -63,7 +63,6 @@ jobs:
                 -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION} -X MaiGo/internal/common/version.revision=${GITHUB_SHA}" \
                 -o dist/maigo .
               cp -a /usr/local/share/licenses/rlottie dist/rlottie-licenses
-              cp -a /usr/local/go dist/go
             '
 
       - name: 验证二进制
@@ -83,7 +82,6 @@ jobs:
           mkdir -p "$stage"
 
           cp dist/maigo "$stage/maigo"
-          cp -a dist/go "$stage/go"
           cp -a dist/rlottie-licenses "$stage/rlottie-licenses"
           mkdir -p "$stage/plugin-licenses/chinese_typo"
           cp plugins/built_in/chinese_typo/{pinyin_tone3.LICENSE,typo_words.LICENSE,typo_words.NOTICE} "$stage/plugin-licenses/chinese_typo/"
@@ -98,6 +96,12 @@ jobs:
           cp -a "$stage/.dashboard/maibot_dashboard/dist" "$stage/dashboard/dist"
           rm -rf "$stage/.dashboard"
           test -f "$stage/dashboard/dist/index.html"
+
+          # python_bridge 随包发布，供托管模式直接拉起；远程模式可由独立容器部署
+          mkdir -p "$stage/python_bridge"
+          tar -C python_bridge \
+            --exclude='.venv' --exclude='__pycache__' --exclude='.pytest_cache' \
+            -cf - . | tar -C "$stage/python_bridge" -xf -
 
           mkdir -p "$stage/desktop_pet"
           cp -a internal/desktop_pet/presets "$stage/desktop_pet/presets"

@@ -45,7 +45,7 @@ type PluginRecord struct {
 	Revision                  uint64
 }
 
-// Host 插件运行时 Host 骨架，对齐 PluginRunnerSupervisor + CapabilityService 的子集
+// Host 插件运行时骨架，对齐 PluginRunnerSupervisor + CapabilityService 的子集
 type Host struct {
 	chineseTypo         atomic.Pointer[chinesetypo.Runtime]
 	mu                  sync.RWMutex
@@ -61,7 +61,6 @@ type Host struct {
 	pythonBridgeReady   atomic.Bool
 	pythonBridge        PythonBridgeController
 	pluginRevision      map[string]uint64
-	runners             map[RunnerGroup]*RunnerState
 	hooks               *hooks.Registry
 	hookSpecs           *hooks.SpecRegistry
 	components          *ComponentRegistry
@@ -69,9 +68,6 @@ type Host struct {
 	apis                *APIRegistry
 	maisakaPort         PluginMaisakaPort
 	restartMu           sync.Mutex
-	// lastStartOptions 最近一次启动选项，供源码变更与配置启用时重启复用
-	lastStartOptions StartRunnerOptions
-	hasStartOptions  bool
 	// appliedPluginConfigs 已应用的插件配置快照，避免重复通知
 	appliedPluginConfigs map[string]map[string]any
 	// pluginTransitions 插件加载/停止中的过渡状态
@@ -79,7 +75,6 @@ type Host struct {
 	// pluginFileUpdateMu 串行化配置应用与源码重载
 	pluginFileUpdateMu sync.Mutex
 	llmProviders       *LLMProviderRegistry
-	codec              protocol.Codec
 	requestIDs         *protocol.RequestIDGenerator
 	fileScopes         FileScopeIssuer
 	uploadStore        *UploadStore
@@ -103,7 +98,6 @@ type Host struct {
 	eventWG             sync.WaitGroup
 
 	webuiExtensions map[string]map[string]any
-	runnerReady     protocol.RunnerReadyPayload
 	blockedReasons  map[string]string
 	// adapterMigrationErrors 适配器迁移失败原因，随每次依赖同步并入阻止列表
 	adapterMigrationErrors map[string]string
@@ -113,7 +107,6 @@ type Host struct {
 	qqOfficialQRLogin *qq_official.QRLogin
 	qqOfficialQRMu    sync.Mutex
 
-	externalAvailablePlugins map[string]string
 	forcePluginCompatibility bool
 	usage                    *PluginUsageTracker
 	usageTracking            bool
@@ -131,21 +124,9 @@ type Host struct {
 	// instanceRoot Bot 实例根目录，供实例级命令配置定位
 	instanceRoot string
 
-	runnerLifecycles   map[RunnerGroup]*runnerLifecycle
-	runnerReadyByGroup map[RunnerGroup]protocol.RunnerReadyPayload
-	// runnerReadySet 本轮 runner.ready 是否已到达，对齐 _runner_ready_events.is_set()
-	runnerReadySet bool
-	// startupLoadResult 最近一次完成的加载结果（进度或 ready）
-	startupLoadResult map[RunnerGroup]protocol.RunnerReadyPayload
-	// runtimeLoadStatuses 热加载/卸载后的插件状态，覆盖启动快照
+	// runtimeLoadStatuses 热加载/卸载后的插件状态
 	runtimeLoadStatuses  map[string]string
 	goPluginLoadFailures map[string]string
-	// startupPending 尚未完成初始化的插件，对齐 _startup_pending_plugins
-	startupPending map[RunnerGroup]map[string]struct{}
-	// startupStartedAt 本轮开始等待的时刻，对齐 _startup_started_at
-	startupStartedAt map[RunnerGroup]time.Time
-	// startupFailure 本组启动失败原因，对齐 _startup_failure_reason
-	startupFailure map[RunnerGroup]string
 	// statusBadges 插件自报的运行标记，随运行实例清理
 	statusBadges       *RuntimeStatusBadges
 	maxRestartAttempts int
@@ -155,27 +136,10 @@ type Host struct {
 	hookBlockingTimeout  time.Duration
 	ipcSocketPath        string
 
-	recoveryMu       sync.Mutex
-	recoveryTargets  map[string]struct{}
-	recoveryAttempts map[string]int
-
-	// dependencyRunner 插件依赖分析流水线，由集成层注入
-	dependencyRunner DependencyRunner
 	// manifestConflicts 重复插件 ID / Provider 冲突扫描器，由集成层注入
 	manifestConflicts ManifestConflictScanner
 
 	shutdownRequested atomic.Bool
-}
-
-// SetDependencyRunner 注入依赖分析流水线
-//
-// 依赖流水线属于集成层（依赖解析 + pip 补装），Host 只在启用插件与
-// 应用配置时触发它，因此保持端口注入而非直接依赖。
-func (h *Host) SetDependencyRunner(runner DependencyRunner) {
-	if h == nil {
-		return
-	}
-	h.dependencyRunner = runner
 }
 
 // SetManifestConflictScanner 注入 manifest 冲突扫描器
@@ -195,13 +159,11 @@ func NewHost() *Host {
 		capabilities:             make(map[string]CapabilityHandler),
 		plugins:                  make(map[string]PluginRecord),
 		pluginRevision:           make(map[string]uint64),
-		runners:                  make(map[RunnerGroup]*RunnerState),
 		hookSpecs:                specs,
 		hooks:                    hooks.NewRegistry(specs),
 		components:               NewComponentRegistry(),
 		authorization:            NewCapabilityAuthorization(),
 		apis:                     NewAPIRegistry(),
-		codec:                    protocol.MsgPackCodec{},
 		requestIDs:               protocol.NewRequestIDGenerator(1),
 		statusSubscribers:        make(map[uint64]func()),
 		eventHandlers:            make(map[string][]EventHandlerComponent),
@@ -213,22 +175,13 @@ func NewHost() *Host {
 		eventsCancel:             eventsCancel,
 		webuiExtensions:          make(map[string]map[string]any),
 		blockedReasons:           make(map[string]string),
-		externalAvailablePlugins: make(map[string]string),
 		forcePluginCompatibility: parseForcePluginCompatibilityEnv(os.Getenv(EnvForcePluginCompatibility)),
 		gatewayStates:            make(map[string]map[string]MessageGatewayRuntimeState),
-		runnerLifecycles:         make(map[RunnerGroup]*runnerLifecycle),
-		runnerReadyByGroup:       make(map[RunnerGroup]protocol.RunnerReadyPayload),
-		startupLoadResult:        make(map[RunnerGroup]protocol.RunnerReadyPayload),
 		runtimeLoadStatuses:      make(map[string]string),
-		startupPending:           make(map[RunnerGroup]map[string]struct{}),
-		startupStartedAt:         make(map[RunnerGroup]time.Time),
-		startupFailure:           make(map[RunnerGroup]string),
 		maxRestartAttempts:       DefaultMaxRestartAttempt,
 		runnerHealthInterval:     DefaultRunnerHealthInterval,
 		runnerSpawnTimeout:       DefaultRunnerSpawnWait,
 		hookBlockingTimeout:      DefaultHookBlockingTimeout,
-		recoveryTargets:          make(map[string]struct{}),
-		recoveryAttempts:         make(map[string]int),
 	}
 	host.llmProviders = NewLLMProviderRegistry()
 	host.llmProviders.hostInvoker = host
@@ -269,7 +222,7 @@ func (h *Host) InvokeCapability(ctx context.Context, pluginID, capability string
 	return handler(ctx, pluginID, capability, args)
 }
 
-// RegisterPlugin 记录 Runner 通过 plugin.register_components 上报的插件（占位）
+// RegisterPlugin 记录插件运行时通过 plugin.register_plugin 上报的插件
 func (h *Host) RegisterPlugin(rec PluginRecord) {
 	if rec.PluginID == "" {
 		return
@@ -335,7 +288,7 @@ func (h *Host) ListPlugins() []PluginRecord {
 	return out
 }
 
-// RequestShutdown 标记当前 Host 正在关停，后续 Runner 停止使用快速时序
+// RequestShutdown 标记当前 Host 正在关停
 func (h *Host) RequestShutdown() {
 	if h != nil {
 		h.shutdownRequested.Store(true)
@@ -347,7 +300,7 @@ func (h *Host) shutdownRequestedNow() bool {
 	return (h != nil && h.shutdownRequested.Load()) || IsShutdownRequested()
 }
 
-// Stop 停止 Host（注销插件网关驱动、终止 Runner 子进程并关闭 RPC 监听）
+// Stop 停止 Host（注销插件网关驱动、关闭插件后端与原生适配器）
 func (h *Host) Stop(ctx context.Context) error {
 	h.RequestShutdown()
 	h.stopEventDispatch()
@@ -356,7 +309,6 @@ func (h *Host) Stop(ctx context.Context) error {
 	usageErr := h.stopUsageTracking()
 	nativeErr := h.StopNativeAdapters(ctx)
 	gatewayErr := h.UnregisterAllPluginGatewayDrivers(ctx)
-	h.StopAllRunners()
 	return errors.Join(backendErr, goPluginErr, usageErr, nativeErr, gatewayErr)
 }
 
@@ -466,11 +418,6 @@ func (h *Host) LLMProviderRegistry() *LLMProviderRegistry {
 		return nil
 	}
 	return h.llmProviders
-}
-
-// Codec 返回 RPC 编解码器
-func (h *Host) Codec() protocol.Codec {
-	return h.codec
 }
 
 // NextRequestID 生成下一个 RPC 请求 ID

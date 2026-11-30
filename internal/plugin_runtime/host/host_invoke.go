@@ -18,7 +18,7 @@ import (
 	chinesetypo "MaiGo/plugins/built_in/chinese_typo"
 )
 
-// Host→Runner 调用方法名，对齐 MaiBot supervisor.py 的 send_request 调用
+// Host→插件运行时调用方法名，对齐 MaiBot supervisor.py 的 send_request 调用
 const (
 	methodPluginInvokeAPI            = "plugin.invoke_api"
 	methodPluginInvokeReplyExtension = "plugin.invoke_reply_extension"
@@ -49,13 +49,6 @@ type InspectPluginConfigResult struct {
 	Enabled          bool           `json:"enabled"`
 }
 
-// RunnerHealth 对齐 protocol.envelope.HealthPayload
-type RunnerHealth struct {
-	Healthy       bool     `json:"healthy"`
-	LoadedPlugins []string `json:"loaded_plugins"`
-	UptimeMS      int64    `json:"uptime_ms"`
-}
-
 // InvokePlugin 调用插件注册的组件。
 func (h *Host) InvokePlugin(ctx context.Context, method, pluginID, componentName string, args map[string]any, timeoutMS int64) (protocol.Envelope, error) {
 	if args == nil {
@@ -75,11 +68,7 @@ func (h *Host) sendPluginRequest(ctx context.Context, method, pluginID string, p
 	if backend := h.pluginBackendFor(id); backend != nil {
 		return backend.SendRequest(ctx, method, id, payload, timeoutMS)
 	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return protocol.Envelope{}, fmt.Errorf("插件 %s 运行时未连接", id)
-	}
-	return rpc.SendRequest(ctx, method, id, payload, timeoutMS)
+	return protocol.Envelope{}, fmt.Errorf("插件 %s 运行时未连接", id)
 }
 
 // InvokeAPI 调用插件声明的 API 方法；优先走 APIEntry.localHandler 本地短路
@@ -159,38 +148,13 @@ func (h *Host) ReloadPlugin(ctx context.Context, pluginID, reason string, extern
 	if backend := h.pluginBackendFor(pluginID); backend != nil {
 		return h.reloadBackendPlugin(ctx, backend, pluginID, reason, externalAvailablePlugins)
 	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return ReloadPluginResult{}, fmt.Errorf("Runner 未连接")
-	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "manual"
-	}
-	external := map[string]any{}
-	for key, value := range externalAvailablePlugins {
-		external[key] = value
-	}
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginReload, strings.TrimSpace(pluginID), map[string]any{
-		"plugin_id":                  strings.TrimSpace(pluginID),
-		"reason":                     reason,
-		"external_available_plugins": external,
-	}, 30000)
-	if err != nil {
+	if _, err := h.EnsurePythonBridgePlugin(ctx, pluginID); err != nil {
 		return ReloadPluginResult{}, err
 	}
-	if resp.Error != nil {
-		return ReloadPluginResult{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件重载失败"))
+	if backend := h.pluginBackendFor(pluginID); backend != nil {
+		return h.reloadBackendPlugin(ctx, backend, pluginID, reason, externalAvailablePlugins)
 	}
-	result := ReloadPluginResult{
-		Success:                   payloadBool(resp.Payload, "success", false),
-		RequestedPluginID:         payloadText(resp.Payload, "requested_plugin_id"),
-		ReloadedPlugins:           payloadTexts(resp.Payload, "reloaded_plugins"),
-		UnloadedPlugins:           payloadTexts(resp.Payload, "unloaded_plugins"),
-		InactivePlugins:           payloadTexts(resp.Payload, "inactive_plugins"),
-		ExplicitlyDisabledPlugins: payloadTexts(resp.Payload, "explicitly_disabled_plugins"),
-		FailedPlugins:             payloadTextMap(resp.Payload, "failed_plugins"),
-	}
-	return result, nil
+	return ReloadPluginResult{}, fmt.Errorf("插件 %s 运行时未连接", pluginID)
 }
 
 // reloadBackendPlugin 通过 gRPC Bridge 后端重载单个插件。
@@ -224,7 +188,7 @@ func (h *Host) reloadBackendPlugin(ctx context.Context, backend PluginBackend, p
 	}, nil
 }
 
-// NotifyPluginConfigUpdated 向 Runner 推送插件配置更新，对齐 supervisor.notify_plugin_config_updated
+// NotifyPluginConfigUpdated 向插件运行时推送配置更新，对齐 supervisor.notify_plugin_config_updated
 func (h *Host) NotifyPluginConfigUpdated(ctx context.Context, pluginID string, configData map[string]any, configVersion, configScope string) (bool, error) {
 	if strings.TrimSpace(pluginID) == chinesetypo.PluginID {
 		if configScope != "" && configScope != "self" {
@@ -266,7 +230,7 @@ func (h *Host) NotifyPluginConfigUpdated(ctx context.Context, pluginID string, c
 	return payloadBool(resp.Payload, "acknowledged", false), nil
 }
 
-// ValidatePluginConfig 请求 Runner 使用插件自身配置模型校验配置；原生适配器本地规范化
+// ValidatePluginConfig 请求插件运行时使用插件自身配置模型校验配置；原生适配器本地规范化
 func (h *Host) ValidatePluginConfig(ctx context.Context, pluginID string, configData map[string]any) (map[string]any, error) {
 	pluginID = strings.TrimSpace(pluginID)
 	if pluginID == chinesetypo.PluginID {
@@ -302,27 +266,7 @@ func (h *Host) ValidatePluginConfig(ctx context.Context, pluginID string, config
 		normalized := payloadMap(resp.Payload, "normalized_config")
 		return normalized, nil
 	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return nil, fmt.Errorf("Runner 未连接")
-	}
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginValidateConfig, pluginID, map[string]any{
-		"config_data": configData,
-	}, 10000)
-	if err != nil {
-		return nil, fmt.Errorf("插件配置校验请求失败: %w", err)
-	}
-	if resp.Error != nil {
-		return nil, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件配置校验失败"))
-	}
-	if !payloadBool(resp.Payload, "success", false) {
-		return nil, fmt.Errorf("插件配置校验失败")
-	}
-	normalized, _ := resp.Payload["normalized_config"].(map[string]any)
-	if normalized == nil {
-		normalized = map[string]any{}
-	}
-	return normalized, nil
+	return nil, fmt.Errorf("插件 %s 运行时未连接", pluginID)
 }
 
 func validateNativePluginConfig(pluginID string, configData map[string]any) (map[string]any, error) {
@@ -391,7 +335,7 @@ func (h *Host) ConfigWidgets(ctx context.Context, pluginID, actionID string) (ma
 	return resp.Payload, nil
 }
 
-// InspectPluginConfig 请求 Runner 解析插件配置元数据；原生适配器走本地读盘
+// InspectPluginConfig 请求插件运行时解析配置元数据；原生适配器走本地读盘
 func (h *Host) InspectPluginConfig(ctx context.Context, pluginID string, configData map[string]any, useProvidedConfig bool) (InspectPluginConfigResult, error) {
 	pluginID = strings.TrimSpace(pluginID)
 	if pluginID == chinesetypo.PluginID {
@@ -417,33 +361,7 @@ func (h *Host) InspectPluginConfig(ctx context.Context, pluginID string, configD
 		}
 		return inspectResultFromEnvelope(resp, "插件配置解析失败")
 	}
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return InspectPluginConfigResult{}, fmt.Errorf("Runner 未连接")
-	}
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginInspectConfig, pluginID, map[string]any{
-		"config_data":         configData,
-		"use_provided_config": useProvidedConfig,
-	}, 10000)
-	if err != nil {
-		return InspectPluginConfigResult{}, fmt.Errorf("插件配置解析请求失败: %w", err)
-	}
-	if resp.Error != nil {
-		return InspectPluginConfigResult{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件配置解析失败"))
-	}
-	result := InspectPluginConfigResult{
-		Success:          payloadBool(resp.Payload, "success", false),
-		ConfigError:      payloadText(resp.Payload, "config_error"),
-		DefaultConfig:    payloadMap(resp.Payload, "default_config"),
-		ConfigSchema:     payloadMap(resp.Payload, "config_schema"),
-		NormalizedConfig: payloadMap(resp.Payload, "normalized_config"),
-		Changed:          payloadBool(resp.Payload, "changed", false),
-		Enabled:          payloadBool(resp.Payload, "enabled", true),
-	}
-	if !result.Success {
-		return result, fmt.Errorf("插件配置解析失败")
-	}
-	return result, nil
+	return InspectPluginConfigResult{}, fmt.Errorf("插件 %s 运行时未连接", pluginID)
 }
 
 func (h *Host) inspectNativePluginConfig(pluginID string, configData map[string]any, useProvidedConfig bool) (InspectPluginConfigResult, error) {
@@ -528,29 +446,6 @@ func mergeNativeConfig(defaults, current map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
-}
-
-// RequestRunnerHealth 请求 Runner 健康状态，对齐 supervisor._request_runner_health
-func (h *Host) RequestRunnerHealth(ctx context.Context, timeoutMS int64) (RunnerHealth, error) {
-	rpc := h.activeRPCServer()
-	if rpc == nil {
-		return RunnerHealth{}, fmt.Errorf("Runner 未连接")
-	}
-	if timeoutMS <= 0 {
-		timeoutMS = 30000
-	}
-	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginHealth, "", nil, timeoutMS)
-	if err != nil {
-		return RunnerHealth{}, err
-	}
-	if resp.Error != nil {
-		return RunnerHealth{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "Runner 健康检查失败"))
-	}
-	return RunnerHealth{
-		Healthy:       payloadBool(resp.Payload, "healthy", false),
-		LoadedPlugins: payloadTexts(resp.Payload, "loaded_plugins"),
-		UptimeMS:      payloadInt64(resp.Payload, "uptime_ms"),
-	}, nil
 }
 
 func envelopeErrorMessage(errPayload map[string]any, fallback string) string {

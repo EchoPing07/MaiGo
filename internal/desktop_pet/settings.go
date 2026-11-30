@@ -79,7 +79,7 @@ func desktopPetInstanceRoot() string {
 	if value := strings.TrimSpace(os.Getenv("MAIBOT_INSTANCE_DIR")); value != "" {
 		return filepath.Clean(value)
 	}
-	return resolveInstanceRoot(pluginruntime.LoadSpawnConfigFromEnv().ProjectRoot)
+	return resolveInstanceRoot(pluginruntime.ResolvePluginProjectRoot())
 }
 
 // LoadDesktopPetSettings 读取 bot_config.toml 的 [desktop_pet] 段

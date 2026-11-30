@@ -11,7 +11,7 @@ import (
 
 // CapabilityAuthorization 插件能力令牌表，对齐 host/authorization.py
 //
-// Runner 注册插件时签发令牌，仅令牌内的能力允许通过 cap.call 调用；
+// 插件注册时签发令牌，仅令牌内的能力允许通过 cap.call 调用；
 // api.replace_dynamic 永远放行，保证插件仍可自行登记动态 API 后收敛权限。
 type CapabilityAuthorization struct {
 	mu     sync.RWMutex

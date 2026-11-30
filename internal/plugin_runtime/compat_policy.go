@@ -2,7 +2,7 @@ package pluginruntime
 
 import "strings"
 
-// ForcePluginCompatibilityEnvKey Runner 环境变量名，对齐 compat_policy 的常量
+// ForcePluginCompatibilityEnvKey 强制兼容环境变量名，对齐 compat_policy 的常量
 const ForcePluginCompatibilityEnvKey = "MAIBOT_FORCE_PLUGIN_COMPATIBILITY"
 
 // compatEnvEnabledValues 对齐 compat_policy._ENV_ENABLED_VALUES

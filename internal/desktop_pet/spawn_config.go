@@ -41,8 +41,7 @@ func envTruthy(name string) bool {
 
 // LoadConfigFromEnv 读取 desktop_pet 配置段、MAIBOT_DESKTOP_PET 与 MAIBOT_PLUGIN_* 默认值
 func LoadConfigFromEnv() EnvConfig {
-	sc := pluginruntime.LoadSpawnConfigFromEnv()
-	root := sc.ProjectRoot
+	root := pluginruntime.ResolvePluginProjectRoot()
 	settings := LoadDesktopPetSettings()
 	return EnvConfig{
 		Enabled:          settings.Enabled,
@@ -50,7 +49,7 @@ func LoadConfigFromEnv() EnvConfig {
 		SkinID:           settings.SkinID,
 		MessageSound:     settings.MessageSound,
 		SpawnEnv: SpawnEnv{
-			PythonBin:    sc.PythonBin,
+			PythonBin:    pluginruntime.DefaultPythonBin(root),
 			ProjectRoot:  root,
 			InstanceRoot: resolveInstanceRoot(root),
 		},
