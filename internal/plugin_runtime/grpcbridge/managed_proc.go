@@ -21,6 +21,7 @@ type managedSupervisor struct {
 	server  *Server
 	mu      sync.Mutex
 	cmd     *exec.Cmd
+	proc    *managedProcess
 	started bool
 	final   bool
 	stop    chan struct{}
@@ -63,14 +64,15 @@ func (m *managedSupervisor) ensure(ctx context.Context) error {
 	m.started = true
 	m.mu.Unlock()
 
-	if err := m.spawn(ctx, command); err != nil {
+	cmd, proc, err := m.spawn(ctx, command)
+	if err != nil {
 		m.mu.Lock()
 		m.started = false
 		m.mu.Unlock()
 		return err
 	}
 	m.wg.Add(1)
-	go m.supervise(command)
+	go m.supervise(command, cmd, proc)
 
 	waitCtx, cancel := context.WithTimeout(ctx, m.server.cfg.SpawnTimeout)
 	defer cancel()
@@ -90,14 +92,8 @@ func (m *managedSupervisor) StopIfIdle() {
 	if m.server.runtimeHost.HasEnabledPythonBridgePlugins() {
 		return
 	}
-	m.mu.Lock()
-	cmd := m.cmd
-	m.cmd = nil
-	m.started = false
-	m.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	cmd, proc := m.detachProcess()
+	terminateManagedProcess(cmd, proc)
 }
 
 // Stop 永久停止托管子进程。
@@ -108,14 +104,32 @@ func (m *managedSupervisor) Stop() {
 	m.once.Do(func() { close(m.stop) })
 	m.mu.Lock()
 	m.final = true
-	cmd := m.cmd
-	m.cmd = nil
-	m.started = false
 	m.mu.Unlock()
+	cmd, proc := m.detachProcess()
+	terminateManagedProcess(cmd, proc)
+	m.wg.Wait()
+}
+
+// detachProcess 取出当前子进程并清空托管状态。
+func (m *managedSupervisor) detachProcess() (*exec.Cmd, *managedProcess) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cmd, proc := m.cmd, m.proc
+	m.cmd = nil
+	m.proc = nil
+	m.started = false
+	return cmd, proc
+}
+
+// terminateManagedProcess 终止整棵进程树，避免 shim 退场后孙进程继续占用管道。
+func terminateManagedProcess(cmd *exec.Cmd, proc *managedProcess) {
+	if proc != nil {
+		proc.kill()
+	}
 	if cmd != nil && cmd.Process != nil {
+		_ = KillProcessTree(cmd.Process.Pid)
 		_ = cmd.Process.Kill()
 	}
-	m.wg.Wait()
 }
 
 func (m *managedSupervisor) processID() int {
@@ -127,17 +141,14 @@ func (m *managedSupervisor) processID() int {
 	return 0
 }
 
-func (m *managedSupervisor) supervise(command []string) {
+func (m *managedSupervisor) supervise(command []string, cmd *exec.Cmd, proc *managedProcess) {
 	defer m.wg.Done()
 	maxAttempts := m.server.cfg.MaxRestartAttempts
-	for {
-		m.mu.Lock()
-		cmd := m.cmd
-		m.mu.Unlock()
-		if cmd == nil {
-			return
-		}
+	for cmd != nil {
 		_ = cmd.Wait()
+		if proc != nil {
+			proc.close()
+		}
 		select {
 		case <-m.stop:
 			return
@@ -151,39 +162,68 @@ func (m *managedSupervisor) supervise(command []string) {
 		}
 		if maxAttempts <= 0 {
 			zap.L().Warn("python_bridge 托管进程退出，自动重启已禁用")
+			m.clearCurrent(cmd)
 			return
 		}
+		exited := cmd
+		cmd, proc = nil, nil
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			select {
 			case <-m.stop:
 				return
 			case <-time.After(managedRestartBackoff):
 			}
-			if err := m.spawn(context.Background(), command); err != nil {
+			m.mu.Lock()
+			current = m.cmd
+			final := m.final
+			m.mu.Unlock()
+			if final || current != exited {
+				return
+			}
+			nextCmd, nextProc, err := m.spawn(context.Background(), command)
+			if err != nil {
 				zap.L().Warn("python_bridge 托管进程重启失败",
 					zap.Int("attempt", attempt+1), zap.Error(err))
 				continue
 			}
+			cmd, proc = nextCmd, nextProc
 			break
+		}
+		if cmd == nil {
+			m.clearCurrent(exited)
 		}
 	}
 }
 
-func (m *managedSupervisor) spawn(ctx context.Context, command []string) error {
+// clearCurrent 清理已退出且未重启的当前进程记录。
+func (m *managedSupervisor) clearCurrent(cmd *exec.Cmd) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cmd == cmd {
+		m.cmd = nil
+		m.proc = nil
+		m.started = false
+	}
+}
+
+func (m *managedSupervisor) spawn(ctx context.Context, command []string) (*exec.Cmd, *managedProcess, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, nil, err
 	}
 	cmd := exec.Command(command[0], command[1:]...) // #nosec G204 -- 入口来自运维配置
+	prepareManagedCommand(cmd)
 	cmd.Env = append(os.Environ(), m.environment()...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 python_bridge 失败: %w", err)
+		return nil, nil, fmt.Errorf("启动 python_bridge 失败: %w", err)
 	}
+	proc := attachManagedProcess(cmd)
 	m.mu.Lock()
 	m.cmd = cmd
+	m.proc = proc
 	m.mu.Unlock()
-	return nil
+	return cmd, proc, nil
 }
 
 func (m *managedSupervisor) environment() []string {

@@ -39,6 +39,11 @@ def _decode(raw: bytes) -> Any:
     return json.loads(raw.decode("utf-8"))
 
 
+def is_disconnect_error(error: BaseException | None) -> bool:
+    """grpc.aio.EOF 是哨兵对象，断线与取消都不应向上抛出。"""
+    return error is None or error is grpc.aio.EOF or isinstance(error, asyncio.CancelledError)
+
+
 class BridgeClient:
     def __init__(self, config: BridgeConfig, manager: Any) -> None:
         self.config = config
@@ -122,7 +127,7 @@ class BridgeClient:
                 done, _ = await asyncio.wait({reader, beat}, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     error = task.exception()
-                    if error is not None and not isinstance(error, (asyncio.CancelledError, grpc.aio.EOF)):
+                    if not is_disconnect_error(error):
                         raise error
             finally:
                 beat.cancel()

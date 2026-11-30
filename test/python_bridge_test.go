@@ -305,12 +305,11 @@ func TestPythonBridgeManagedLifecycle(t *testing.T) {
 	}
 
 	oldPID := env.server.ManagedPID()
-	process, err := os.FindProcess(oldPID)
-	if err != nil {
-		t.Fatalf("查找托管进程失败: %v", err)
+	if oldPID <= 0 {
+		t.Fatal("托管进程 PID 无效")
 	}
-	if err := process.Kill(); err != nil {
-		t.Fatalf("强杀托管进程失败: %v", err)
+	if err := grpcbridge.KillProcessTree(oldPID); err != nil {
+		t.Fatalf("强杀托管进程树失败: %v", err)
 	}
 	waitFor(t, 90*time.Second, "python_bridge 重连并恢复插件", func() bool {
 		if env.server.ManagedPID() == 0 || env.server.ManagedPID() == oldPID {
@@ -430,9 +429,10 @@ func TestPythonBridgeRemoteMode(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if command.Process != nil {
+			_ = grpcbridge.KillProcessTree(command.Process.Pid)
 			_ = command.Process.Kill()
 		}
-		_, _ = command.Process.Wait()
+		_ = command.Wait()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_ = server.Stop(ctx)
