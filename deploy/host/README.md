@@ -1,8 +1,9 @@
 # MaiGo 宿主部署（systemd + 静态二进制）
 
-不依赖 Docker 的生产部署：push `main` 后 GitHub Actions 构建静态二进制并更新 `rolling`
-预发布，随即用受限 SSH 密钥通知服务器；服务器自己走镜像加速下载、按 API digest 校验、
-切换并重启，健康检查失败自动回滚。仓库内不含任何服务器地址（地址与密钥都在 Secrets），
+不依赖 Docker 的生产部署：push `main` 后 GitHub Actions 构建静态二进制并创建独立的
+`rolling-<短提交>` 预发布，随即用受限 SSH 密钥通知服务器；服务器按提交号定位对应 Release，
+走镜像加速下载、按 API digest 校验、切换并重启，健康检查失败自动回滚。Release 与下载 URL
+每次构建都不同，镜像无法返回旧包。仓库内不含任何服务器地址（地址与密钥都在 Secrets），
 该密钥被 `command=` 锁成只能触发部署，拿不到 shell。
 
 ## 目录布局
@@ -42,20 +43,22 @@ sudo bash deploy/host/migrate-from-docker.sh /opt/maigo
 
 | 通道 | 触发 | Release tag | 用途 |
 | --- | --- | --- | --- |
-| 滚动 | push `main` | `rolling`（prerelease，每次整包替换） | 日常迭代，自动部署 |
+| 滚动 | push `main` | `rolling-<短提交>`（prerelease，每次新 Release） | 日常迭代，自动部署 |
 | 版本 | push `v*` tag | `v1.4.5` | 归档、指定版本部署 |
 
-push `main` 的流程：CI 构建 → 更新 `rolling` → SSH 调 `ci-trigger.sh <提交号>` →
-服务器 `update.sh --expect-commit` 确认 Release 里的提交匹配后，从
+push `main` 的流程：CI 构建 → 创建 `rolling-<短提交>` → SSH 调 `ci-trigger.sh <提交号>` →
+服务器 `update.sh --expect-commit` 定位 `rolling-<提交前7位>`，确认 Release 里的提交匹配后，从
 `MAIGO_GH_MIRRORS`（默认 `gh-proxy.com`、`ghfast.top`）下载 44MB 包，
-用 GitHub API 的 sha256 digest 校验，再交给 `deploy.sh`。
+用 GitHub API 的 sha256 digest 校验，再交给 `deploy.sh`。部署完成后 CI 只保留最新
+10 个 `rolling-*` Release，其余连同 tag 删除。
 
-手动触发：
+手动触发（无参数时自动取最新的 `rolling-*`）：
 
 ```bash
 sudo /opt/maigo/deploy/update.sh --dry-run   # 只看是否可更新
-sudo /opt/maigo/deploy/update.sh             # 立即拉取并部署
-sudo MAIGO_RELEASE=latest /opt/maigo/deploy/update.sh   # 改跟正式版本 Release
+sudo /opt/maigo/deploy/update.sh             # 立即拉取最新滚动构建并部署
+sudo MAIGO_RELEASE=rolling-abc1234 /opt/maigo/deploy/update.sh   # 指定某次滚动构建
+sudo MAIGO_RELEASE=latest /opt/maigo/deploy/update.sh            # 改跟正式版本 Release
 ```
 
 也支持离线包：把 `maigo-<ver>-linux-amd64.tar.gz` 放进 `incoming/` 后

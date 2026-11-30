@@ -151,7 +151,7 @@ jobs:
             maigo-*.tar.gz.sha256
           retention-days: 14
 
-      # main 推送整包替换 rolling 预发布，服务器据它从镜像加速下载；
+      # main 推送每次出独立 rolling-<短提交> 预发布，下载 URL 随之变化，镜像无法命中旧包；
       # 版本 tag 出正式 Release 供归档
       - name: 发布 GitHub Release
         if: github.ref_type == 'tag' || github.ref_name == 'main' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
@@ -163,7 +163,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
           elif [ "${GITHUB_REF_NAME}" = "main" ]; then
-            tag="rolling"
+            tag="rolling-${GITHUB_SHA:0:7}"
             rolling=1
           else
             case "$VERSION" in
@@ -173,9 +173,8 @@ jobs:
           fi
           notes="sha256: $(cat maigo-*.tar.gz.sha256)"$'\n'"commit: ${GITHUB_SHA}"
           if [ "$rolling" -eq 1 ]; then
-            # 原地替换 rolling，避免 delete/create 竞态导致 tag already exists。
+            # 同一提交重跑时 tag 已存在，覆盖资产兜底。
             if gh release view "$tag" >/dev/null 2>&1; then
-              gh release edit "$tag" --target "$GITHUB_SHA" --draft=false --prerelease --title "滚动构建（main）" --notes "$notes"
               gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 --clobber
             else
               gh release create "$tag" --target "$GITHUB_SHA" --draft=false --prerelease --title "滚动构建（main）" \
@@ -189,7 +188,7 @@ jobs:
               fi
               sleep 3
             done
-            echo "rolling Release 未能匿名读取当前构建" >&2
+            echo "${tag} Release 未能匿名读取当前构建" >&2
             exit 1
           elif gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 --clobber
@@ -234,3 +233,18 @@ jobs:
           ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT:-22}" \
               -o IdentitiesOnly=yes -o BatchMode=yes \
               "${DEPLOY_USER}@${DEPLOY_HOST}" "${GITHUB_SHA}"
+
+      # ssh 已同步返回部署结果，此时才清理；并发由 maigo-deploy 串行化，
+      # 保留最新 10 个 rolling-* 供回看与过渡期兜底。
+      - name: 清理旧滚动 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release list --limit 100 --json tagName,createdAt \
+            | jq -r 'map(select(.tagName | startswith("rolling-"))) | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+            | while read -r tag; do
+                [ -n "$tag" ] || continue
+                echo "清理 ${tag}"
+                gh release delete "$tag" --cleanup-tag --yes
+              done

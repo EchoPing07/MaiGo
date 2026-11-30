@@ -6,8 +6,6 @@ set -euo pipefail
 
 ROOT="${MAIGO_ROOT:-/opt/maigo}"
 REPO="${MAIGO_REPO:-huntersxy/MaiGo}"
-# 滚动通道（CI 每次 push main 重建）；MAIGO_RELEASE=latest 跟正式版本 Release
-CHANNEL="${MAIGO_RELEASE:-rolling}"
 # 国内直连 GitHub 资产常被中断，按顺序回退；内容用 API 给出的 sha256 校验
 MIRRORS="${MAIGO_GH_MIRRORS:-https://gh-proxy.com/ https://ghfast.top/ }"
 DRY_RUN=0
@@ -28,18 +26,60 @@ die() { printf '[update] 错误: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "需要 root 运行"
 command -v python3 >/dev/null || die "需要 python3 解析 Release JSON"
 
-case "$CHANNEL" in
-    latest) api="https://api.github.com/repos/${REPO}/releases/latest" ;;
-    *)      api="https://api.github.com/repos/${REPO}/releases/tags/${CHANNEL}" ;;
-esac
-
+api_base="https://api.github.com/repos/${REPO}"
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
-code="$(curl -sS --max-time 30 -o "$body" -w '%{http_code}' "$api" || echo 000)"
+
+fetch_release() {
+    code="$(curl -sS --max-time 30 -o "$body" -w '%{http_code}' "$1" || echo 000)"
+}
+
+# 滚动通道每次构建是独立的 rolling-<短提交>；MAIGO_RELEASE=latest 跟正式版本。
+# CI 触发时直接按提交定位，手动运行时取列表里最新的 rolling-*。
+CHANNEL="${MAIGO_RELEASE:-}"
+if [ -z "$CHANNEL" ] && [ -n "$EXPECT_COMMIT" ]; then
+    CHANNEL="rolling-${EXPECT_COMMIT:0:7}"
+fi
+if [ -z "$CHANNEL" ]; then
+    fetch_release "${api_base}/releases?per_page=30"
+    [ "$code" = 200 ] || die "获取 Release 列表失败（HTTP ${code}）"
+    CHANNEL="$(python3 - "$body" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    releases = json.load(handle)
+print(next((r.get("tag_name") for r in releases
+            if (r.get("tag_name") or "").startswith("rolling-")), "rolling"))
+PY
+)" || die "解析 Release 列表失败"
+    log "选择滚动通道：${CHANNEL}"
+fi
+
+fetch_tag() {
+    case "$CHANNEL" in
+        latest) fetch_release "${api_base}/releases/latest" ;;
+        *)      fetch_release "${api_base}/releases/tags/${CHANNEL}" ;;
+    esac
+}
+
+fetch_tag
 case "$code" in
     200) ;;
-    404) log "仓库还没有 ${CHANNEL} Release，跳过"; exit 0 ;;
-    *) die "获取 Release 失败（HTTP ${code}）：${api}" ;;
+    404)
+        case "$CHANNEL" in
+            rolling-*)
+                log "${CHANNEL} 不存在，回退 rolling"
+                CHANNEL="rolling"
+                fetch_tag
+                case "$code" in
+                    200) ;;
+                    404) log "仓库还没有 ${CHANNEL} Release，跳过"; exit 0 ;;
+                    *) die "获取 Release 失败（HTTP ${code}）：${CHANNEL}" ;;
+                esac
+                ;;
+            *) log "仓库还没有 ${CHANNEL} Release，跳过"; exit 0 ;;
+        esac
+        ;;
+    *) die "获取 Release 失败（HTTP ${code}）：${CHANNEL}" ;;
 esac
 
 # 输出：tag / 资产名 / 资产地址 / 大小 / sha256 / Release 记录的提交

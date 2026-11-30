@@ -53,7 +53,8 @@ Linux 需 cgo 与 `libwebp`。装好 `maibot-dashboard==1.10.8` 后把 `MAIBOT_D
 非 Docker 首次启动需设置 `MAIBOT_SECRET_KEY`（`openssl rand -base64 32`）。
 
 systemd 宿主部署（静态二进制 + 自动部署）见 [deploy/host/README.md](deploy/host/README.md)：
-CI 在 push `main` 时构建并通知服务器，服务器从镜像加速源拉包、校验、切换，失败自动回滚。
+CI 在 push `main` 时构建并创建 `rolling-<短提交>` Release，再经受限密钥通知服务器；
+服务器从镜像加速源拉包、校验、切换，失败自动回滚。手动执行 `update.sh` 会取最新的滚动构建。
 
 ## 适配器生命周期
 
