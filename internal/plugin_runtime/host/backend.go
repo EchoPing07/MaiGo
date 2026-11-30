@@ -28,6 +28,33 @@ func (h *Host) RegisterPluginBackend(backend PluginBackend) {
 	h.pluginBackendsMu.Unlock()
 }
 
+// PluginFileProxyResolver 报告插件运行实例是否通过字节代理访问宿主文件。
+type PluginFileProxyResolver func(pluginID string) (supportsFileProxy, remote bool)
+
+// SetPluginFileProxyResolver 注入文件代理能力查询，供 webui.claim_upload 远程透传使用。
+func (h *Host) SetPluginFileProxyResolver(resolver PluginFileProxyResolver) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.fileProxyResolver = resolver
+	h.mu.Unlock()
+}
+
+// PluginFileProxyEnabled 返回插件的文件代理与远程模式开关。
+func (h *Host) PluginFileProxyEnabled(pluginID string) (supportsFileProxy, remote bool) {
+	if h == nil {
+		return false, false
+	}
+	h.mu.RLock()
+	resolver := h.fileProxyResolver
+	h.mu.RUnlock()
+	if resolver == nil {
+		return false, false
+	}
+	return resolver(strings.TrimSpace(pluginID))
+}
+
 // pluginBackendFor 返回负责该插件的后端。
 func (h *Host) pluginBackendFor(pluginID string) PluginBackend {
 	if h == nil {

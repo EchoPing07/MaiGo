@@ -39,7 +39,7 @@ func (h *Host) HasActiveRunner() bool {
 }
 
 func (h *Host) HasPluginInvoker(pluginID string) bool {
-	return h.goPluginInstance(pluginID) != nil || h.HasActiveRunner()
+	return h.goPluginInstance(pluginID) != nil || h.HasPluginBackend(pluginID) || h.HasActiveRunner()
 }
 
 // InvokeHookHandler 调用插件注册的 HOOK_HANDLER。

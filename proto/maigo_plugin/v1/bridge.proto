@@ -1,0 +1,156 @@
+syntax = "proto3";
+
+package maigo.plugin.v1;
+
+option go_package = "MaiGo/internal/plugin_runtime/grpcbridge/pb;pluginv1";
+
+// PluginBridgeService 是主核与 python_bridge 之间唯一的全双工通道。
+// Bridge 作为 gRPC Client 主动拨号；主核通过同一条流反向下发生命周期与调用请求。
+service PluginBridgeService {
+  rpc Connect(stream BridgeToHostFrame) returns (stream HostToBridgeFrame);
+}
+
+message BridgeToHostFrame {
+  uint64 request_id = 1;   // 主动请求递增 ID；响应帧填回对应的 Host 请求 ID
+  string plugin_id = 2;
+  int64 timeout_ms = 3;
+  int64 timestamp_ms = 4;
+  oneof body {
+    BridgeResponse response = 10;           // 响应 Host 下行请求
+    BridgeHelloRequest hello = 20;          // Bridge 主动发起的上行请求
+    RegisterPluginRequest register_plugin = 21;
+    UnregisterPluginRequest unregister_plugin = 22;
+    BootstrapPluginRequest bootstrap_plugin = 23;
+    CapCallRequest cap_call = 24;
+    RouteMessageRequest route_message = 25;
+    GatewayStateUpdateRequest gateway_state_update = 26;
+    HeartbeatPayload heartbeat = 27;
+    LogBatchEvent log_batch = 40;           // 单向流式事件（无需响应）
+    PluginStatusEvent plugin_status = 41;
+  }
+}
+
+message HostToBridgeFrame {
+  uint64 request_id = 1;
+  string plugin_id = 2;
+  int64 timeout_ms = 3;
+  int64 timestamp_ms = 4;
+  oneof body {
+    HostResponse response = 10;             // 响应 Bridge 上行请求
+    PluginLifecycleRequest lifecycle = 20;  // describe / validate_config / inspect_config / activate / deactivate / reload / shutdown
+    ConfigUpdatedRequest config_updated = 21;
+    ConfigWidgetsRequest config_widgets = 22;
+    WebUIReloadRequest webui_reload = 23;
+    DesktopPetButtonsRequest desktop_pet_buttons = 24;
+    InvokeComponentRequest invoke_component = 25;
+    InvokeLLMProviderRequest invoke_llm_provider = 26;
+    HeartbeatPayload heartbeat = 27;
+    CancelRequest cancel = 28;
+  }
+}
+
+message RpcError {
+  string code = 1;          // 对齐 protocol.ErrorCode: E_TIMEOUT / E_CAPABILITY_DENIED / ...
+  string message = 2;
+  bytes details_json = 3;
+}
+
+message BridgeResponse {
+  bool ok = 1;
+  bytes json_payload = 2;
+  RpcError error = 3;
+}
+
+message HostResponse {
+  bool ok = 1;
+  bytes json_payload = 2;
+  RpcError error = 3;
+}
+
+message BridgeHelloRequest {
+  string bridge_id = 1;
+  string sdk_version = 2;
+  string mode = 3;              // "managed" | "remote"
+  string session_token = 4;     // 除 gRPC metadata Bearer 外在首帧二次校验
+  bool supports_file_proxy = 5; // 远程模式下是否支持文件字节代理
+  repeated string discovered_plugin_ids = 6;
+}
+
+message RegisterPluginRequest {
+  bytes registration_json = 1; // 对齐 protocol.RegisterPluginPayload JSON
+}
+
+message UnregisterPluginRequest {
+  string reason = 1;
+}
+
+message BootstrapPluginRequest {
+  string plugin_version = 1;
+  string plugin_type = 2;
+  repeated string capabilities_required = 3;
+}
+
+message CapCallRequest {
+  string capability = 1;
+  bytes args_json = 2;
+}
+
+message RouteMessageRequest {
+  bytes payload_json = 1;      // 对齐 protocol.RouteMessagePayload
+}
+
+message GatewayStateUpdateRequest {
+  bytes payload_json = 1;      // 对齐 protocol.MessageGatewayStateUpdatePayload
+}
+
+message LogBatchEvent {
+  bytes entries_json = 1;      // 对齐 []protocol.RunnerLogEntry
+}
+
+message PluginStatusEvent {
+  string status = 1;           // "loading" | "success" | "failed" | "inactive"
+  string reason = 2;
+}
+
+message PluginLifecycleRequest {
+  string action = 1;           // "describe" | "validate_config" | "inspect_config" | "activate" | "deactivate" | "reload" | "prepare_shutdown" | "shutdown"
+  bytes args_json = 2;
+}
+
+message ConfigUpdatedRequest {
+  string config_scope = 1;
+  string config_version = 2;
+  bytes config_json = 3;
+}
+
+message ConfigWidgetsRequest {
+  string action_id = 1;
+  bytes args_json = 2;
+}
+
+message WebUIReloadRequest {}
+
+message DesktopPetButtonsRequest {
+  string button_id = 1;
+}
+
+message InvokeComponentRequest {
+  string method = 1;           // "plugin.invoke_tool" / "plugin.invoke_command" / ...
+  string component_name = 2;
+  bytes args_json = 3;
+}
+
+message InvokeLLMProviderRequest {
+  string client_type = 1;
+  string operation = 2;
+  bytes request_json = 3;
+}
+
+message HeartbeatPayload {
+  int64 uptime_ms = 1;
+  repeated string loaded_plugins = 2;
+}
+
+message CancelRequest {
+  uint64 target_request_id = 1;
+}

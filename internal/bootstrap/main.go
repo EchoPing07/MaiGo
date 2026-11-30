@@ -50,6 +50,7 @@ import (
 	"MaiGo/internal/platform_io/drivers/onebot"
 	"MaiGo/internal/plugin_market"
 	"MaiGo/internal/plugin_runtime"
+	"MaiGo/internal/plugin_runtime/grpcbridge"
 	"MaiGo/internal/plugin_runtime/hostports"
 	"MaiGo/internal/prompt"
 	"MaiGo/internal/services/html_render"
@@ -1562,6 +1563,20 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		}
 	}
 	pluginHost.StartGoPlugins(context.Background())
+	bridgeConfig := grpcbridge.ConfigFromEnv(pluginruntime.ResolveInstanceRoot())
+	if bridgeConfig.Enabled() {
+		bridgeConfig.MaxRestartAttempts = pluginRuntimeSettings().MaxRestartAttempts
+		bridge, bridgeErr := grpcbridge.New(pluginHost, bridgeConfig)
+		if bridgeErr != nil {
+			zap.L().Error("gRPC 插件 Bridge 初始化失败", zap.Error(bridgeErr))
+		} else if address, startErr := bridge.Start(startup.Context()); startErr != nil {
+			zap.L().Error("gRPC 插件 Bridge 启动失败", zap.Error(startErr))
+		} else {
+			zap.L().Info("gRPC 插件 Bridge 已就绪",
+				zap.String("mode", string(bridgeConfig.Mode)),
+				zap.String("address", address))
+		}
+	}
 	zap.L().Info("插件宿主已就绪", zap.Strings("host_capabilities", registeredCaps))
 	pluginruntime.StartPluginConfigWatcher(nativeWatchCtx, pluginruntime.PluginConfigWatcherOptions{
 		PluginDirs: func() []string {

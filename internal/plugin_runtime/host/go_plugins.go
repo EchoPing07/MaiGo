@@ -138,7 +138,7 @@ func (h *Host) goPluginSource(id string) string {
 		return ""
 	}
 	for _, dir := range h.InstalledPluginDirs() {
-		if candidate := pluginDirByManifestID(dir, id); candidate != "" && artifact.PackageMode(candidate) != "" {
+		if candidate := pluginDirByManifestID(dir, id); candidate != "" && artifact.PackageMode(candidate) == artifact.ModeNative {
 			return candidate
 		}
 	}
@@ -159,7 +159,7 @@ func (h *Host) goPluginIDs() []string {
 				continue
 			}
 			path := filepath.Join(dir, entry.Name())
-			if artifact.PackageMode(path) == "" {
+			if artifact.PackageMode(path) != artifact.ModeNative {
 				continue
 			}
 			if id, ok := readManifestPluginID(path); ok && id != chinesetypo.PluginID && !IsNativeAdapter(id) {
@@ -359,8 +359,17 @@ func (h *Host) describeGoPlugin(p *goPlugin) error {
 }
 
 // PrepareGoPlugin validates the staged package before the market swaps or stops an installed version.
+//
+// python_bridge 插件由 Bridge 运行时校验，未连接时明确拒绝，避免误当 Go 产物编译。
 func (h *Host) PrepareGoPlugin(ctx context.Context, source string) error {
-	if artifact.PackageMode(source) == "" {
+	switch artifact.PackageMode(source) {
+	case artifact.ModeNative:
+	case artifact.ModePythonBridge:
+		if !h.PythonBridgeAvailable() {
+			return fmt.Errorf("Python 插件需要 python_bridge 运行时，当前 gRPC Bridge 未启用")
+		}
+		return nil
+	default:
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, goPluginOperationTimeout)

@@ -2,6 +2,9 @@ package host
 
 import (
 	"context"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -281,7 +284,7 @@ func makeMaisakaHandler(host *Host, port PluginMaisakaPort) CapabilityHandler {
 	}
 }
 
-func makeWebUIClaimUploadHandler(deps HostCapabilityDeps) CapabilityHandler {
+func makeWebUIClaimUploadHandler(deps HostCapabilityDeps, h *Host) CapabilityHandler {
 	return func(_ context.Context, pluginID, _ string, args map[string]any) (any, error) {
 		if deps.Uploads == nil {
 			return pluginPortNotWired("webui.claim_upload"), nil
@@ -298,6 +301,23 @@ func makeWebUIClaimUploadHandler(deps HostCapabilityDeps) CapabilityHandler {
 		if err != nil {
 			return capabilityFailure("%s", err.Error()), nil
 		}
+		if supportsFileProxy, remote := h.PluginFileProxyEnabled(pluginID); supportsFileProxy && remote {
+			attachUploadBytes(upload)
+		}
 		return map[string]any{"success": true, "upload": upload}, nil
 	}
+}
+
+// attachUploadBytes 为远程 Bridge 插件附上文件字节，供其在自身容器落盘。
+func attachUploadBytes(upload map[string]any) {
+	path, _ := upload["path"].(string)
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	upload["content_base64"] = base64.StdEncoding.EncodeToString(raw)
+	upload["filename"] = filepath.Base(path)
 }

@@ -156,6 +156,9 @@ func (h *Host) ReloadPlugin(ctx context.Context, pluginID, reason string, extern
 		}
 		return result, err
 	}
+	if backend := h.pluginBackendFor(pluginID); backend != nil {
+		return h.reloadBackendPlugin(ctx, backend, pluginID, reason, externalAvailablePlugins)
+	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {
 		return ReloadPluginResult{}, fmt.Errorf("Runner 未连接")
@@ -188,6 +191,37 @@ func (h *Host) ReloadPlugin(ctx context.Context, pluginID, reason string, extern
 		FailedPlugins:             payloadTextMap(resp.Payload, "failed_plugins"),
 	}
 	return result, nil
+}
+
+// reloadBackendPlugin 通过 gRPC Bridge 后端重载单个插件。
+func (h *Host) reloadBackendPlugin(ctx context.Context, backend PluginBackend, pluginID, reason string, externalAvailablePlugins map[string]string) (ReloadPluginResult, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "manual"
+	}
+	external := map[string]any{}
+	for key, value := range externalAvailablePlugins {
+		external[key] = value
+	}
+	resp, err := backend.SendRequest(ctx, protocol.MethodPluginReload, pluginID, map[string]any{
+		"plugin_id":                  pluginID,
+		"reason":                     reason,
+		"external_available_plugins": external,
+	}, 30000)
+	if err != nil {
+		return ReloadPluginResult{}, err
+	}
+	if resp.Error != nil {
+		return ReloadPluginResult{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件重载失败"))
+	}
+	return ReloadPluginResult{
+		Success:                   payloadBool(resp.Payload, "success", false),
+		RequestedPluginID:         payloadText(resp.Payload, "requested_plugin_id"),
+		ReloadedPlugins:           payloadTexts(resp.Payload, "reloaded_plugins"),
+		UnloadedPlugins:           payloadTexts(resp.Payload, "unloaded_plugins"),
+		InactivePlugins:           payloadTexts(resp.Payload, "inactive_plugins"),
+		ExplicitlyDisabledPlugins: payloadTexts(resp.Payload, "explicitly_disabled_plugins"),
+		FailedPlugins:             payloadTextMap(resp.Payload, "failed_plugins"),
+	}, nil
 }
 
 // NotifyPluginConfigUpdated 向 Runner 推送插件配置更新，对齐 supervisor.notify_plugin_config_updated
@@ -249,12 +283,28 @@ func (h *Host) ValidatePluginConfig(ctx context.Context, pluginID string, config
 		}
 		return snapshot.NormalizedConfig, err
 	}
+	if configData == nil {
+		configData = map[string]any{}
+	}
+	if backend := h.pluginBackendFor(pluginID); backend != nil {
+		resp, err := backend.SendRequest(ctx, protocol.MethodPluginValidateConfig, pluginID, map[string]any{
+			"config_data": configData,
+		}, 10000)
+		if err != nil {
+			return nil, fmt.Errorf("插件配置校验请求失败: %w", err)
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件配置校验失败"))
+		}
+		if !payloadBool(resp.Payload, "success", false) {
+			return nil, fmt.Errorf("插件配置校验失败")
+		}
+		normalized := payloadMap(resp.Payload, "normalized_config")
+		return normalized, nil
+	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {
 		return nil, fmt.Errorf("Runner 未连接")
-	}
-	if configData == nil {
-		configData = map[string]any{}
 	}
 	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginValidateConfig, pluginID, map[string]any{
 		"config_data": configData,
@@ -354,12 +404,22 @@ func (h *Host) InspectPluginConfig(ctx context.Context, pluginID string, configD
 	if h.ManagesGoPlugin(pluginID) {
 		return h.inspectGoPlugin(ctx, pluginID, configData, useProvidedConfig)
 	}
+	if configData == nil {
+		configData = map[string]any{}
+	}
+	if backend := h.pluginBackendFor(pluginID); backend != nil {
+		resp, err := backend.SendRequest(ctx, protocol.MethodPluginInspectConfig, pluginID, map[string]any{
+			"config_data":         configData,
+			"use_provided_config": useProvidedConfig,
+		}, 10000)
+		if err != nil {
+			return InspectPluginConfigResult{}, fmt.Errorf("插件配置解析请求失败: %w", err)
+		}
+		return inspectResultFromEnvelope(resp, "插件配置解析失败")
+	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {
 		return InspectPluginConfigResult{}, fmt.Errorf("Runner 未连接")
-	}
-	if configData == nil {
-		configData = map[string]any{}
 	}
 	resp, err := rpc.SendRequest(ctx, protocol.MethodPluginInspectConfig, pluginID, map[string]any{
 		"config_data":         configData,
@@ -546,6 +606,25 @@ func payloadMap(payload map[string]any, key string) map[string]any {
 		return raw
 	}
 	return map[string]any{}
+}
+
+func inspectResultFromEnvelope(resp protocol.Envelope, fallback string) (InspectPluginConfigResult, error) {
+	if resp.Error != nil {
+		return InspectPluginConfigResult{}, fmt.Errorf("%s", envelopeErrorMessage(resp.Error, fallback))
+	}
+	result := InspectPluginConfigResult{
+		Success:          payloadBool(resp.Payload, "success", false),
+		ConfigError:      payloadText(resp.Payload, "config_error"),
+		DefaultConfig:    payloadMap(resp.Payload, "default_config"),
+		ConfigSchema:     payloadMap(resp.Payload, "config_schema"),
+		NormalizedConfig: payloadMap(resp.Payload, "normalized_config"),
+		Changed:          payloadBool(resp.Payload, "changed", false),
+		Enabled:          payloadBool(resp.Payload, "enabled", true),
+	}
+	if !result.Success {
+		return result, fmt.Errorf("%s", fallback)
+	}
+	return result, nil
 }
 
 func payloadInt64(payload map[string]any, key string) int64 {

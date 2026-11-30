@@ -307,6 +307,33 @@ func (h *Host) rememberNativeLoadStatus(pluginID, status string) {
 	h.notifyStatusChanges()
 }
 
+// MarkPluginRuntimeStatus 记录运行期插件状态（gRPC Bridge 断线与状态上报）。
+func (h *Host) MarkPluginRuntimeStatus(pluginID, status, reason string) {
+	if h == nil {
+		return
+	}
+	pluginID = strings.TrimSpace(pluginID)
+	status = strings.TrimSpace(status)
+	if pluginID == "" || status == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.runtimeLoadStatuses == nil {
+		h.runtimeLoadStatuses = make(map[string]string)
+	}
+	h.runtimeLoadStatuses[pluginID] = status
+	if status == "failed" && strings.TrimSpace(reason) != "" {
+		if h.goPluginLoadFailures == nil {
+			h.goPluginLoadFailures = make(map[string]string)
+		}
+		h.goPluginLoadFailures[pluginID] = reason
+	} else {
+		delete(h.goPluginLoadFailures, pluginID)
+	}
+	h.mu.Unlock()
+	h.notifyStatusChanges()
+}
+
 // PluginLoadFailureReasons 返回装载失败原因
 func (h *Host) PluginLoadFailureReasons() map[string]string {
 	if h == nil {

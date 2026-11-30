@@ -65,7 +65,7 @@ func (h *Host) ReloadPlugins(ctx context.Context, pluginIDs []string, reason str
 		return reloaded, nil
 	}
 	if index := slices.IndexFunc(ids, func(id string) bool {
-		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id)
+		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id) || h.HasPluginBackend(id)
 	}); index >= 0 {
 		native, err := h.ReloadPlugins(ctx, []string{ids[index]}, reason, nil)
 		if err != nil {
@@ -157,7 +157,7 @@ func (h *Host) RecoverPlugins(ctx context.Context, pluginIDs []string, reason st
 func (h *Host) UnloadPlugins(ctx context.Context, pluginIDs []string, reason string) (UnloadPluginsResult, error) {
 	ids := normalizePluginIDs(pluginIDs)
 	if index := slices.IndexFunc(ids, func(id string) bool {
-		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id)
+		return id == chinesetypo.PluginID || h.ManagesGoPlugin(id) || h.HasPluginBackend(id)
 	}); index >= 0 {
 		id := ids[index]
 		native := UnloadPluginsResult{Success: true, RequestedPluginIDs: ids, FailedPlugins: map[string]string{}}
@@ -165,7 +165,7 @@ func (h *Host) UnloadPlugins(ctx context.Context, pluginIDs []string, reason str
 			h.pluginFileUpdateMu.Lock()
 			h.stopBuiltinTypoLocked()
 			h.pluginFileUpdateMu.Unlock()
-		} else if err := h.unloadGoPlugin(ctx, id); err != nil {
+		} else if err := h.unloadSinglePlugin(ctx, id, reason); err != nil {
 			native.Success = false
 			native.FailedPlugins[id] = err.Error()
 		}
@@ -222,6 +222,35 @@ func (h *Host) UnloadPlugins(ctx context.Context, pluginIDs []string, reason str
 		UnloadedPlugins:    unloaded,
 		FailedPlugins:      payloadTextMap(resp.Payload, "failed_plugins"),
 	}, nil
+}
+
+// unloadSinglePlugin 卸载单个 Go 原生或 gRPC Bridge 插件。
+func (h *Host) unloadSinglePlugin(ctx context.Context, pluginID, reason string) error {
+	if h.ManagesGoPlugin(pluginID) {
+		return h.unloadGoPlugin(ctx, pluginID)
+	}
+	backend := h.pluginBackendFor(pluginID)
+	if backend == nil {
+		return fmt.Errorf("插件 %s 运行时未连接", pluginID)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "manual"
+	}
+	resp, err := backend.SendRequest(ctx, protocol.MethodPluginDeactivate, pluginID, map[string]any{
+		"plugin_id": pluginID,
+		"reason":    reason,
+	}, pluginBatchTimeoutMS)
+	if err != nil {
+		return err
+	}
+	if resp.Error != nil {
+		return fmt.Errorf("%s", envelopeErrorMessage(resp.Error, "插件卸载失败"))
+	}
+	if _, err := h.UnregisterPluginDeclaration(pluginID, reason); err != nil {
+		return err
+	}
+	_ = h.ApplyWebUIExtension(pluginID, nil)
+	return nil
 }
 
 // rememberUnloadedStatuses 记录批量卸载结果，供 /plugins/installed 立即反映

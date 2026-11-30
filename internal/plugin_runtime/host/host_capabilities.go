@@ -205,7 +205,7 @@ func RegisterHostCapabilities(host *Host, deps HostCapabilityDeps) ([]string, er
 		reg = append(reg, registration{capability, makeMaisakaHandler(host, deps.Maisaka)})
 	}
 	if deps.Uploads != nil && deps.PluginDataDir != nil {
-		reg = append(reg, registration{capnames.CapWebUIClaimUpload, makeWebUIClaimUploadHandler(deps)})
+		reg = append(reg, registration{capnames.CapWebUIClaimUpload, makeWebUIClaimUploadHandler(deps, host)})
 	}
 	if deps.Files != nil {
 		fileHandler := capnames.MakeFilesCapabilityHandler(deps.Files)

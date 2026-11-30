@@ -55,6 +55,10 @@ type Host struct {
 	goPlugins           goPluginRuntime
 	pluginBackendsMu    sync.RWMutex
 	pluginBackends      []PluginBackend
+	backendClosersMu    sync.Mutex
+	backendClosers      []func(context.Context) error
+	fileProxyResolver   PluginFileProxyResolver
+	pythonBridgeReady   atomic.Bool
 	pluginRevision      map[string]uint64
 	runners             map[RunnerGroup]*RunnerState
 	hooks               *hooks.Registry
@@ -346,12 +350,57 @@ func (h *Host) shutdownRequestedNow() bool {
 func (h *Host) Stop(ctx context.Context) error {
 	h.RequestShutdown()
 	h.stopEventDispatch()
+	backendErr := h.stopPluginBackends(ctx)
 	goPluginErr := h.StopGoPlugins(ctx)
 	usageErr := h.stopUsageTracking()
 	nativeErr := h.StopNativeAdapters(ctx)
 	gatewayErr := h.UnregisterAllPluginGatewayDrivers(ctx)
 	h.StopAllRunners()
-	return errors.Join(goPluginErr, usageErr, nativeErr, gatewayErr)
+	return errors.Join(backendErr, goPluginErr, usageErr, nativeErr, gatewayErr)
+}
+
+// RegisterBackendCloser 注册随 Host.Stop 一并关闭的插件后端。
+func (h *Host) RegisterBackendCloser(closer func(context.Context) error) {
+	if h == nil || closer == nil {
+		return
+	}
+	h.backendClosersMu.Lock()
+	h.backendClosers = append(h.backendClosers, closer)
+	h.backendClosersMu.Unlock()
+}
+
+func (h *Host) stopPluginBackends(ctx context.Context) error {
+	h.backendClosersMu.Lock()
+	closers := append([]func(context.Context) error(nil), h.backendClosers...)
+	h.backendClosersMu.Unlock()
+	var errs []error
+	for _, closer := range closers {
+		if err := closer(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// SetPythonBridgeAvailable 标记 gRPC Bridge 是否已开始监听。
+func (h *Host) SetPythonBridgeAvailable(available bool) {
+	if h == nil {
+		return
+	}
+	h.pythonBridgeReady.Store(available)
+}
+
+// PythonBridgeAvailable 报告 gRPC Bridge 是否已开始监听。
+func (h *Host) PythonBridgeAvailable() bool {
+	if h == nil {
+		return false
+	}
+	return h.pythonBridgeReady.Load()
+}
+
+// HasPluginBackend 报告指定插件是否由非 Go 后端（gRPC Bridge）持有。
+func (h *Host) HasPluginBackend(pluginID string) bool {
+	return h.pluginBackendFor(pluginID) != nil
 }
 
 // stopEventDispatch 取消未完成的异步事件分发，对齐 EventDispatcher.stop

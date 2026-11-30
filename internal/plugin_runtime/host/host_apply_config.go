@@ -35,6 +35,9 @@ func (h *Host) ApplyPluginConfig(ctx context.Context, pluginID string) (string, 
 		h.rememberGoPluginStatus(pluginID, status, err)
 		return status, err
 	}
+	if h.pluginBackendFor(pluginID) != nil {
+		return h.applyBackendPluginConfig(ctx, pluginID)
+	}
 	if h.activeRPCServer() == nil {
 		return "stopped", nil
 	}
@@ -125,6 +128,54 @@ func (h *Host) ApplyPluginConfig(ctx context.Context, pluginID string) (string, 
 		return "success", nil
 	}
 	if _, loadErr := h.ReloadPlugins(ctx, []string{pluginID}, "config_enabled", nil); loadErr != nil {
+		return "", fmt.Errorf("插件未能激活，请检查依赖插件及运行日志: %w", loadErr)
+	}
+	h.rememberAppliedConfig(pluginID, snapshot.NormalizedConfig)
+	return "success", nil
+}
+
+// applyBackendPluginConfig 应用由 gRPC Bridge 承接的插件配置。
+func (h *Host) applyBackendPluginConfig(ctx context.Context, pluginID string) (string, error) {
+	h.pluginFileUpdateMu.Lock()
+	defer h.pluginFileUpdateMu.Unlock()
+	snapshot, err := h.InspectPluginConfig(ctx, pluginID, nil, false)
+	if err != nil {
+		return "", err
+	}
+	if snapshot.ConfigError != "" {
+		h.forgetAppliedConfig(pluginID)
+		return "config_error", nil
+	}
+	registered := h.HasPluginBackend(pluginID)
+	if h.appliedConfigMatches(pluginID, snapshot.NormalizedConfig) && registered == snapshot.Enabled {
+		if registered {
+			return "success", nil
+		}
+		return "inactive", nil
+	}
+	h.setPluginTransition(pluginID, snapshot.Enabled)
+	defer h.clearPluginTransition(pluginID)
+	if !snapshot.Enabled {
+		if registered {
+			if _, reloadErr := h.ReloadPlugin(ctx, pluginID, "config_disabled", nil); reloadErr != nil {
+				return "", fmt.Errorf("插件卸载失败: %w", reloadErr)
+			}
+		}
+		h.rememberAppliedConfig(pluginID, snapshot.NormalizedConfig)
+		return "inactive", nil
+	}
+	if registered {
+		acknowledged, notifyErr := h.NotifyPluginConfigUpdated(ctx, pluginID, snapshot.NormalizedConfig, "", "self")
+		if notifyErr != nil {
+			return "", fmt.Errorf("插件配置更新通知失败: %w", notifyErr)
+		}
+		if !acknowledged {
+			return "", errors.New("插件配置更新通知失败")
+		}
+		h.rememberAppliedConfig(pluginID, snapshot.NormalizedConfig)
+		return "success", nil
+	}
+	if _, loadErr := h.ReloadPlugin(ctx, pluginID, "config_enabled", nil); loadErr != nil {
 		return "", fmt.Errorf("插件未能激活，请检查依赖插件及运行日志: %w", loadErr)
 	}
 	h.rememberAppliedConfig(pluginID, snapshot.NormalizedConfig)
