@@ -25,10 +25,13 @@ func (a *runtimeHostAdapter) ActivateInstalledPlugin(ctx context.Context, plugin
 		return nil
 	}
 	if !a.host.ManagesGoPlugin(pluginID) && !a.host.HasPluginBackend(pluginID) {
-		if a.host.PythonBridgeAvailable() {
-			return fmt.Errorf("插件 %s 尚未由 python_bridge 注册，无法激活", pluginID)
+		handled, err := a.host.EnsurePythonBridgePlugin(ctx, pluginID)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("插件 %s 是 Python 插件，需要 python_bridge 运行时，当前 gRPC Bridge 未启用", pluginID)
+		if !handled {
+			return fmt.Errorf("插件 %s 需要 python_bridge 运行时，当前 gRPC Bridge 未启用或插件未启用", pluginID)
+		}
 	}
 	result, err := a.host.ReloadPlugins(ctx, []string{pluginID}, "install", nil)
 	if err != nil {

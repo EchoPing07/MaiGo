@@ -2,6 +2,7 @@ package grpcbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,50 +16,115 @@ import (
 
 const managedRestartBackoff = 2 * time.Second
 
-// managedSupervisor 管理本地 python_bridge 子进程的拉起与退避重启。
-//
-// Phase 2 只提供生命周期骨架与配置注入；Phase 3 接入真实的 python_bridge 模块。
+// managedSupervisor 管理本地 python_bridge 子进程的按需拉起、退避重启与空闲关闭。
 type managedSupervisor struct {
-	server *Server
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stop   chan struct{}
-	once   sync.Once
-	wg     sync.WaitGroup
+	server  *Server
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	started bool
+	final   bool
+	stop    chan struct{}
+	once    sync.Once
+	wg      sync.WaitGroup
 }
 
 func newManagedSupervisor(server *Server) *managedSupervisor {
 	return &managedSupervisor{server: server, stop: make(chan struct{})}
 }
 
-// Start 在配置了可执行入口时拉起托管子进程；未配置时保持空转。
+// Start 仅在存在启用中的 Python 插件时拉起子进程。
 func (m *managedSupervisor) Start(ctx context.Context) error {
-	command := resolveManagedCommand(m.server.cfg)
-	if len(command) == 0 {
-		zap.L().Info("python_bridge 托管入口未配置，跳过本地拉起")
+	if m == nil || m.server.cfg.Mode != ModeManaged {
 		return nil
 	}
+	if !m.server.runtimeHost.HasEnabledPythonBridgePlugins() {
+		zap.L().Info("无启用中的 Python 插件，不拉起 python_bridge")
+		return nil
+	}
+	return m.ensure(ctx)
+}
+
+// ensure 拉起进程并等待 bridge.hello；重复调用为空操作。
+func (m *managedSupervisor) ensure(ctx context.Context) error {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.final {
+		m.mu.Unlock()
+		return errors.New("python_bridge 托管已关闭")
+	}
+	command := resolveManagedCommand(m.server.cfg)
+	if len(command) == 0 {
+		m.mu.Unlock()
+		return errors.New("未找到 python_bridge 入口，请设置 MAIGO_PYTHON_BRIDGE_BIN 或 MAIGO_PYTHON_BRIDGE_DIR")
+	}
+	m.started = true
+	m.mu.Unlock()
+
 	if err := m.spawn(ctx, command); err != nil {
+		m.mu.Lock()
+		m.started = false
+		m.mu.Unlock()
 		return err
 	}
 	m.wg.Add(1)
 	go m.supervise(command)
+
+	waitCtx, cancel := context.WithTimeout(ctx, m.server.cfg.SpawnTimeout)
+	defer cancel()
+	if err := m.server.waitForSession(waitCtx); err != nil {
+		zap.L().Warn("等待 python_bridge 就绪超时", zap.Error(err))
+		return err
+	}
+	zap.L().Info("python_bridge 托管子进程已就绪", zap.Int("pid", m.processID()))
 	return nil
 }
 
-// Stop 停止托管子进程。
+// StopIfIdle 在全部 Python 插件禁用后关闭托管子进程，保留后续按需重启能力。
+func (m *managedSupervisor) StopIfIdle() {
+	if m == nil || m.server.cfg.Mode != ModeManaged {
+		return
+	}
+	if m.server.runtimeHost.HasEnabledPythonBridgePlugins() {
+		return
+	}
+	m.mu.Lock()
+	cmd := m.cmd
+	m.cmd = nil
+	m.started = false
+	m.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+// Stop 永久停止托管子进程。
 func (m *managedSupervisor) Stop() {
 	if m == nil {
 		return
 	}
 	m.once.Do(func() { close(m.stop) })
 	m.mu.Lock()
+	m.final = true
 	cmd := m.cmd
+	m.cmd = nil
+	m.started = false
 	m.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
 	m.wg.Wait()
+}
+
+func (m *managedSupervisor) processID() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cmd != nil && m.cmd.Process != nil {
+		return m.cmd.Process.Pid
+	}
+	return 0
 }
 
 func (m *managedSupervisor) supervise(command []string) {
@@ -76,6 +142,12 @@ func (m *managedSupervisor) supervise(command []string) {
 		case <-m.stop:
 			return
 		default:
+		}
+		m.mu.Lock()
+		current := m.cmd
+		m.mu.Unlock()
+		if current != cmd {
+			return
 		}
 		if maxAttempts <= 0 {
 			zap.L().Warn("python_bridge 托管进程退出，自动重启已禁用")
@@ -116,33 +188,79 @@ func (m *managedSupervisor) spawn(ctx context.Context, command []string) error {
 
 func (m *managedSupervisor) environment() []string {
 	server := m.server
-	target := server.Address()
 	env := []string{
-		"MAIGO_GRPC_BRIDGE_TARGET=" + target,
+		"MAIGO_GRPC_BRIDGE_TARGET=" + server.Address(),
 		"MAIGO_GRPC_BRIDGE_TOKEN=" + server.Token(),
 		"MAIGO_BRIDGE_MODE=managed",
 	}
-	if root := strings.TrimSpace(server.cfg.InstanceRoot); root != "" {
-		env = append(env, "MAIGO_INSTANCE_DIR="+root)
+	root := strings.TrimSpace(server.cfg.InstanceRoot)
+	if root != "" {
+		env = append(env,
+			"MAIGO_INSTANCE_DIR="+root,
+			"MAIBOT_INSTANCE_DIR="+root,
+			"MAIGO_BRIDGE_DATA_DIR="+filepath.Join(root, "data", "plugins"),
+		)
+	}
+	if dirs := server.runtimeHost.PluginDirs(); len(dirs) > 0 {
+		env = append(env, "MAIBOT_PLUGIN_DIRS="+strings.Join(dirs, string(os.PathListSeparator)))
+	}
+	if projectRoot := strings.TrimSpace(os.Getenv("MAIBOT_PLUGIN_PROJECT_ROOT")); projectRoot != "" {
+		env = append(env, "MAIBOT_PLUGIN_PROJECT_ROOT="+projectRoot)
+	}
+	if dir := strings.TrimSpace(server.cfg.ManagedDir); dir != "" {
+		env = append(env, "MAIGO_PYTHON_BRIDGE_DIR="+dir)
 	}
 	return env
 }
 
 func resolveManagedCommand(cfg Config) []string {
 	if bin := strings.TrimSpace(cfg.ManagedBin); bin != "" {
+		if strings.Contains(strings.ToLower(filepath.Base(bin)), "python") {
+			return []string{bin, "-m", "maigo_bridge"}
+		}
 		return []string{bin}
 	}
-	dir := strings.TrimSpace(cfg.ManagedDir)
+	dir := resolveManagedDir(cfg)
 	if dir == "" {
 		return nil
 	}
 	for _, candidate := range []string{
-		filepath.Join(dir, ".venv", "bin", "python"),
 		filepath.Join(dir, ".venv", "Scripts", "python.exe"),
+		filepath.Join(dir, ".venv", "bin", "python"),
 	} {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return []string{candidate, "-m", "maigo_bridge"}
 		}
 	}
+	if _, err := os.Stat(filepath.Join(dir, "pyproject.toml")); err == nil {
+		if uv, err := exec.LookPath("uv"); err == nil {
+			return []string{uv, "run", "--project", dir, "python", "-m", "maigo_bridge"}
+		}
+	}
 	return nil
+}
+
+func resolveManagedDir(cfg Config) string {
+	if dir := strings.TrimSpace(cfg.ManagedDir); dir != "" {
+		return dir
+	}
+	candidates := make([]string, 0, 4)
+	if projectRoot := strings.TrimSpace(os.Getenv("MAIBOT_PLUGIN_PROJECT_ROOT")); projectRoot != "" {
+		candidates = append(candidates, filepath.Join(projectRoot, "python_bridge"))
+	}
+	if root := strings.TrimSpace(cfg.InstanceRoot); root != "" {
+		candidates = append(candidates, filepath.Join(root, "python_bridge"))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(cwd, "python_bridge"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "python_bridge"))
+	}
+	for _, candidate := range candidates {
+		if _, err := os.Stat(filepath.Join(candidate, "pyproject.toml")); err == nil {
+			return candidate
+		}
+	}
+	return ""
 }

@@ -40,9 +40,12 @@ go.work.sum
 /tmp*/
 /agents/tmp/
 
-# Python 字节码缓存
+# Python 字节码缓存与本地环境
 __pycache__/
 *.pyc
+/python_bridge/.venv/
+/python_bridge/.pytest_cache/
+/python_bridge/.ruff_cache/
 
 # CodeGraph 本地索引
 /.codegraph/

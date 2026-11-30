@@ -24,6 +24,7 @@ func (h *Host) ApplyPluginConfig(ctx context.Context, pluginID string) (string, 
 	if h == nil {
 		return "stopped", nil
 	}
+	defer h.reconcilePythonBridge(ctx)
 	if pluginID == chinesetypo.PluginID {
 		return h.applyBuiltinTypo()
 	}
@@ -37,6 +38,16 @@ func (h *Host) ApplyPluginConfig(ctx context.Context, pluginID string) (string, 
 	}
 	if h.pluginBackendFor(pluginID) != nil {
 		return h.applyBackendPluginConfig(ctx, pluginID)
+	}
+	if h.IsPythonBridgePlugin(pluginID) && h.IsEnabledPythonBridgePlugin(pluginID) {
+		if controller := h.PythonBridgeController(); controller != nil {
+			if err := controller.EnsurePlugin(ctx, pluginID); err != nil {
+				return "", fmt.Errorf("Python 插件运行时启动失败: %w", err)
+			}
+			if h.pluginBackendFor(pluginID) != nil {
+				return h.applyBackendPluginConfig(ctx, pluginID)
+			}
+		}
 	}
 	if h.activeRPCServer() == nil {
 		return "stopped", nil

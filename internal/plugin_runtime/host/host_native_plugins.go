@@ -12,8 +12,15 @@ import (
 	chinesetypo "MaiGo/plugins/built_in/chinese_typo"
 )
 
-// HasEnabledNonNativePythonPlugins 扫描插件目录：存在启用中的非原生社区插件则需保留 Runner
-func (h *Host) HasEnabledNonNativePythonPlugins() bool {
+// PythonBridgePlugin 描述一个由 python_bridge 承接的 Python 插件目录。
+type PythonBridgePlugin struct {
+	PluginID  string
+	PluginDir string
+	Config    string
+}
+
+// PythonBridgePlugins 扫描插件目录，列出非内置、非 go_native 的 Python 插件。
+func (h *Host) PythonBridgePlugins() []PythonBridgePlugin {
 	dirs := h.PluginDirs()
 	if len(dirs) == 0 {
 		for _, dir := range filepath.SplitList(os.Getenv(EnvPluginDirs)) {
@@ -22,6 +29,9 @@ func (h *Host) HasEnabledNonNativePythonPlugins() bool {
 			}
 		}
 	}
+	blocked := h.BlockedPluginReasons()
+	out := make([]PythonBridgePlugin, 0)
+	seen := make(map[string]struct{})
 	for _, root := range dirs {
 		root = strings.TrimSpace(root)
 		if root == "" {
@@ -39,6 +49,9 @@ func (h *Host) HasEnabledNonNativePythonPlugins() bool {
 			if artifact.HasNativeEntrypoint(pluginPath) {
 				continue
 			}
+			if _, err := os.Stat(filepath.Join(pluginPath, "plugin.py")); err != nil {
+				continue
+			}
 			pluginID, ok := readManifestPluginID(pluginPath)
 			if !ok {
 				continue
@@ -46,11 +59,55 @@ func (h *Host) HasEnabledNonNativePythonPlugins() bool {
 			if pluginID == chinesetypo.PluginID || IsNativeAdapter(pluginID) || platformio.DefaultNativeRuntime().IsRegistered(pluginID) {
 				continue
 			}
-			configPath := ResolvePluginConfigPath(pluginPath)
-			enabled, err := readCommunityPluginEnabled(configPath)
-			if err != nil || !enabled {
+			if strings.TrimSpace(blocked[pluginID]) != "" {
 				continue
 			}
+			if _, dup := seen[pluginID]; dup {
+				continue
+			}
+			seen[pluginID] = struct{}{}
+			out = append(out, PythonBridgePlugin{
+				PluginID:  pluginID,
+				PluginDir: pluginPath,
+				Config:    ResolvePluginConfigPath(pluginPath),
+			})
+		}
+	}
+	return out
+}
+
+// IsPythonBridgePlugin 报告指定插件是否由 python_bridge 承接。
+func (h *Host) IsPythonBridgePlugin(pluginID string) bool {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return false
+	}
+	for _, candidate := range h.PythonBridgePlugins() {
+		if candidate.PluginID == pluginID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsEnabledPythonBridgePlugin 判断指定 Python 插件是否在配置中启用。
+func (h *Host) IsEnabledPythonBridgePlugin(pluginID string) bool {
+	pluginID = strings.TrimSpace(pluginID)
+	for _, candidate := range h.PythonBridgePlugins() {
+		if candidate.PluginID != pluginID {
+			continue
+		}
+		enabled, err := readCommunityPluginEnabled(candidate.Config)
+		return err == nil && enabled
+	}
+	return false
+}
+
+// HasEnabledPythonBridgePlugins 报告是否存在启用中的 Python Bridge 插件。
+func (h *Host) HasEnabledPythonBridgePlugins() bool {
+	for _, candidate := range h.PythonBridgePlugins() {
+		enabled, err := readCommunityPluginEnabled(candidate.Config)
+		if err == nil && enabled {
 			return true
 		}
 	}
@@ -62,7 +119,6 @@ func readManifestPluginID(pluginPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	// 轻量解析，避免引入完整 validator
 	text := string(raw)
 	const key = `"id"`
 	idx := strings.Index(text, key)
@@ -123,9 +179,6 @@ func (h *Host) NativePluginConfigRoots() []string {
 			continue
 		}
 		parent := filepath.Dir(filepath.Dir(path))
-		// config.toml 的父目录是插件配置根；再上一级是扫描根
-		// builtin: .../config/builtin_plugins/<dir>/config.toml → 扫描 builtin_plugins
-		// snowluma: .../plugins/maibot-team_snowluma-adapter/config.toml → 扫描 plugins
 		if reg, ok := platformio.DefaultNativeRuntime().Get(pluginID); ok && strings.TrimSpace(reg.ConfigRoot) != "" {
 			parent = filepath.Dir(reg.ConfigRoot)
 			if parent == "." || parent == "" {

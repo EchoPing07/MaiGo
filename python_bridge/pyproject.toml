@@ -1,0 +1,36 @@
+[project]
+name = "maigo-bridge"
+version = "0.1.0"
+description = "MaiGo gRPC python_bridge：在独立 Python 运行时承载 MaiBot SDK 插件"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "AGPL-3.0" }
+dependencies = [
+    "grpcio>=1.71",
+    "grpcio-tools>=1.71",
+    "protobuf>=5.29",
+    "pydantic>=2.7",
+    "packaging>=23",
+    "tomli-w>=1.0",
+]
+
+[project.scripts]
+maigo-bridge = "maigo_bridge.__main__:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["maigo_bridge"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
