@@ -42,7 +42,7 @@ type bridgeSession struct {
 	pluginsMu sync.RWMutex
 	plugins   map[string]struct{}
 
-	ready             bool
+	readyFlag         atomic.Bool
 	bridgeID          string
 	mode              string
 	sdkVersion        string
@@ -112,7 +112,7 @@ func (sess *bridgeSession) recvLoop() error {
 			return err
 		}
 		sess.lastSeenMS.Store(time.Now().UnixMilli())
-		if !sess.ready {
+		if !sess.readyFlag.Load() {
 			if err := sess.handleHello(frame); err != nil {
 				return err
 			}
@@ -130,7 +130,7 @@ func (sess *bridgeSession) handleHello(frame *pb.BridgeToHostFrame) error {
 	if !tokenMatches(sess.server.token, strings.TrimSpace(hello.GetSessionToken())) {
 		return status.Error(codes.Unauthenticated, "bridge.hello 会话令牌无效")
 	}
-	sess.ready = true
+	sess.readyFlag.Store(true)
 	sess.bridgeID = hello.GetBridgeId()
 	sess.sdkVersion = hello.GetSdkVersion()
 	sess.pluginsMu.Lock()
@@ -380,6 +380,10 @@ func (sess *bridgeSession) failPending(code codes.Code, message string) {
 	}
 }
 
+func (sess *bridgeSession) isReady() bool {
+	return sess != nil && sess.readyFlag.Load()
+}
+
 func (sess *bridgeSession) ownsPlugin(pluginID string) bool {
 	sess.pluginsMu.RLock()
 	defer sess.pluginsMu.RUnlock()
@@ -575,7 +579,7 @@ func frameForMethod(requestID uint64, method, pluginID string, payload map[strin
 		frame.Body = &pb.HostToBridgeFrame_InvokeComponent{InvokeComponent: &pb.InvokeComponentRequest{
 			Method:        method,
 			ComponentName: textField(payload, "component_name"),
-			ArgsJson:      raw,
+			ArgsJson:      mustJSON(mapField(payload, "args")),
 		}}
 	}
 	return frame, nil

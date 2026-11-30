@@ -77,6 +77,7 @@ func New(runtimeHost *host.Host, cfg Config) (*Server, error) {
 	if normalized.Enabled() {
 		runtimeHost.RegisterPluginBackend(server)
 		runtimeHost.RegisterBackendCloser(server.Stop)
+		runtimeHost.SetPythonBridgeController(server)
 		runtimeHost.SetPluginFileProxyResolver(func(pluginID string) (bool, bool) {
 			session := server.sessionFor(pluginID)
 			if session == nil {

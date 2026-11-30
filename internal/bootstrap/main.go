@@ -1565,7 +1565,9 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	pluginHost.StartGoPlugins(context.Background())
 	bridgeConfig := grpcbridge.ConfigFromEnv(pluginruntime.ResolveInstanceRoot())
 	if bridgeConfig.Enabled() {
-		bridgeConfig.MaxRestartAttempts = pluginRuntimeSettings().MaxRestartAttempts
+		bridgeSettings := pluginRuntimeSettings()
+		bridgeConfig.MaxRestartAttempts = bridgeSettings.MaxRestartAttempts
+		bridgeConfig.SpawnTimeout = bridgeSettings.RunnerSpawnTimeout
 		bridge, bridgeErr := grpcbridge.New(pluginHost, bridgeConfig)
 		if bridgeErr != nil {
 			zap.L().Error("gRPC 插件 Bridge 初始化失败", zap.Error(bridgeErr))

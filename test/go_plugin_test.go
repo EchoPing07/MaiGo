@@ -87,7 +87,7 @@ func TestNativeGoPluginWebUILifecycle(t *testing.T) {
 	if err != nil || pluginDir == "" {
 		t.Fatalf("installed plugin directory: %q %v", pluginDir, err)
 	}
-	if host.HasEnabledNonNativePythonPlugins() {
+	if host.HasEnabledPythonBridgePlugins() {
 		t.Fatal("Go plugin requires Python")
 	}
 	request(http.MethodGet, "/installed", "", http.StatusOK, goPluginID)

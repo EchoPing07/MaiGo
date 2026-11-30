@@ -7,13 +7,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Mode gRPC Bridge 监听模式，对齐 MAIGO_GRPC_BRIDGE_MODE。
 type Mode string
 
 const (
-	// ModeDisabled 不启动 Bridge 监听（默认）。
+	// ModeDisabled 不启动 Bridge 监听。
 	ModeDisabled Mode = "disabled"
 	// ModeManaged 由主核按需拉起本地 python_bridge 子进程。
 	ModeManaged Mode = "managed"
@@ -32,6 +33,8 @@ const (
 	envBridgeDir  = "MAIGO_PYTHON_BRIDGE_DIR"
 	bridgeSocket  = "plugin_bridge.sock"
 	defaultListen = "127.0.0.1:0"
+
+	defaultSpawnTimeout = 60 * time.Second
 )
 
 // Config gRPC Bridge 启动参数。
@@ -46,13 +49,14 @@ type Config struct {
 	MaxRestartAttempts int
 	ManagedBin         string
 	ManagedDir         string
+	SpawnTimeout       time.Duration
 }
 
 // ConfigFromEnv 读取 MAIGO_GRPC_BRIDGE_* 与 TLS 环境变量。
 func ConfigFromEnv(instanceRoot string) Config {
 	mode := Mode(strings.ToLower(strings.TrimSpace(os.Getenv(envMode))))
 	if mode == "" {
-		mode = ModeDisabled
+		mode = ModeManaged
 	}
 	return Config{
 		Mode:         mode,
@@ -83,6 +87,9 @@ func (c Config) normalized() (Config, error) {
 	}
 	c.Listen = strings.TrimSpace(c.Listen)
 	c.InstanceRoot = strings.TrimSpace(c.InstanceRoot)
+	if c.SpawnTimeout <= 0 {
+		c.SpawnTimeout = defaultSpawnTimeout
+	}
 	if c.TLSCertFile != "" && c.TLSKeyFile == "" {
 		return c, fmt.Errorf("MAIGO_GRPC_TLS_CERT 已设置但缺少 MAIGO_GRPC_TLS_KEY")
 	}

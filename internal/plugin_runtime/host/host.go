@@ -59,6 +59,7 @@ type Host struct {
 	backendClosers      []func(context.Context) error
 	fileProxyResolver   PluginFileProxyResolver
 	pythonBridgeReady   atomic.Bool
+	pythonBridge        PythonBridgeController
 	pluginRevision      map[string]uint64
 	runners             map[RunnerGroup]*RunnerState
 	hooks               *hooks.Registry
