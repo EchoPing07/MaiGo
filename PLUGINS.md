@@ -137,7 +137,7 @@ flowchart TB
 
 ### 3.5 运行时能力体系（Capabilities）与权限控制
 
-`RegisterHostCapabilities` 在宿主侧注册共 **105 项** 能力（含外部注入的 `files.*` 5 项与 `desktop_pet.*` 12 项），涵盖 `send.*`、`llm.*`、`config.*`、`database.*`、`chat.*`、`message.*`、`maisaka.*`、`person.*`、`emoji.*`、`frequency.*`、`tool.get_definitions`、`api.*`、`runtime.set_status_badges`、`component.*`、`knowledge.search`、`market.*`、`web.*`、`statistics.local.*`、`render.html2png`、`webui.claim_upload`、`internal_chat.*`、`personality.*`。完整分组与端口接线见 [Host 能力表](internal/plugin_runtime/CAPABILITIES.md)。
+`RegisterHostCapabilities` 在宿主侧注册共 **105 项** 能力（含外部注入的 `files.*` 5 项与 `desktop_pet.*` 12 项），涵盖 `send.*`、`llm.*`、`config.*`、`database.*`、`chat.*`、`message.*`、`maisaka.*`、`person.*`、`emoji.*`、`frequency.*`、`tool.get_definitions`、`api.*`、`runtime.set_status_badges`、`component.*`、`knowledge.search`、`market.*`、`web.*`、`statistics.local.*`、`render.html2png`、`webui.claim_upload`、`internal_chat.*`、`personality.*`。完整分组与端口接线见 [Host 能力表](docs/plugin-capabilities.md)。
 
 安全与隔离约束：
 1. **声明即授权（`CapabilityAuthorization`）**：仅 `_manifest.json` 的 `capabilities` 数组中声明过的能力允许通过 `cap.call` 调用；唯独 `api.replace_dynamic` 永远放行（`IsAlwaysAllowed`）。
@@ -274,9 +274,9 @@ go test ./internal/plugin_runtime/...
 | 文档 | 定位与分工 |
 | --- | --- |
 | **本文（`PLUGINS.md`）** | MaiGo 插件模块的**唯一专属介绍文档与总入口** |
-| [internal/plugin_runtime/AGENTS.md](internal/plugin_runtime/AGENTS.md) | 面向 AI 协作与代码维护者的模块规则约束（两种执行模式与验收口径），建议保留 |
-| [internal/plugin_runtime/CAPABILITIES.md](internal/plugin_runtime/CAPABILITIES.md) | 105 项宿主 `cap.call` 能力全表及 `hostports` 接线明细参考，建议保留（其中 Legacy Action 入口实为 `Host.ExecuteTool`） |
-| [internal/plugin_runtime/STATIC_COMPATIBILITY.md](internal/plugin_runtime/STATIC_COMPATIBILITY.md) | Python 静态转译方案的前期设计评估记录（历史基线 `03b0ed2`），实际支持范围已由本文第 3.6 节覆盖，可考虑归档或清理 |
+| [docs/plugin-runtime-agents.md](docs/plugin-runtime-agents.md) | 面向 AI 协作与代码维护者的模块规则约束（两种执行模式与验收口径），建议保留 |
+| [docs/plugin-capabilities.md](docs/plugin-capabilities.md) | 105 项宿主 `cap.call` 能力全表及 `hostports` 接线明细参考，建议保留（其中 Legacy Action 入口实为 `Host.ExecuteTool`） |
+| [docs/plugin-static-compatibility.md](docs/plugin-static-compatibility.md) | Python 静态转译方案的前期设计评估记录（历史基线 `03b0ed2`），实际支持范围已由本文第 3.6 节覆盖，可考虑归档或清理 |
 | [docs/plugin-provider-formats.md](docs/plugin-provider-formats.md) | `@LLMProvider` 语音（ASR/TTS）与联网（`web_search`/`web_fetch`）`formats` 协议专项参考，建议保留 |
 | [docs/plugin-target-selector.md](docs/plugin-target-selector.md) | 插件配置表单 `x-widget: target` 目标选择器专项参考，建议保留 |
 | [docs/desktop-pet.md](docs/desktop-pet.md) | 内置桌宠的插件控制能力、按钮、内嵌面板与 Hook 专项参考，建议保留 |
