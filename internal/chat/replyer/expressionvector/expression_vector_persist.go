@@ -226,9 +226,57 @@ func (s *PersistentExpressionVectorStore) Remove(id uint) {
 	}
 	s.mem.Remove(id)
 	s.mu.Lock()
+	s.removeExpressionStateLocked(id)
 	s.markClusterChangeLocked(id)
 	s.mu.Unlock()
 	s.persistNow()
+}
+
+// RemoveMany 批量删除向量并只落盘一次
+func (s *PersistentExpressionVectorStore) RemoveMany(ids []uint) {
+	if s == nil || len(ids) == 0 {
+		return
+	}
+	unique := make([]uint, 0, len(ids))
+	seen := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return
+	}
+	for _, id := range unique {
+		s.mem.Remove(id)
+	}
+	s.mu.Lock()
+	for _, id := range unique {
+		s.removeExpressionStateLocked(id)
+		s.markClusterChangeLocked(id)
+	}
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		zap.L().Warn("表达向量索引落盘失败",
+			zap.String("path", s.path),
+			zap.Error(err))
+	}
+}
+
+// removeExpressionStateLocked 从各 embedding profile 与失败记录中移除表达
+func (s *PersistentExpressionVectorStore) removeExpressionStateLocked(id uint) {
+	delete(s.embeddingFailures, id)
+	for _, profile := range s.profiles {
+		pruneExpressionVectorProfile(profile, func(item persistentExpressionVector) bool {
+			return item.ID != id
+		})
+	}
 }
 
 // Len 返回索引条目数量
@@ -374,6 +422,7 @@ func BackfillExpressionVectorIndex(ctx context.Context, reg Port) (written int, 
 	const pageSize = 100
 	written = 0
 	page := 1
+	currentFingerprints := make(map[uint]string)
 	for {
 		rows, total, err := reg.ListExpressions(ctx, (page-1)*pageSize, pageSize)
 		if err != nil {
@@ -388,6 +437,7 @@ func BackfillExpressionVectorIndex(ctx context.Context, reg Port) (written int, 
 			if situation == "" || style == "" {
 				continue
 			}
+			currentFingerprints[rec.ID] = expressionVectorFingerprint(rec.ID, situation, style)
 			text := expressionEmbeddingText(situation, style)
 			if text == "" {
 				continue
@@ -412,6 +462,9 @@ func BackfillExpressionVectorIndex(ctx context.Context, reg Port) (written int, 
 			break
 		}
 		page++
+	}
+	if _, err := PruneExpressionVectorIndex(reg.ExpressionVectors(), currentFingerprints); err != nil {
+		return written, err
 	}
 	if written > 0 {
 		zap.L().Info("表达向量索引回填完成", zap.Int("count", written))

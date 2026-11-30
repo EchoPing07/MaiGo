@@ -141,6 +141,38 @@ func (s *InMemoryExpressionVectorStore) Len() int {
 	return n
 }
 
+// Prune 删除 keep 判定为失效的条目，返回删除数量
+func (s *InMemoryExpressionVectorStore) Prune(keep func(id uint, situation, style string) bool) int {
+	if s == nil || keep == nil {
+		return 0
+	}
+	s.mu.Lock()
+	removed := 0
+	for id, entry := range s.entries {
+		if keep(id, entry.situation, entry.style) {
+			continue
+		}
+		delete(s.entries, id)
+		removed++
+	}
+	s.mu.Unlock()
+	if removed > 0 {
+		s.invalidateClusters()
+	}
+	return removed
+}
+
+// PruneExpressionVectorIndex 删除数据库当前指纹之外的条目
+func (s *InMemoryExpressionVectorStore) PruneExpressionVectorIndex(currentFingerprints map[uint]string) (int, error) {
+	if s == nil || currentFingerprints == nil {
+		return 0, nil
+	}
+	return s.Prune(func(id uint, situation, style string) bool {
+		expected, ok := currentFingerprints[id]
+		return ok && strings.TrimSpace(expected) == expressionVectorFingerprint(id, situation, style)
+	}), nil
+}
+
 // Replace 以磁盘载入的条目整体替换内存索引
 func (s *InMemoryExpressionVectorStore) Replace(items []persistentExpressionVector) {
 	if s == nil {
@@ -379,6 +411,41 @@ func RemoveExpressionVector(reg Port, id uint) {
 		reg = nil
 	}
 	reg.ExpressionVectors().Remove(id)
+}
+
+// expressionVectorBatchRemover 可选批量删除能力，持久化实现一次落盘
+type expressionVectorBatchRemover interface {
+	RemoveMany(ids []uint)
+}
+
+// RemoveExpressionVectors 批量删除索引条目
+func RemoveExpressionVectors(store ExpressionVectorStore, ids []uint) {
+	if store == nil || len(ids) == 0 {
+		return
+	}
+	if batch, ok := store.(expressionVectorBatchRemover); ok {
+		batch.RemoveMany(ids)
+		return
+	}
+	for _, id := range ids {
+		store.Remove(id)
+	}
+}
+
+// expressionVectorIndexPruner 可选差集清理能力
+type expressionVectorIndexPruner interface {
+	PruneExpressionVectorIndex(currentFingerprints map[uint]string) (int, error)
+}
+
+// PruneExpressionVectorIndex 清理当前数据库指纹之外的索引条目
+func PruneExpressionVectorIndex(store ExpressionVectorStore, currentFingerprints map[uint]string) (int, error) {
+	if store == nil || currentFingerprints == nil {
+		return 0, nil
+	}
+	if pruner, ok := store.(expressionVectorIndexPruner); ok {
+		return pruner.PruneExpressionVectorIndex(currentFingerprints)
+	}
+	return 0, nil
 }
 
 // selectExpressionsByVector 在 valid 候选集上构建向量候选池

@@ -156,6 +156,102 @@ func (s *PersistentExpressionVectorStore) SetActiveEmbeddingProfile(profile Expr
 	return nil
 }
 
+// PruneExpressionVectorIndex 删除数据库已不存在或内容已变更的索引条目并落盘
+// currentFingerprints 为 nil 时不清扫，空 map 表示数据库当前没有有效表达
+func (s *PersistentExpressionVectorStore) PruneExpressionVectorIndex(currentFingerprints map[uint]string) (int, error) {
+	if s == nil || currentFingerprints == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := s.pruneExpressionVectorIndexLocked(currentFingerprints)
+	if len(removed) == 0 {
+		return 0, nil
+	}
+	for id := range removed {
+		s.markClusterChangeLocked(id)
+	}
+	return len(removed), s.saveLocked()
+}
+
+// pruneExpressionVectorIndexLocked 删除内存索引、全部 profile 与失败记录中的失效条目
+func (s *PersistentExpressionVectorStore) pruneExpressionVectorIndexLocked(currentFingerprints map[uint]string) map[uint]struct{} {
+	removed := make(map[uint]struct{})
+	keepItem := func(item persistentExpressionVector) bool {
+		return expressionVectorIndexItemCurrent(item, currentFingerprints)
+	}
+	for _, profile := range s.profiles {
+		for id := range pruneExpressionVectorProfile(profile, keepItem) {
+			removed[id] = struct{}{}
+		}
+	}
+	s.mem.Prune(func(id uint, situation, style string) bool {
+		expected, ok := currentFingerprints[id]
+		return ok && strings.TrimSpace(expected) == expressionVectorFingerprint(id, situation, style)
+	})
+	for id := range s.embeddingFailures {
+		if _, ok := currentFingerprints[id]; ok {
+			continue
+		}
+		delete(s.embeddingFailures, id)
+		removed[id] = struct{}{}
+	}
+	return removed
+}
+
+// pruneExpressionVectorProfile 过滤 profile 条目并重排向量行，返回被删除的 ID
+func pruneExpressionVectorProfile(profile *expressionVectorProfileState, keep func(persistentExpressionVector) bool) map[uint]struct{} {
+	removed := make(map[uint]struct{})
+	if profile == nil {
+		return removed
+	}
+	cols := profile.vectors.cols
+	kept := make([]persistentExpressionVector, 0, len(profile.expressions))
+	vectors := make([]float32, 0, len(profile.vectors.data))
+	for _, item := range profile.expressions {
+		if !keep(item) {
+			removed[item.ID] = struct{}{}
+			continue
+		}
+		var vector []float32
+		if len(item.Vector) > 0 {
+			vector = item.Vector
+		} else if cols > 0 && item.VectorIndex >= 0 && item.VectorIndex < profile.vectors.rows {
+			vector = profile.vectors.row(item.VectorIndex)
+		}
+		if cols > 0 && len(vector) != cols {
+			removed[item.ID] = struct{}{}
+			continue
+		}
+		if cols > 0 {
+			vectors = append(vectors, vector...)
+			item.VectorIndex = len(kept)
+		}
+		kept = append(kept, item)
+	}
+	profile.expressions = kept
+	if cols > 0 {
+		profile.vectors = expressionVectorArray{rows: len(kept), cols: cols, data: vectors}
+	}
+	profile.metadata.ExpressionCount = len(kept)
+	return removed
+}
+
+func expressionVectorIndexItemCurrent(item persistentExpressionVector, currentFingerprints map[uint]string) bool {
+	if item.ID == 0 {
+		return false
+	}
+	expected, ok := currentFingerprints[item.ID]
+	if !ok || strings.TrimSpace(expected) == "" {
+		return false
+	}
+	fingerprint := strings.TrimSpace(item.Fingerprint)
+	if fingerprint == "" {
+		fingerprint = expressionVectorFingerprint(item.ID, item.Situation, item.Style)
+	}
+	return fingerprint == strings.TrimSpace(expected)
+}
+
 // ApplyExpressionBackfillBatch 应用一批补建结果
 // 无成功向量时只更新失败记录，避免为纯失败批次重写全量聚类
 func (s *PersistentExpressionVectorStore) ApplyExpressionBackfillBatch(
@@ -172,6 +268,13 @@ func (s *PersistentExpressionVectorStore) ApplyExpressionBackfillBatch(
 	policy := expressionBackfillFailurePolicyOrDefault(policies)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	pruned := make(map[uint]struct{})
+	if currentFingerprints != nil {
+		pruned = s.pruneExpressionVectorIndexLocked(currentFingerprints)
+		for id := range pruned {
+			s.markClusterChangeLocked(id)
+		}
+	}
 	successIDs := make(map[uint]struct{}, len(successes))
 	applied := 0
 	for _, success := range successes {
@@ -194,10 +297,12 @@ func (s *PersistentExpressionVectorStore) ApplyExpressionBackfillBatch(
 	}
 	isolated := s.mergeEmbeddingFailureRecordsLocked(profile, failures, successIDs, currentFingerprints, now, policy)
 	if applied == 0 {
-		if len(failures) == 0 {
+		if len(failures) == 0 && len(pruned) == 0 {
 			return isolated, nil
 		}
-		return isolated, s.persistEmbeddingFailuresOnlyLocked(now)
+		if len(pruned) == 0 {
+			return isolated, s.persistEmbeddingFailuresOnlyLocked(now)
+		}
 	}
 	s.embeddingProfile = profile.payload()
 	return isolated, s.saveLocked()

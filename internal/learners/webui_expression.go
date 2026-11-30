@@ -20,12 +20,21 @@ const globalExpressionChatName = "全局（所有聊天）"
 
 // gormWebUIStore Dashboard 查询的 GORM/SQLite 实现
 type gormWebUIStore struct {
-	db *gorm.DB
+	db      *gorm.DB
+	vectors ExpressionVectorStore
 }
 
 // NewGORMWebUIStore 基于 GORM 构造 Dashboard 查询实现
-func NewGORMWebUIStore(db *gorm.DB) WebUIStore {
-	return &gormWebUIStore{db: db}
+func NewGORMWebUIStore(db *gorm.DB, vectors ExpressionVectorStore) WebUIStore {
+	return &gormWebUIStore{db: db, vectors: vectors}
+}
+
+// removeExpressionVectors 同步移除表达对应的向量索引条目
+func (s *gormWebUIStore) removeExpressionVectors(ids []uint) {
+	if s == nil || s.vectors == nil || len(ids) == 0 {
+		return
+	}
+	RemoveExpressionVectors(s.vectors, ids)
 }
 
 func (s *gormWebUIStore) ListExpressionRows(ctx context.Context, q ExpressionWebUIQuery) ([]ExpressionWebUIRow, int, error) {
@@ -520,14 +529,21 @@ func (s *gormWebUIStore) DeleteExpressionRows(ctx context.Context, ids []uint) (
 	if res.Error != nil {
 		return 0, res.Error
 	}
+	s.removeExpressionVectors(ids)
 	return int(res.RowsAffected), nil
 }
 
 func (s *gormWebUIStore) ClearExpressionsBySession(ctx context.Context, sessionID string) (int, error) {
-	res := s.db.WithContext(ctx).Where("session_id = ?", strings.TrimSpace(sessionID)).Delete(&Expression{})
+	sessionID = strings.TrimSpace(sessionID)
+	var ids []uint
+	if err := s.db.WithContext(ctx).Model(&Expression{}).Where("session_id = ?", sessionID).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	res := s.db.WithContext(ctx).Where("session_id = ?", sessionID).Delete(&Expression{})
 	if res.Error != nil {
 		return 0, res.Error
 	}
+	s.removeExpressionVectors(ids)
 	return int(res.RowsAffected), nil
 }
 
@@ -670,6 +686,7 @@ func uniqueIDs(ids []uint) []uint {
 
 func (s *gormWebUIStore) BatchReviewExpressions(ctx context.Context, items []ReviewBatchItem) []ReviewBatchResult {
 	results := make([]ReviewBatchResult, 0, len(items))
+	rejected := make([]uint, 0)
 	for _, item := range items {
 		var row Expression
 		err := s.db.WithContext(ctx).First(&row, item.ID).Error
@@ -694,12 +711,16 @@ func (s *gormWebUIStore) BatchReviewExpressions(ctx context.Context, items []Rev
 			results = append(results, ReviewBatchResult{ID: item.ID, Success: false, Message: err.Error()})
 			continue
 		}
+		if !item.Approved {
+			rejected = append(rejected, item.ID)
+		}
 		message := "拒绝并删除"
 		if item.Approved {
 			message = "通过"
 		}
 		results = append(results, ReviewBatchResult{ID: item.ID, Success: true, Message: message})
 	}
+	s.removeExpressionVectors(rejected)
 	return results
 }
 

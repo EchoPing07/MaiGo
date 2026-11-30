@@ -180,7 +180,7 @@ func (r *Registry) WebUIStore() WebUIStore {
 	}
 	if gormStore, ok := store.(*GORMStore); ok {
 		if db := gormStore.DB(); db != nil {
-			return NewGORMWebUIStore(db)
+			return NewGORMWebUIStore(db, r.ExpressionVectors())
 		}
 	}
 	return nil
