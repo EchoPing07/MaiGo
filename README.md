@@ -11,6 +11,13 @@ MaiGo 是 MaiBot 的 Golang 移植版本，致力于在保持原版逻辑与行�
 
 MaiBot 拥有丰富的功能模块，支持 QQ 群聊/私聊智能对话、多平台适配器接入（OneBot/NapCat/SnowLuma 通过插件）、LLM 多模型路由与任务分配、Maisaka 规划器、Focus 共享组多会话协同、消息去抖与心流调度、主动发言与退避、回复生成、长期记忆 A_Memorix、人物画像、黑话/表达方式/表情包学习、工具系统、插件运行时、MCP 客户端、WebUI 管理后台、文件传输与媒体处理、桌面宠物、ACP 外接 Agent、统计遥测、配置热重载、日志系统、自动更新等。
 
+## 模块文档
+
+以下两份文档分别作为 MaiGo 与 MaiBot 上游差异最大的两个模块的唯一专属介绍文档（基于当前 Go 原生架构编写）：
+
+- [插件系统（PLUGINS.md）](./PLUGINS.md)：Go 原生插件（`MaiGo/plugins/sdk`）与 Python 静态转译编译产物（`translate.Build`）、`Host` 生命周期、105 项宿主能力与静态兼容边界。
+- [适配器与 Platform I/O 系统（ADAPTERS.md）](./ADAPTERS.md)：`Platform I/O` 路由与策略中枢、四大进程内 Go 原生适配器（SnowLuma/OneBot、QQ 官方、Telegram、微信 ClawBot）、`maim_bridge` 与入/出站全链路。
+
 
 ## 部署
 
