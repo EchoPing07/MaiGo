@@ -181,15 +181,21 @@ jobs:
               gh release create "$tag" --target "$GITHUB_SHA" --draft=false --prerelease --title "滚动构建（main）" \
                 --notes "$notes" maigo-*.tar.gz maigo-*.tar.gz.sha256
             fi
-            # 部署器匿名读 Release，草稿或旧缓存均不能触发部署。
+            # 确认 Release 已发布且当前构建资产与公开页面可读。
             for attempt in 1 2 3 4 5; do
-              if curl -fsS --max-time 15 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}?build=${GITHUB_SHA}&attempt=${attempt}" \
-                | jq -e --arg sha "$GITHUB_SHA" '.draft == false and (.body | split("\n") | index("commit: " + $sha) != null)' >/dev/null; then
+              if gh release view "$tag" --json isDraft,body,assets \
+                | jq -e --arg sha "$GITHUB_SHA" '
+                    .isDraft == false
+                    and (.body | split("\n") | map(rtrimstr("\r")) | index("commit: " + $sha) != null)
+                    and any(.assets[]?; .name | (startswith("maigo-") and endswith(".tar.gz")))
+                    and any(.assets[]?; .name | (startswith("maigo-") and endswith(".tar.gz.sha256")))
+                  ' >/dev/null \
+                && curl -fsSI --max-time 15 "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" >/dev/null; then
                 exit 0
               fi
               sleep 3
             done
-            echo "${tag} Release 未能匿名读取当前构建" >&2
+            echo "${tag} Release 未就绪或公开页面不可读" >&2
             exit 1
           elif gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 --clobber
