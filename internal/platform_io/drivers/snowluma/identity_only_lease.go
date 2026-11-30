@@ -58,16 +58,13 @@ func (l *IdentityOnlyLease) Remaining(accountID string) time.Duration {
 	return remaining
 }
 
-func (l *IdentityOnlyLease) StatusBadges(accountID string) []map[string]any {
-	if !l.Active(accountID) {
-		return nil
+func (l *IdentityOnlyLease) badgeExpiry(accountID string) float64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.owner == "" || l.accountID != accountID || !time.Now().Before(l.expiresAt) {
+		return 0
 	}
-	remaining := l.Remaining(accountID)
-	return []map[string]any{{
-		"id":         "identity_only",
-		"label":      "仅身份查询",
-		"expires_at": float64(time.Now().Add(remaining).Unix()) + float64(remaining.Nanoseconds()%1e9)/1e9,
-	}}
+	return float64(l.expiresAt.UnixNano()) / 1e9
 }
 
 func (l *IdentityOnlyLease) Update(accountID, owner string, enabled bool) (map[string]any, error) {

@@ -2,13 +2,17 @@ package snowluma
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -30,6 +34,7 @@ type Transport struct {
 	loopDone   chan struct{}
 	running    bool
 	dialedOnce bool
+	warnedURL  string
 }
 
 func NewTransport(
@@ -158,8 +163,16 @@ func (t *Transport) connectionLoop(parent context.Context) {
 			return
 		default:
 		}
-		if err := t.dialOnce(parent, cfg); err != nil {
-			zap.L().Warn("SnowLuma 适配器连接失败", zap.String("url", displayURL(cfg)), zap.String("error", redactDialError(err, cfg.Token)))
+		t.warnMissingToken(cfg)
+		if err := t.dialOnce(parent, cfg); err != nil && parent.Err() == nil {
+			fields := []zap.Field{
+				zap.String("url", displayURL(cfg)), zap.String("reason", describeConnectionError(err, cfg.Token)),
+				zap.String("error", redactDialError(err, cfg.Token)), zap.Float64("reconnect_delay_sec", cfg.ReconnectDelaySec),
+			}
+			if cfg.Token == "" {
+				fields = append(fields, zap.String("hint", "当前未配置 client.token，若服务端开启了访问令牌校验，请补全 token"))
+			}
+			zap.L().Warn("SnowLuma 适配器连接已断开", fields...)
 		}
 		select {
 		case <-stopCh:
@@ -171,6 +184,21 @@ func (t *Transport) connectionLoop(parent context.Context) {
 	}
 }
 
+func (t *Transport) warnMissingToken(cfg ClientConfig) {
+	if cfg.Token != "" {
+		return
+	}
+	wsURL := cfg.BuildWSURL()
+	t.mu.Lock()
+	if t.warnedURL == wsURL {
+		t.mu.Unlock()
+		return
+	}
+	t.warnedURL = wsURL
+	t.mu.Unlock()
+	zap.L().Warn("SnowLuma 适配器未配置 client.token；若对端开启访问令牌校验，连接会被服务端拒绝", zap.String("url", wsURL))
+}
+
 var accessTokenQuery = regexp.MustCompile(`(?i)(access_token=)[^&\s"'<>]+`)
 
 func redactDialError(err error, token string) string {
@@ -180,9 +208,55 @@ func redactDialError(err error, token string) string {
 	message := err.Error()
 	if token != "" {
 		message = strings.ReplaceAll(message, url.QueryEscape(token), "***")
+		message = strings.ReplaceAll(message, strings.ReplaceAll(url.QueryEscape(token), "+", "%20"), "***")
 		message = strings.ReplaceAll(message, token, "***")
 	}
 	return accessTokenQuery.ReplaceAllString(message, "${1}***")
+}
+
+type handshakeError struct {
+	status int
+	err    error
+}
+
+func (e *handshakeError) Error() string { return e.err.Error() }
+func (e *handshakeError) Unwrap() error { return e.err }
+
+func describeConnectionError(err error, token string) string {
+	var handshake *handshakeError
+	var certificate *tls.CertificateVerificationError
+	var recordHeader tls.RecordHeaderError
+	var dns *net.DNSError
+	var network net.Error
+	var closed websocket.CloseError
+	switch {
+	case errors.As(err, &handshake):
+		switch handshake.status {
+		case http.StatusUnauthorized:
+			if token == "" {
+				return "鉴权失败（HTTP 401）：未配置 client.token，请填写 OneBot 正向 WebSocket 的访问令牌"
+			}
+			return "鉴权失败（HTTP 401）：client.token 未通过校验，请与 OneBot 正向 WebSocket 的访问令牌核对"
+		case http.StatusForbidden:
+			return "访问被拒绝（HTTP 403）：请检查访问权限、IP 白名单及 Token 策略"
+		case http.StatusNotFound:
+			return "接口不存在（HTTP 404）：请检查连接地址是否指向 OneBot 正向 WebSocket 接口"
+		default:
+			return fmt.Sprintf("WebSocket 握手失败（HTTP %d）：请确认正向 WebSocket 端口和代理配置", handshake.status)
+		}
+	case errors.As(err, &certificate), errors.As(err, &recordHeader):
+		return "TLS 握手或证书校验失败：请检查 ws/wss 协议、证书及系统时间"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "连接或通信超时：请检查目标地址、网络和服务端响应"
+	case errors.As(err, &dns):
+		return "服务器域名解析失败：请检查 client.server 和 DNS 配置"
+	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.Errno(10061)):
+		return "目标端口拒绝连接：请确认 SnowLuma / NapCat 已启用 OneBot 正向 WebSocket，并核对地址与端口"
+	case errors.As(err, &closed):
+		return fmt.Sprintf("对端关闭 WebSocket（close_code=%d）", closed.Code)
+	default:
+		return "连接或通信异常：请检查目标地址、网络和服务端日志"
+	}
 }
 
 func (t *Transport) dialOnce(parent context.Context, cfg ClientConfig) error {
@@ -192,8 +266,11 @@ func (t *Transport) dialOnce(parent context.Context, cfg ClientConfig) error {
 	t.mu.Unlock()
 	dialCtx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(dialCtx, connectURL, &websocket.DialOptions{HTTPHeader: header})
+	conn, response, err := websocket.Dial(dialCtx, connectURL, &websocket.DialOptions{HTTPHeader: header})
 	if err != nil {
+		if response != nil {
+			return &handshakeError{status: response.StatusCode, err: err}
+		}
 		return err
 	}
 	// 与原版 aiohttp 的默认 WebSocket 消息上限一致，允许媒体动作返回内联数据。
@@ -232,7 +309,7 @@ func (t *Transport) dialOnce(parent context.Context, cfg ClientConfig) error {
 		go keepOneBotAlive(connectionCtx, conn, interval)
 	}
 	if t.onOpen != nil {
-		if err := t.onOpen(parent); err != nil {
+		if err := t.onOpen(connectionCtx); err != nil {
 			zap.L().Warn("SnowLuma 连接就绪回调失败", zap.Error(err))
 			_ = conn.CloseNow()
 			select {

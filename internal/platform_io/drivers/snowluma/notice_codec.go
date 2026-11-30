@@ -197,9 +197,15 @@ func renderNoticeText(payload map[string]any, kind, sub, group, account string, 
 			return body
 		}
 		if sub == "whole_lift_ban" {
+			if asBool(payload["is_natural_lift"], false) {
+				return "群全体禁言已自然解除"
+			}
 			return "[事件-群禁言] " + operator() + " 解除了全员禁言"
 		}
 		if sub == "lift_ban" {
+			if asBool(payload["is_natural_lift"], false) {
+				return "用户 " + user() + " 的禁言已自然解除"
+			}
 			return "[事件-群禁言] " + operator() + " 解除了 " + user() + " 的禁言"
 		}
 	case "essence":

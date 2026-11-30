@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -21,6 +23,37 @@ import (
 
 	"MaiGo/internal/plugin_runtime/capabilities"
 )
+
+func TestResolveInboundImagesLoadsLocalFileAndBase64URL(t *testing.T) {
+	picture := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	var raw bytes.Buffer
+	if err := png.Encode(&raw, picture); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "picture.png")
+	if err := os.WriteFile(path, raw.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gif := "R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs="
+	message := map[string]any{"raw_message": []any{
+		map[string]any{"type": "image", "data": map[string]any{"file": path}},
+		map[string]any{"type": "image", "data": map[string]any{"url": "base64://" + gif}},
+	}}
+	newTestRouter().resolveInboundImages(context.Background(), message)
+	segments := segmentItems(message["raw_message"])
+	if len(segments) != 2 {
+		t.Fatalf("segments = %#v", segments)
+	}
+	first := asMap(segments[0])
+	sum := sha256.Sum256(raw.Bytes())
+	if first["binary_data_base64"] != base64.StdEncoding.EncodeToString(raw.Bytes()) || first["hash"] != hex.EncodeToString(sum[:]) {
+		t.Fatalf("local file was not reloaded: %#v", first)
+	}
+	second := asMap(segments[1])
+	if second["binary_data_base64"] != gif {
+		t.Fatalf("base64 URL was not decoded: %#v", second)
+	}
+}
 
 type imageInboundSink chan map[string]any
 

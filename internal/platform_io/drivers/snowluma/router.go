@@ -26,6 +26,7 @@ type Router struct {
 	profile      *ProfileState
 	query        *QueryService
 	sink         InboundSink
+	bans         banTracker
 	mu           sync.Mutex
 	botMembers   map[[2]string]bool
 	groupNames   map[string]string
@@ -41,6 +42,7 @@ func NewRouter(settings Settings, runtime *RuntimeState, profile *ProfileState, 
 		profile:      profile,
 		query:        query,
 		sink:         sink,
+		bans:         banTracker{records: make(map[string]banRecord)},
 		botMembers:   make(map[[2]string]bool),
 		groupNames:   make(map[string]string),
 	}
@@ -130,7 +132,7 @@ func (r *Router) handleMessage(ctx context.Context, payload map[string]any) erro
 	if !identityOnly {
 		if drop, reason := r.filters.dropText(asString(message["content"])); drop {
 			if r.settings.Filters.RegexFilterShowDropped {
-				zap.L().Debug("OneBot 正则过滤跳过消息", zap.String("reason", reason))
+				zap.L().Warn("OneBot 正则过滤丢弃消息", zap.String("reason", reason), zap.String("text", asString(message["content"])))
 			}
 			return nil
 		}
@@ -250,6 +252,10 @@ func (r *Router) isOfficialBot(ctx context.Context, payload map[string]any, grou
 }
 
 func (r *Router) handleNotice(ctx context.Context, payload map[string]any) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	r.bans.record(payload)
 	noticeType := asString(payload["notice_type"])
 	subType := asString(payload["sub_type"])
 	if !NoticeAllowed(r.settings, noticeType, subType) {

@@ -22,25 +22,28 @@ type HostHooks struct {
 	ReportGatewayState func(ctx context.Context, state *RuntimeState) error
 	RegisterDriver     func(ctx context.Context, adapter platformio.Adapter) error
 	ResolveFile        platformio.PluginFileResolver
+	BanStatePath       string
+	ReportStatusBadges func([]any) error
 }
 
 // Adapter 进程内 SnowLuma/OneBot 适配器
 type Adapter struct {
 	platformio.BaseAdapter
-	mu        sync.Mutex
-	lifecycle sync.Mutex
-	routingMu sync.Mutex
-	desc      platformio.DriverDescriptor
-	settings  Settings
-	runtime   *RuntimeState
-	profile   *ProfileState
-	transport *Transport
-	actions   *ActionService
-	query     *QueryService
-	router    *Router
-	hostHooks *HostHooks
-	started   bool
-	cancel    context.CancelFunc
+	mu          sync.Mutex
+	lifecycle   sync.Mutex
+	routingMu   sync.Mutex
+	badgeExpiry float64
+	desc        platformio.DriverDescriptor
+	settings    Settings
+	runtime     *RuntimeState
+	profile     *ProfileState
+	transport   *Transport
+	actions     *ActionService
+	query       *QueryService
+	router      *Router
+	hostHooks   *HostHooks
+	started     bool
+	cancel      context.CancelFunc
 }
 
 // NewAdapter 构造适配器；enabled=false 时 Start 不拨号
@@ -76,6 +79,9 @@ func NewAdapter(settings Settings, hooks *HostHooks) *Adapter {
 	adapter.actions = NewActionService(adapter.transport, profile)
 	adapter.query = NewQueryService(adapter.actions)
 	adapter.router = NewRouter(settings, runtime, profile, adapter.query, sink)
+	if hooks != nil {
+		adapter.router.bans.path = hooks.BanStatePath
+	}
 	return adapter
 }
 
@@ -102,6 +108,7 @@ func (a *Adapter) Start(ctx context.Context) error {
 	if !a.settings.Plugin.Enabled {
 		return nil
 	}
+	a.router.bans.load()
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.started = true
@@ -305,6 +312,7 @@ func (a *Adapter) onConnectionOpened(ctx context.Context) error {
 			return err
 		}
 	}
+	go a.router.watchBans(ctx)
 	return nil
 }
 
@@ -320,6 +328,9 @@ func (a *Adapter) onConnectionClosed(ctx context.Context) error {
 	}
 	if a.runtime != nil {
 		a.runtime.MarkDisconnected()
+	}
+	if err := a.reportIdentityBadge(""); err != nil {
+		zap.L().Warn("清除 OneBot 身份查询运行标记失败", zap.Error(err))
 	}
 	if a.hostHooks != nil && a.hostHooks.ReportGatewayState != nil {
 		_ = a.hostHooks.ReportGatewayState(context.Background(), a.runtime)

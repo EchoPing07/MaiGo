@@ -3,6 +3,7 @@ package snowluma
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -268,11 +269,19 @@ func ParseSettings(raw map[string]any) (Settings, error) {
 		s.Notice.EnableGroupName = asBool(notice["enable_group_name"], true)
 	}
 	if filters := asMap(migrated["filters"]); filters != nil {
-		s.Filters.BanUserID = asStringSlice(filters["ban_user_id"])
+		for _, userID := range asStringSlice(filters["ban_user_id"]) {
+			if !slices.Contains(s.Filters.BanUserID, userID) {
+				s.Filters.BanUserID = append(s.Filters.BanUserID, userID)
+			}
+		}
 		s.Filters.BanQQBot = asBool(filters["ban_qq_bot"], false)
 		s.Filters.RegexFilterEnabled = asBool(filters["regex_filter_enabled"], false)
 		s.Filters.RegexFilterMode = normalizeRegexMode(asString(filters["regex_filter_mode"]))
-		s.Filters.RegexFilterPatterns = asStringSlice(filters["regex_filter_patterns"])
+		for _, pattern := range asStringSlice(filters["regex_filter_patterns"]) {
+			if !slices.Contains(s.Filters.RegexFilterPatterns, pattern) {
+				s.Filters.RegexFilterPatterns = append(s.Filters.RegexFilterPatterns, pattern)
+			}
+		}
 		s.Filters.RegexFilterShowDropped = asBool(filters["regex_filter_show_dropped"], false)
 	}
 	if debug := asMap(migrated["debug"]); debug != nil {
@@ -437,7 +446,7 @@ func normalizeClientType(value string) string {
 }
 
 func normalizeRegexMode(value string) string {
-	if strings.EqualFold(strings.TrimSpace(value), "whitelist") {
+	if strings.TrimSpace(value) == "whitelist" {
 		return "whitelist"
 	}
 	return "blacklist"

@@ -131,27 +131,16 @@ func (h *Host) snowlumaConfigWidgets(ctx context.Context, actionID string) (map[
 	} else if actionID != "" {
 		return nil, fmt.Errorf("未知配置页操作: %s", actionID)
 	}
-	started := platformio.DefaultNativeRuntime().IsStarted(snowluma.PluginID)
-	connected, accountID := false, ""
+	accountID := ""
 	if adapter, ok := platformio.DefaultNativeRuntime().StartedAdapter(snowluma.PluginID); ok {
 		if typed, ok := adapter.(*snowluma.Adapter); ok && typed.Runtime() != nil {
 			r := typed.Runtime()
-			connected = r.Connected()
 			accountID = r.AccountID()
 		}
 	}
-	var text, tone string
-	switch {
-	case connected && accountID != "":
-		text, tone = "已连接："+accountID, "success"
-	case connected:
-		text, tone = "已连接", "success"
-	case started:
-		text, tone = "连接中 / 等待重连", "neutral"
-	case enabled:
-		text, tone = "尚未连接", "neutral"
-	default:
-		text, tone = "请先启用适配器并填写客户端连接", "neutral"
+	text, tone := "未连接，请检查连接配置，并在 SnowLuma / NapCat 客户端完成登录", "neutral"
+	if accountID != "" {
+		text, tone = "已连接：QQ "+accountID, "success"
 	}
 	return map[string]any{
 		"widgets": widgets,

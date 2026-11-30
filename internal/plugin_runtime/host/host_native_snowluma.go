@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"go.uber.org/zap"
 
@@ -25,10 +26,25 @@ func (h *Host) buildSnowlumaHostHooks() *snowluma.HostHooks {
 	}); ok {
 		resolver = port.ResolvePluginFileURL
 	}
+	var banStatePath string
+	if reg, ok := platformio.DefaultNativeRuntime().Get(snowluma.PluginID); ok && reg.ConfigRoot != "" {
+		banStatePath = filepath.Join(filepath.Dir(reg.ConfigRoot), "data", "napcat_adapter", "ban_state.json")
+	}
 	return &snowluma.HostHooks{
-		Inbound:     inbound,
-		APIs:        h.APIRegistry(),
-		ResolveFile: resolver,
+		Inbound:      inbound,
+		APIs:         h.APIRegistry(),
+		ResolveFile:  resolver,
+		BanStatePath: banStatePath,
+		ReportStatusBadges: func(badges []any) error {
+			if h.statusBadges == nil {
+				return nil
+			}
+			if len(badges) == 0 {
+				h.statusBadges.Remove(snowluma.PluginID)
+				return nil
+			}
+			return h.statusBadges.Update(snowluma.PluginID, badges)
+		},
 		ReportGatewayState: func(ctx context.Context, state *snowluma.RuntimeState) error {
 			return h.reportSnowlumaGatewayState(ctx, state)
 		},

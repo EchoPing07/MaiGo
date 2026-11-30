@@ -427,6 +427,13 @@ func (h *Host) inspectNativePluginConfig(pluginID string, configData map[string]
 		current = map[string]any{}
 	}
 	normalized := mergeNativeConfig(defaultConfig, current)
+	if pluginID == snowluma.PluginID {
+		settings, err := snowluma.ParseSettings(current)
+		if err != nil {
+			return InspectPluginConfigResult{Success: false, ConfigError: err.Error(), DefaultConfig: defaultConfig, ConfigSchema: configSchema}, nil
+		}
+		normalized = snowluma.SettingsToMap(settings)
+	}
 	enabled := false
 	if section, ok := normalized["plugin"].(map[string]any); ok {
 		if value, exists := section["enabled"].(bool); exists {
