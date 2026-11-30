@@ -58,7 +58,7 @@ MAIBOT_WEB_PORT=8080 docker compose up -d
 静态插件构建使用 Go 1.26.5 或以上工具链，可用 `MAIGO_PLUGIN_GO` 指定路径。Docker 镜像和 Linux 发布包自带工具链。
 非 Docker 首次启动需设置 `MAIBOT_SECRET_KEY`（`openssl rand -base64 32`）。
 
-systemd 宿主部署（静态二进制 + 自动部署）见 [deploy/host/README.md](deploy/host/README.md)：
+systemd 宿主部署（静态二进制 + 自动部署）见 [docs/host-deploy.md](docs/host-deploy.md)：
 CI 在 push `main` 时构建并通知服务器，服务器从镜像加速源拉包、校验、切换，失败自动回滚。
 
 ## 适配器生命周期

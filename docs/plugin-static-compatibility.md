@@ -20,7 +20,7 @@
 
 原型直接从仓库的 `keyword_reaction.py` 读取 `_replace_capture_groups`。Go 将它编译为 24 条中间指令并执行，覆盖循环解包、字典迭代顺序、f-string、短路 `or` 和字符串替换。4 组结果通过，包含未命中的占位符、值为空和前一次替换结果被下一组继续匹配。另验证了未知调用与指令额度耗尽的失败路径。原型使用清空后的运行环境，PATH 仅包含 Go 探针所在目录。这个验证覆盖真实辅助函数，完整正则搜索、SDK 注册、插件装载和卸载仍待实现。
 
-[关键词源码](../../plugins/built_in/chinese_typo/keyword_reaction.py) · [错字插件入口](../../plugins/built_in/chinese_typo/plugin.py) · [游戏插件 2.0.2](https://github.com/onelxzy/partner-game/tree/e36bdeb88411ce790b01ff9d7bce51a2fa364f75) · [SnowLuma 源码](https://github.com/Mai-with-u/MaiBot-SnowLuma-Adapter/tree/2878783) · [原生适配器注册表](../platform_io/native_runtime.go)
+[关键词源码](../plugins/built_in/chinese_typo/keyword_reaction.py) · [错字插件入口](../plugins/built_in/chinese_typo/plugin.py) · [游戏插件 2.0.2](https://github.com/onelxzy/partner-game/tree/e36bdeb88411ce790b01ff9d7bce51a2fa364f75) · [SnowLuma 源码](https://github.com/Mai-with-u/MaiBot-SnowLuma-Adapter/tree/2878783) · [原生适配器注册表](../internal/platform_io/native_runtime.go)
 
 ## 转换与执行设计
 
@@ -41,14 +41,14 @@ flowchart LR
 3. 从组件、工厂、初始化、配置校验器与生命周期函数建立调用图，接着编译可达代码。模块顶层只接受定义、受支持导入和可静态求值的表达式。引用按绑定后的符号解析，同名普通函数与 SDK 装饰器有不同语义。Tree-sitter 可用于语法前端，语法错误恢复节点须视为编译失败。原型用官方 C grammar 绑定，项目已有 cgo 构建。发布前测 Alpine 静态链接、Windows 构建和各架构包体。也可以将编译器打包为独立 Go 命令，使运行进程只加载中间指令。
 4. 输出可校验的制品，包含现有 `RegisterPluginPayload`、指令和常量、函数与组件索引、源码位置及声明的能力集合。用源码、资源、依赖绑定、编译器与 SDK 协议版本共同计算摘要。内容或 ABI 变化时重新编译。候选制品通过验证再发布，失败时保留可用的上一版及其数据。
 
-[注册协议](protocol/payloads.go) · [组件注册](host/component_hooks.go) · [依赖报告](dependency_report.go)
+[注册协议](../internal/plugin_runtime/protocol/payloads.go) · [组件注册](../internal/plugin_runtime/host/component_hooks.go) · [依赖报告](../internal/plugin_runtime/dependency_report.go)
 
 ### 保留 MaiGo 的组件与能力语义
 
-- 把 RPC 中与传输无关的注册校验抽到 Host。静态后端复用组件注册、Hook 优先级、命令作用域、会话开关、错误码和 WebUI 声明。已有本地 API 处理器和 Hook `Subscription.Handler` 可作接入参照。同时审计通用组件、配置与重载中依赖 `activeRPCServer` 或 `HasActiveRunner` 的分支，通过插件 ID 定位执行后端。Hook 的超时、熔断、阻塞模式、修改参数和终止规则沿用现有可观察行为。 [Hook 分派](hooks/dispatch.go) · [组件调用](host/host_invoke.go) · [配置应用](host/host_apply_config.go)
-- 静态组件的 `ctx.send`、`ctx.api`、日志和持久化通过 Go 宿主能力调用。现有 `InvokeCapability` 直接查表执行，授权检查在 RPC 层。需要抽取共享的插件身份与能力检查入口，调用身份由实际插件实例携带。能力权限、会话范围、速率和并发限制均在 Host 生效。对插件间调用校验调用方、目标 API 与版本。 [RPC 授权](host/rpc_dispatch.go) · [能力注册与调用](host/host.go) · [能力列表](CAPABILITIES.md)
+- 把 RPC 中与传输无关的注册校验抽到 Host。静态后端复用组件注册、Hook 优先级、命令作用域、会话开关、错误码和 WebUI 声明。已有本地 API 处理器和 Hook `Subscription.Handler` 可作接入参照。同时审计通用组件、配置与重载中依赖 `activeRPCServer` 或 `HasActiveRunner` 的分支，通过插件 ID 定位执行后端。Hook 的超时、熔断、阻塞模式、修改参数和终止规则沿用现有可观察行为。 [Hook 分派](../internal/plugin_runtime/hooks/dispatch.go) · [组件调用](../internal/plugin_runtime/host/host_invoke.go) · [配置应用](../internal/plugin_runtime/host/host_apply_config.go)
+- 静态组件的 `ctx.send`、`ctx.api`、日志和持久化通过 Go 宿主能力调用。现有 `InvokeCapability` 直接查表执行，授权检查在 RPC 层。需要抽取共享的插件身份与能力检查入口，调用身份由实际插件实例携带。能力权限、会话范围、速率和并发限制均在 Host 生效。对插件间调用校验调用方、目标 API 与版本。 [RPC 授权](../internal/plugin_runtime/host/rpc_dispatch.go) · [能力注册与调用](../internal/plugin_runtime/host/host.go) · [能力列表](plugin-capabilities.md)
 - 运行态按 Bot 和插件分别持有，指令与常量可只读共享。Python `await` 映射到显式的宿主异步操作并沿用请求取消。状态更新顺序、回调并行方式和卸载保存行为以参考插件为准。配置修改先校验、再置换版本。热更新先在后台编译并验证新版，旧版停止接新调用并有界排空，再按生命周期提交新版注册与状态。涉及外部写入时，明确提交点和可迁移状态，保证失败重试的消息和数据一致性。
-- 执行只允许有限的指令、值类型和声明过的宿主函数。为编译与调用分别设置源码大小、指令数、栈深、内存估算、运行时限、并发和队列字节预算。正则、媒体和网络加入单独的预算与取消策略。映射和列表通过独立值传递，只有正式 Hook 结果才能修改 Host 参数。读取资源限插件目录，写持久化状态限实例目录，HTTP 使用受控能力。 [现有 Hook 协议](hooks/spec.go) · [生命周期](host/host_shutdown.go)
+- 执行只允许有限的指令、值类型和声明过的宿主函数。为编译与调用分别设置源码大小、指令数、栈深、内存估算、运行时限、并发和队列字节预算。正则、媒体和网络加入单独的预算与取消策略。映射和列表通过独立值传递，只有正式 Hook 结果才能修改 Host 参数。读取资源限插件目录，写持久化状态限实例目录，HTTP 使用受控能力。 [现有 Hook 协议](../internal/plugin_runtime/hooks/spec.go) · [生命周期](../internal/plugin_runtime/host/host_shutdown.go)
 
 ### 语言和库的兼容策略
 
@@ -72,4 +72,4 @@ flowchart LR
 
 已有内存报告测得，双插件且错字规则预热时的峰值约为 391 MiB PSS。只加载游戏插件的对照组约为 232 MiB，游戏插件所在的 Python 进程约为 43 MiB PSS。转换两个插件才有机会同时移除这部分 Runner 常驻和重复词典，实际节省需扣除 Go 指令执行、兼容绑定、词典和插件状态。先以 300 MB 做完整功能验证。200 MB 仍要把 A_Memorix、SQLite 与媒体同时纳入峰值预算。
 
-[启动装配](../bootstrap/main.go) · [Docker 构建](../../Dockerfile) · [systemd 安装器](../../deploy/host/install.sh) · [运行时内存报告](../../deploy/host/memory-optimization.md)
+[启动装配](../internal/bootstrap/main.go) · [Docker 构建](../Dockerfile) · [systemd 安装器](../deploy/host/install.sh) · [运行时内存报告](memory-optimization.md)
