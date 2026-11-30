@@ -228,6 +228,14 @@ func (r *expressionBackfillRunner) run() {
 		}
 		startedAt := r.now()
 		if len(batch) == 0 {
+			if _, err := store.PruneExpressionVectorIndex(currentFingerprints); err != nil {
+				lastErr = err
+				r.reg.RecordExpressionVectorSyncError(err)
+				if !r.wait(r.opts.FailureRetryInterval) {
+					return
+				}
+				continue
+			}
 			if err := store.FinalizeExpressionBackfill(profile, r.now()); err != nil {
 				lastErr = err
 				r.reg.RecordExpressionVectorSyncError(err)

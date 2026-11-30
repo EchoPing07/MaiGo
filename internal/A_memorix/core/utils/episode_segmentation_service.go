@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -332,27 +333,55 @@ func episodeAnySlice(value any) ([]any, bool) {
 	}
 }
 
-// episodeStrictInt 严格取整数，对齐 Python `type(index) is not int`
+// episodeStrictInt 取非负整数，对齐 Python 对段落索引的整数判定
 //
-// JSON 的 1.0 在 Python 侧是 float，会被判非法；Go 同样拒绝浮点类型，
-// 只接受整数族（含 json.Number 的纯整数形式）。
+// encoding/json 把 JSON 整数解为 float64，因此整数值的浮点必须按整数接受；
+// 非整数、负数与超出 int 范围的数值返回 false。
 func episodeStrictInt(value any) (int, bool) {
 	switch typed := value.(type) {
 	case int:
-		return typed, true
+		return typed, typed >= 0
 	case int64:
+		if typed < 0 || !episodeInt64FitsInt(typed) {
+			return 0, false
+		}
 		return int(typed), true
 	case int32:
-		return int(typed), true
+		return int(typed), typed >= 0
 	case json.Number:
 		number, err := typed.Int64()
-		if err != nil {
+		if err != nil || number < 0 || !episodeInt64FitsInt(number) {
 			return 0, false
 		}
 		return int(number), true
+	case float64:
+		return episodeFloatStrictInt(typed)
+	case float32:
+		return episodeFloatStrictInt(float64(typed))
 	default:
 		return 0, false
 	}
+}
+
+func episodeFloatStrictInt(value float64) (int, bool) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value != math.Trunc(value) {
+		return 0, false
+	}
+	if value < 0 || !episodeFloat64FitsInt(value) {
+		return 0, false
+	}
+	return int(value), true
+}
+
+func episodeInt64FitsInt(value int64) bool {
+	return strconv.IntSize == 64 || (value >= math.MinInt32 && value <= math.MaxInt32)
+}
+
+func episodeFloat64FitsInt(value float64) bool {
+	if strconv.IntSize == 64 {
+		return value < float64(uint64(1)<<63)
+	}
+	return value < float64(uint64(1)<<31)
 }
 
 func episodeStringList(value any) []string {

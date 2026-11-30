@@ -119,6 +119,11 @@ func RemoveExpressionVector(reg *Registry, id uint) {
 	expressionvector.RemoveExpressionVector(reg, id)
 }
 
+// RemoveExpressionVectors 批量删除索引条目，持久化索引只落盘一次
+func RemoveExpressionVectors(store ExpressionVectorStore, ids []uint) {
+	expressionvector.RemoveExpressionVectors(store, ids)
+}
+
 // TextEmbeddingProbe 一条探针的嵌入结果与来源身份
 type TextEmbeddingProbe = expressionvector.TextEmbeddingProbe
 

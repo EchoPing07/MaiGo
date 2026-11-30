@@ -377,6 +377,9 @@ func (d Deps) handleChatDeleteSession(w http.ResponseWriter, r *http.Request) {
 		totalDeleted += int64(jargonDeleted)
 	}
 
+	var expressionIDs []uint
+	_ = db.WithContext(ctx).Model(&learners.Expression{}).Where("session_id = ?", record.SessionID).Pluck("id", &expressionIDs).Error
+
 	type deleteTarget struct {
 		key, label, table, field string
 		model                    any
@@ -405,6 +408,9 @@ func (d Deps) handleChatDeleteSession(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			deleted = result.RowsAffected
+		}
+		if target.key == "expressions" {
+			learners.RemoveExpressionVectors(learners.DefaultRegistry().ExpressionVectors(), expressionIDs)
 		}
 		totalDeleted += deleted
 		items = append(items, map[string]any{"key": target.key, "label": target.label, "count": deleted})
