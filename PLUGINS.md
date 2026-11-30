@@ -28,9 +28,8 @@
 ```text
 plugins/
 ├── sdk/                     # Go 原生插件 SDK（plugin.go / peer.go）
-├── built_in/
-│   └── chinese_typo/        # 进程内错字插件
-└── bilibili/                # 仓库内 Python 插件示例（由 python_bridge 加载）
+└── built_in/
+    └── chinese_typo/        # 进程内错字插件
 
 python_bridge/
 ├── pyproject.toml / uv.lock
