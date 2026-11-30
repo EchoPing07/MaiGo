@@ -1,6 +1,15 @@
 package snowluma
 
-import "MaiGo/internal/platform_io"
+import (
+	_ "embed"
+	"encoding/json"
+	"maps"
+
+	"MaiGo/internal/platform_io"
+)
+
+//go:embed schema_metadata.json
+var schemaMetadata []byte
 
 // ConfigSchemaMap 对齐 snowluma QQPluginSettings / config.py 各节
 func ConfigSchemaMap() map[string]any {
@@ -17,11 +26,11 @@ func ConfigSchemaMap() map[string]any {
 	pluginFields := map[string]any{
 		"enabled": platformio.NativeSchemaField("enabled", "boolean", plugin["enabled"], platformio.NativeFieldOpts{
 			Label: "启用适配器", Description: "是否启用适配器。",
-			Hint:  "关闭后插件会保持空闲，不会主动建立 WebSocket 连接。", Order: 0,
+			Hint: "关闭后插件会保持空闲，不会主动建立 WebSocket 连接。", Order: 0,
 		}),
 		"qq_face_parse_mode": platformio.NativeSchemaField("qq_face_parse_mode", "string", plugin["qq_face_parse_mode"], platformio.NativeFieldOpts{
 			Label: "QQ表情解析模式", Description: "QQ 自带表情解析模式：转为中文描述或近似 Unicode emoji。",
-			Hint: "[description]模式会把表情转成[流泪]这种形式[emoji]会转成近似emoji表情。",
+			Hint:    "[description]模式会把表情转成[流泪]这种形式[emoji]会转成近似emoji表情。",
 			Choices: []any{"description", "emoji"}, Widget: "select", Order: 1,
 		}),
 		"enable_text_face_conversion": platformio.NativeSchemaField("enable_text_face_conversion", "boolean", plugin["enable_text_face_conversion"], platformio.NativeFieldOpts{
@@ -94,7 +103,7 @@ func ConfigSchemaMap() map[string]any {
 	}
 
 	noticeFields := map[string]any{
-		"enabled":                    boolField("enabled", notice, "启用通知事件", "启用通知事件", 0),
+		"enabled":                     boolField("enabled", notice, "启用通知事件", "启用通知事件", 0),
 		"enable_poke":                 boolField("enable_poke", notice, "传递戳一戳", "传递戳一戳", 1),
 		"enable_friend_recall":        boolField("enable_friend_recall", notice, "传递好友撤回", "传递好友撤回", 2),
 		"enable_group_recall":         boolField("enable_group_recall", notice, "传递群消息撤回", "传递群消息撤回", 3),
@@ -144,9 +153,19 @@ func ConfigSchemaMap() map[string]any {
 		"debug":          platformio.NativeSchemaSection("debug", "调试", 5, debugFields),
 		"mute":           platformio.NativeSchemaSection("mute", "禁言工具", 6, muteFields),
 	}
+	var metadata map[string]map[string]map[string]any
+	if err := json.Unmarshal(schemaMetadata, &metadata); err != nil {
+		panic(err)
+	}
+	for name, section := range sections {
+		fields := section.(map[string]any)["fields"].(map[string]any)
+		for field, extras := range metadata[name] {
+			maps.Copy(fields[field].(map[string]any), extras)
+		}
+	}
 	return platformio.NativeConfigSchema(PluginID, map[string]any{
 		"name":        "OneBot 适配器",
-		"version":     "1.3.1",
+		"version":     "1.3.3",
 		"description": "QQ OneBot v11 适配器，支持通用标准模式和特殊适配",
 		"author":      "MaiBot Team",
 	}, sections)

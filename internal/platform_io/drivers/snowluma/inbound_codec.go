@@ -4,11 +4,17 @@ package snowluma
 // OneBot text 段 data 是 {"text": "..."}；Host 要求 data 为字符串。
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
+
+// maxForwardDepth 限制嵌套转发解析层数，避免对端返回自引用节点时无限递归
+const maxForwardDepth = 5
 
 // NormalizeInboundMessage 将 OneBot 事件转为 Host 可接受的消息字典
 func NormalizeInboundMessage(payload map[string]any, accountID, scope string) map[string]any {
@@ -220,7 +226,9 @@ func convertInboundSegments(message, fallback any, selfID string) (segments []an
 				"type": "voice",
 				"data": cloneSegmentData(data),
 			})
-		case "file", "video", "forward", "json":
+		case "file":
+			out = append(out, map[string]any{"type": "file", "data": inboundFileData(data)})
+		case "video", "forward", "json":
 			out = append(out, map[string]any{
 				"type": segType,
 				"data": cloneSegmentData(data),
@@ -233,6 +241,80 @@ func convertInboundSegments(message, fallback any, selfID string) (segments []an
 		}
 	}
 	return out, isAt, hasPicture, hasEmoji
+}
+
+func inboundFileData(file map[string]any) map[string]any {
+	return map[string]any{
+		"name":    firstNonEmpty(asString(file["name"]), asString(file["file"]), "附件"),
+		"size":    asInt(file["size"], asInt(file["file_size"], 0)),
+		"file_id": firstNonEmpty(asString(file["file_id"]), asString(file["id"])),
+		"busid":   asInt(file["busid"], 0),
+	}
+}
+
+func (r *Router) resolveInboundForwards(ctx context.Context, message map[string]any) {
+	message["raw_message"] = r.resolveForwardSegments(ctx, segmentItems(message["raw_message"]), 0)
+}
+
+func (r *Router) resolveForwardSegments(ctx context.Context, segments []any, depth int) []any {
+	resolved := make([]any, 0, len(segments))
+	for _, raw := range segments {
+		segment := asMap(raw)
+		if segment["type"] != "forward" {
+			resolved = append(resolved, raw)
+			continue
+		}
+		data := asMap(segment["data"])
+		id := asString(data["id"])
+		details := normalizeForwardPayload(data)
+		if details == nil && id != "" && r.query != nil && depth < maxForwardDepth {
+			details, _ = r.query.GetForwardMessage(ctx, id, "")
+		}
+		if details == nil && id == "" {
+			continue
+		}
+		nodes := make([]any, 0)
+		for _, rawNode := range segmentItems(details["messages"]) {
+			node := asMap(rawNode)
+			if node == nil || depth >= maxForwardDepth {
+				continue
+			}
+			sender, nodeData := asMap(node["sender"]), asMap(node["data"])
+			user := firstNonEmpty(asString(sender["user_id"]), asString(sender["uin"]), asString(nodeData["user_id"]), asString(nodeData["uin"]))
+			if user == "1094950020" {
+				user = ""
+			}
+			var content []any
+			for _, candidate := range []any{node["content"], node["message"], nodeData["content"], nodeData["message"]} {
+				if parts := segmentItems(candidate); parts != nil {
+					content, _, _, _ = convertInboundSegments(parts, nil, "")
+					break
+				}
+			}
+			if len(content) == 0 {
+				content = []any{buildTextSegment("[empty]")}
+			}
+			content = r.resolveForwardSegments(ctx, content, depth+1)
+			r.resolveInboundImages(ctx, map[string]any{"raw_message": content})
+			messageID := firstNonEmpty(asString(node["message_id"]), asString(node["id"]), asString(nodeData["id"]))
+			if messageID == "" {
+				messageID = strings.ReplaceAll(uuid.NewString(), "-", "")
+			}
+			nodes = append(nodes, map[string]any{
+				"user_id":       nilIfEmpty(user),
+				"user_nickname": firstNonEmpty(asString(sender["nickname"]), asString(sender["name"]), asString(nodeData["nickname"]), asString(nodeData["name"]), "未知用户"),
+				"user_cardname": nilIfEmpty(firstNonEmpty(asString(sender["card"]), asString(nodeData["card"]))),
+				"message_id":    messageID, "content": content,
+			})
+		}
+		if len(nodes) == 0 {
+			resolved = append(resolved, buildTextSegment("[forward]"))
+			continue
+		}
+		segment["data"] = nodes
+		resolved = append(resolved, segment)
+	}
+	return resolved
 }
 
 func buildPlainText(rawMessage []any) string {

@@ -12,7 +12,7 @@ const (
 	PluginID               = "Mai-with-u.qq-adapter"
 	GatewayName            = "qq_official_gateway"
 	DirectoryName          = "qq_official_adapter"
-	SupportedConfigVersion = "0.5.4"
+	SupportedConfigVersion = "0.5.5"
 	PlatformQQ             = "qq"
 	RouteTypeDuplex        = "duplex"
 	ProtocolOfficial       = "qq_official"
@@ -32,6 +32,7 @@ type QQOfficialOptions struct {
 	AppID                string
 	AppSecret            string
 	APIBaseURL           string
+	DeveloperAdminGroups []ConfigTarget
 	UnifiedAccountID     string
 	EnableMapping        bool
 	SilentUserSync       bool
@@ -100,6 +101,7 @@ func DefaultSettings() Settings {
 			AppID:                "",
 			AppSecret:            "",
 			APIBaseURL:           DefaultAPIBaseURL,
+			DeveloperAdminGroups: []ConfigTarget{},
 			UnifiedAccountID:     "",
 			SilentUserSync:       true,
 			SnowlumaIdentityOnly: false,
@@ -146,6 +148,7 @@ func SettingsToMap(s Settings) map[string]any {
 			"app_id":                 s.QQOfficial.AppID,
 			"app_secret":             s.QQOfficial.AppSecret,
 			"api_base_url":           s.QQOfficial.APIBaseURL,
+			"developer_admin_groups": configTargetMaps(s.QQOfficial.DeveloperAdminGroups),
 			"unified_account_id":     s.QQOfficial.UnifiedAccountID,
 			"enable_mapping":         s.QQOfficial.EnableMapping,
 			"silent_user_sync":       s.QQOfficial.SilentUserSync,
@@ -205,6 +208,7 @@ func ParseSettings(config map[string]any) (Settings, error) {
 		rows   []map[string]any
 		target *[]ConfigTarget
 	}{
+		{"group", qq["developer_admin_groups"].([]map[string]any), &settings.QQOfficial.DeveloperAdminGroups},
 		{"group", mute["allowed_groups"].([]map[string]any), &settings.Mute.AllowedGroups},
 		{"user", mute["admin_users"].([]map[string]any), &settings.Mute.AdminUsers},
 		{"group", recall["allowed_groups"].([]map[string]any), &settings.Recall.AllowedGroups},

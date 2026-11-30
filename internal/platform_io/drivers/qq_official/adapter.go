@@ -39,6 +39,7 @@ type Adapter struct {
 	union          unionIdentities
 	mappingEnabled atomic.Bool
 	groupNames     map[string]groupNameEntry
+	userAvatars    map[string]userAvatarEntry
 	profileMu      sync.Mutex
 	botProfile     botAvatarEntry
 }
@@ -125,6 +126,7 @@ func (a *Adapter) startLocked(ctx context.Context) error {
 	a.mapping = mapping
 	a.union = union
 	a.groupNames = make(map[string]groupNameEntry)
+	a.userAvatars = make(map[string]userAvatarEntry)
 	if a.hostHooks != nil && a.hostHooks.APIs != nil {
 		a.registerAPIs(a.hostHooks.APIs)
 	}
@@ -266,6 +268,7 @@ func (a *Adapter) Send(ctx context.Context, outbound platformio.OutboundMessageE
 		return receipt, err
 	}
 	scope := messageScope{account: a.runtime.AccountID(), scene: scene, target: openID}
+	passiveLimit := a.passiveLimit(scene, openID, mapping.Group)
 	basePath := "/v2/users/" + url.PathEscape(openID)
 	if scene == "group" {
 		basePath = "/v2/groups/" + url.PathEscape(openID)
@@ -305,7 +308,12 @@ func (a *Adapter) Send(ctx context.Context, outbound platformio.OutboundMessageE
 				body["message_reference"] = map[string]any{"message_id": index}
 			}
 		}
-		for key, value := range a.references.sendFields(scopedMessage{scope, outbound.ExternalReplyToMessageID}) {
+		fields := a.references.sendFields(scopedMessage{scope, outbound.ExternalReplyToMessageID}, passiveLimit)
+		if a.settings.Advanced.ShowDebugInfo {
+			zap.L().Debug("QQ 官方消息发送方式", zap.Bool("passive", fields["msg_id"] != nil),
+				zap.Any("msg_id", fields["msg_id"]), zap.Any("msg_seq", fields["msg_seq"]))
+		}
+		for key, value := range fields {
 			body[key] = value
 		}
 		result, err := client.APIPost(ctx, basePath+"/messages", body)
@@ -467,11 +475,12 @@ func (a *Adapter) onPayload(ctx context.Context, op int, event string, data map[
 		zap.L().Warn("QQ 官方消息身份错误，未投递", zap.Error(err))
 		return nil
 	}
+	userInfo, _ := asMap(info["user_info"])
+	a.rememberUserAvatar(openid, asString(userInfo["user_id"]), asString(config["qq_official_author_avatar"]))
 	if binding := mapping.Group[groupOpenID]; a.settings.QQOfficial.SilentUserSync && groupOpenID != "" && isDecimal(unified) && isDecimal(binding) {
 		scope := identityScope{strings.TrimSpace(a.settings.QQOfficial.AppID), unified, groupOpenID, binding, openid}
 		syncIDs.observe(scope, message)
 		profile, exists := profiles[openid]
-		userInfo, _ := asMap(info["user_info"])
 		if exists && !profile.Conflict && (mapping.User[openid] == "" || mapping.User[openid] == profile.UserID) {
 			if profile.Nickname != "" && strings.TrimSpace(asString(author["username"])) == "" {
 				userInfo["user_nickname"] = profile.Nickname

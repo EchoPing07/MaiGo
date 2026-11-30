@@ -371,7 +371,7 @@ func (a *Adapter) AssignIdentity(ctx context.Context, kind string, message map[s
 		scene, rawTarget = "group", group
 	}
 	key := scopedMessage{messageScope{account: a.runtime.AccountID(), scene: scene, target: rawTarget}, asString(message["message_id"])}
-	passive := a.references.claimPassive(key)
+	passive := a.references.claimPassive(key, a.passiveLimit(scene, rawTarget, mapping.Group))
 	if passive == nil {
 		return false, result, fmt.Errorf("绑定命令的回复凭证已过期或耗尽，无法发送回执")
 	}

@@ -32,6 +32,7 @@ func (s *Store) Initialize() error {
 	if err != nil {
 		return err
 	}
+	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS cursors (account TEXT PRIMARY KEY, offset INTEGER NOT NULL, updated_at REAL NOT NULL)`); err != nil {
 		_ = db.Close()
 		return err
@@ -78,7 +79,7 @@ func (s *Store) Offset(account string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if time.Now().Unix()-int64(updatedAt) >= 7*86400 {
+	if telegramStoreNow()-updatedAt >= 7*86400 {
 		return 0, nil
 	}
 	return offset, nil
@@ -88,7 +89,7 @@ func (s *Store) SaveOffset(account string, offset int64) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("telegram store 未初始化")
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO cursors VALUES (?, ?, ?)`, account, offset, float64(time.Now().Unix()))
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO cursors VALUES (?, ?, ?)`, account, offset, telegramStoreNow())
 	return err
 }
 
@@ -109,7 +110,7 @@ func (s *Store) SaveFailedUpdate(account string, update map[string]any, errText,
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	now := float64(time.Now().Unix())
+	now := telegramStoreNow()
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO failed_updates VALUES (?, ?, ?, ?, ?, ?)`, account, updateID, string(payload), errText, tracebackText, now); err != nil {
 		return err
 	}
@@ -117,6 +118,10 @@ func (s *Store) SaveFailedUpdate(account string, update map[string]any, errText,
 		return err
 	}
 	return tx.Commit()
+}
+
+func telegramStoreNow() float64 {
+	return float64(time.Now().UnixMicro()) / 1e6
 }
 
 func (s *Store) SaveMessageGroup(account, messageID string, group map[string]string) error {

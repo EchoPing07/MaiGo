@@ -76,11 +76,23 @@ func decodeInboundImage(encoded string) []byte {
 }
 
 func readInboundImage(ctx context.Context, ref string) []byte {
+	if strings.HasPrefix(ref, "base64://") || strings.HasPrefix(ref, "data:image/") {
+		return decodeInboundImage(ref)
+	}
+	image := readInboundMedia(ctx, ref)
+	if !strings.HasPrefix(http.DetectContentType(image), "image/") {
+		return nil
+	}
+	return image
+}
+
+func readInboundMedia(ctx context.Context, ref string) []byte {
 	if ref == "" {
 		return nil
 	}
-	if strings.HasPrefix(ref, "base64://") || strings.HasPrefix(ref, "data:image/") {
-		return decodeInboundImage(ref)
+	if encoded, ok := strings.CutPrefix(ref, "base64://"); ok {
+		data, _ := base64.StdEncoding.DecodeString(encoded)
+		return data
 	}
 	var source io.ReadCloser
 	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
@@ -92,6 +104,7 @@ func readInboundImage(ctx context.Context, ref string) []byte {
 		}
 		source = response.Body
 	} else {
+		ref = strings.TrimPrefix(ref, "file://")
 		info, err := os.Stat(ref)
 		if err != nil || !info.Mode().IsRegular() {
 			return nil
@@ -103,9 +116,10 @@ func readInboundImage(ctx context.Context, ref string) []byte {
 		source = file
 	}
 	defer source.Close()
-	image, err := io.ReadAll(source)
-	if err != nil || !strings.HasPrefix(http.DetectContentType(image), "image/") {
+	const mediaLimit = 64 << 20
+	data, err := io.ReadAll(io.LimitReader(source, mediaLimit+1))
+	if err != nil || len(data) > mediaLimit {
 		return nil
 	}
-	return image
+	return data
 }

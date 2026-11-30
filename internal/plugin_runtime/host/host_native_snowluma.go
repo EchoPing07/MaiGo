@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"go.uber.org/zap"
 
@@ -19,9 +20,31 @@ func (h *Host) buildSnowlumaHostHooks() *snowluma.HostHooks {
 	if port, ok := h.MessageGatewayPort().(PluginGatewayInboundPort); ok && port != nil {
 		inbound = port
 	}
+	var resolver platformio.PluginFileResolver
+	if port, ok := h.MessageGatewayPort().(interface {
+		ResolvePluginFileURL(context.Context, string, string) (string, error)
+	}); ok {
+		resolver = port.ResolvePluginFileURL
+	}
+	var banStatePath string
+	if reg, ok := platformio.DefaultNativeRuntime().Get(snowluma.PluginID); ok && reg.ConfigRoot != "" {
+		banStatePath = filepath.Join(filepath.Dir(reg.ConfigRoot), "data", "napcat_adapter", "ban_state.json")
+	}
 	return &snowluma.HostHooks{
-		Inbound: inbound,
-		APIs:    h.APIRegistry(),
+		Inbound:      inbound,
+		APIs:         h.APIRegistry(),
+		ResolveFile:  resolver,
+		BanStatePath: banStatePath,
+		ReportStatusBadges: func(badges []any) error {
+			if h.statusBadges == nil {
+				return nil
+			}
+			if len(badges) == 0 {
+				h.statusBadges.Remove(snowluma.PluginID)
+				return nil
+			}
+			return h.statusBadges.Update(snowluma.PluginID, badges)
+		},
 		ReportGatewayState: func(ctx context.Context, state *snowluma.RuntimeState) error {
 			return h.reportSnowlumaGatewayState(ctx, state)
 		},
@@ -30,7 +53,7 @@ func (h *Host) buildSnowlumaHostHooks() *snowluma.HostHooks {
 				return fmt.Errorf("snowluma adapter 为空")
 			}
 			desc := adapter.Descriptor()
-			return h.RegisterNativeGatewayDriver(ctx, NativeGatewayDriverSpec{
+			if err := h.RegisterNativeGatewayDriver(ctx, NativeGatewayDriverSpec{
 				PluginID:        snowluma.PluginID,
 				GatewayName:     snowluma.GatewayName,
 				ComponentName:   snowluma.GatewayName,
@@ -43,7 +66,13 @@ func (h *Host) buildSnowlumaHostHooks() *snowluma.HostHooks {
 				SupportsReceive: true,
 				Metadata:        map[string]any{"plugin_type": "adapter"},
 				Adapter:         adapter,
-			})
+			}); err != nil {
+				return err
+			}
+			if native, ok := adapter.(*snowluma.Adapter); ok {
+				h.registerSnowlumaTools(native)
+			}
+			return nil
 		},
 	}
 }
@@ -115,6 +144,9 @@ func (h *Host) startSnowlumaIfEnabled(ctx context.Context, config map[string]any
 	if err := adapter.Start(ctx); err != nil {
 		platformio.DefaultNativeRuntime().StopRuntime(snowluma.PluginID)
 		return err
+	}
+	if native, ok := adapter.(*snowluma.Adapter); ok && h.components != nil {
+		h.registerSnowlumaTools(native)
 	}
 	zap.L().Info("原生适配器运行时已启动", zap.String("plugin_id", snowluma.PluginID))
 	return nil

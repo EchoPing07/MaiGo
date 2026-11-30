@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"go.uber.org/zap"
 )
 
 // LocalAPIBinder Host API 本地短路注册面
@@ -150,18 +152,42 @@ func (a *Adapter) syncIdentityMode(ctx context.Context) error {
 	if a == nil || a.runtime == nil || a.router == nil {
 		return nil
 	}
+	a.routingMu.Lock()
+	defer a.routingMu.Unlock()
 	accountID := a.runtime.AccountID()
-	if accountID == "" {
-		return nil
-	}
 	active := a.router.IdentityOnlyLease().Active(accountID)
-	a.runtime.SetRoutingEnabled(!active)
-	if a.hostHooks == nil {
+	enabled := !active
+	if accountID != "" && a.runtime.RoutingEnabled() != enabled {
+		a.runtime.SetRoutingEnabled(enabled)
+		if a.hostHooks != nil && a.hostHooks.ReportGatewayState != nil {
+			if err := a.hostHooks.ReportGatewayState(ctx, a.runtime); err != nil {
+				a.runtime.SetRoutingEnabled(!enabled)
+				return fmt.Errorf("Host 未接受 QQ 连接器收发路由切换: %w", err)
+			}
+		}
+	}
+	if err := a.reportIdentityBadge(accountID); err != nil {
+		zap.L().Warn("OneBot 身份查询运行标记上报失败", zap.Error(err))
+	}
+	return nil
+}
+
+func (a *Adapter) reportIdentityBadge(accountID string) error {
+	if a.hostHooks == nil || a.hostHooks.ReportStatusBadges == nil {
 		return nil
 	}
-	if err := a.hostHooks.ReportGatewayState(ctx, a.runtime); err != nil {
-		return fmt.Errorf("Host 未接受 QQ 连接器收发路由切换: %w", err)
+	expiry := a.router.IdentityOnlyLease().badgeExpiry(accountID)
+	if expiry == a.badgeExpiry {
+		return nil
 	}
+	badges := []any{}
+	if expiry != 0 {
+		badges = append(badges, map[string]any{"id": "identity_only", "label": "仅身份查询", "expires_at": expiry})
+	}
+	if err := a.hostHooks.ReportStatusBadges(badges); err != nil {
+		return err
+	}
+	a.badgeExpiry = expiry
 	return nil
 }
 

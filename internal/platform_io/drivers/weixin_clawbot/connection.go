@@ -189,7 +189,11 @@ func (c *AccountConnection) run(ctx context.Context, login bool) {
 			c.setStatus("微信登录已失效，请重新扫码")
 			return
 		}
-		c.setStatus("连接或消息处理失败，等待重试；详见日志")
+		if apiErr != nil {
+			c.setStatus(fmt.Sprintf("微信接口错误（%d），等待重试", apiErr.Code))
+		} else {
+			c.setStatus("连接或消息处理失败，等待重试；详见日志")
+		}
 		zap.L().Warn("微信接收失败", zap.Int("slot", c.slot), zap.String("error_type", fmt.Sprintf("%T", err)))
 		select {
 		case <-ctx.Done():
@@ -453,13 +457,14 @@ func (c *AccountConnection) Send(ctx context.Context, outbound platformio.Outbou
 		return receipt, err
 	}
 	c.mu.Lock()
-	client, ready := c.client, c.ready
+	client, ready := c.client, c.ready && !c.expired
 	c.mu.Unlock()
 	if !ready || client == nil {
 		return fail(fmt.Errorf("微信网关尚未就绪"))
 	}
 	state := c.Store.State()
-	if routeKey.AccountID != "" && routeKey.AccountID != state.AccountID {
+	if (routeKey.Platform != "" && routeKey.Platform != PlatformWeixin) ||
+		(routeKey.AccountID != "" && routeKey.AccountID != state.AccountID) || routeKey.Scope != "" {
 		return fail(fmt.Errorf("出站消息不属于当前微信账号"))
 	}
 	target, parts, err := encodeOutbound(ctx, outbound, client.maxBytes)

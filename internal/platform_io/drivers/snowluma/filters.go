@@ -1,28 +1,27 @@
 package snowluma
 
 import (
-	"regexp"
 	"strings"
+	"time"
+
+	"github.com/dlclark/regexp2"
+	"go.uber.org/zap"
 )
 
-// MessageFilters 入站过滤骨架（P0 stub，可编译）
+// MessageFilters 过滤发送者与处理后的消息正文。
 type MessageFilters struct {
-	banUsers           map[string]struct{}
-	banQQBot           bool
-	regexEnabled       bool
-	regexMode          string
-	regexPatterns      []*regexp.Regexp
-	showDropped        bool
-	ignoreSelfMessage  bool
+	banUsers          map[string]struct{}
+	regexEnabled      bool
+	regexMode         string
+	regexPatterns     []*regexp2.Regexp
+	ignoreSelfMessage bool
 }
 
 func NewMessageFilters(settings Settings) *MessageFilters {
 	f := &MessageFilters{
 		banUsers:          map[string]struct{}{},
-		banQQBot:          settings.Filters.BanQQBot,
 		regexEnabled:      settings.Filters.RegexFilterEnabled,
 		regexMode:         settings.Filters.RegexFilterMode,
-		showDropped:       settings.Filters.RegexFilterShowDropped,
 		ignoreSelfMessage: settings.Debug.IgnoreSelfMessage,
 	}
 	for _, id := range settings.Filters.BanUserID {
@@ -31,35 +30,70 @@ func NewMessageFilters(settings Settings) *MessageFilters {
 		}
 	}
 	for _, pattern := range settings.Filters.RegexFilterPatterns {
-		compiled, err := regexp.Compile(pattern)
+		compiled, err := regexp2.Compile(pythonPattern(pattern), regexp2.None)
 		if err != nil {
+			zap.L().Warn("忽略无效 OneBot 正则过滤规则", zap.String("pattern", pattern), zap.Error(err))
 			continue
 		}
+		compiled.MatchTimeout = 50 * time.Millisecond
 		f.regexPatterns = append(f.regexPatterns, compiled)
 	}
 	return f
 }
 
-// ShouldDrop 返回是否丢弃；reason 仅诊断
-func (f *MessageFilters) ShouldDrop(userID, plainText string, isBot bool, isSelf bool) (bool, string) {
-	if f == nil {
-		return false, ""
+func pythonPattern(pattern string) string {
+	var result strings.Builder
+	inClass := false
+	for i := 0; i < len(pattern); {
+		switch {
+		case pattern[i] == '\\' && i+1 < len(pattern):
+			escape := pattern[i : i+2]
+			if !inClass && (escape == `\Z` || escape == `\z`) {
+				escape = `\z`
+			}
+			result.WriteString(escape)
+			i += 2
+		case !inClass && strings.HasPrefix(pattern[i:], "(?P<"):
+			result.WriteString("(?<")
+			i += len("(?P<")
+		case !inClass && strings.HasPrefix(pattern[i:], "(?P="):
+			nameStart := i + len("(?P=")
+			if name, _, ok := strings.Cut(pattern[nameStart:], ")"); ok {
+				result.WriteString(`\k<` + name + ">")
+				i = nameStart + len(name) + 1
+			} else {
+				result.WriteString(pattern[i:])
+				i = len(pattern)
+			}
+		default:
+			if pattern[i] == '[' {
+				inClass = true
+			} else if pattern[i] == ']' {
+				inClass = false
+			}
+			result.WriteByte(pattern[i])
+			i++
+		}
 	}
-	if f.ignoreSelfMessage && isSelf {
-		return true, "ignore_self_message"
-	}
-	if _, banned := f.banUsers[userID]; banned {
-		return true, "ban_user_id"
-	}
-	if f.banQQBot && isBot {
-		return true, "ban_qq_bot"
-	}
-	if !f.regexEnabled || len(f.regexPatterns) == 0 {
+	return result.String()
+}
+
+func (f *MessageFilters) dropSender(userID string, isSelf bool) bool {
+	_, banned := f.banUsers[userID]
+	return banned || (f.ignoreSelfMessage && isSelf)
+}
+
+func (f *MessageFilters) dropText(plainText string) (bool, string) {
+	if !f.regexEnabled {
 		return false, ""
 	}
 	matched := false
 	for _, pattern := range f.regexPatterns {
-		if pattern.MatchString(plainText) {
+		match, err := pattern.MatchString(plainText)
+		if err != nil {
+			zap.L().Warn("OneBot 正则匹配超时", zap.String("pattern", pattern.String()))
+		}
+		if match {
 			matched = true
 			break
 		}

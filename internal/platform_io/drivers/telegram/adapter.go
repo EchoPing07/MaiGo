@@ -134,6 +134,9 @@ func (a *Adapter) Start(ctx context.Context) error {
 			a.mu.Unlock()
 		}()
 		poller.Run(runCtx)
+		if runCtx.Err() == nil {
+			client.Close()
+		}
 	}()
 	return nil
 }
@@ -210,7 +213,7 @@ func (a *Adapter) Send(ctx context.Context, outbound platformio.OutboundMessageE
 		receipt.Error = "Telegram 网关尚未就绪"
 		return receipt, fmt.Errorf("%s", receipt.Error)
 	}
-	if routeKey.Platform != "" && routeKey.Platform != PlatformTelegram {
+	if (routeKey.Platform != "" && routeKey.Platform != PlatformTelegram) || routeKey.Scope != "" {
 		receipt.Status = platformio.DeliveryStatusFailed
 		receipt.Error = "出站消息的路由身份与 Telegram 网关不一致"
 		return receipt, fmt.Errorf("%s", receipt.Error)

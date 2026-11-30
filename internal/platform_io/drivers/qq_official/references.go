@@ -53,8 +53,7 @@ func (s *messageReferences) recordInbound(key scopedMessage, at time.Time, index
 		s.passive = make(map[scopedMessage]passiveReply)
 	}
 	for candidate, reply := range s.passive {
-		window, _ := passiveLimits(candidate.scene)
-		if now.Sub(reply.at) >= window {
+		if now.Sub(reply.at) >= time.Hour {
 			delete(s.passive, candidate)
 		}
 	}
@@ -106,37 +105,42 @@ func (s *messageReferences) storeReferenceLocked(key scopedMessage, at time.Time
 	}
 }
 
-func passiveLimits(scene string) (time.Duration, int) {
-	if scene == "group" {
-		return 5 * time.Minute, 5
-	}
-	return time.Hour, 4
-}
-
-func (s *messageReferences) sendFields(key scopedMessage) map[string]any {
+func (s *messageReferences) sendFields(key scopedMessage, limit int) map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if fields := s.claimPassiveLocked(key); fields != nil {
+	if fields := s.claimPassiveLocked(key, limit); fields != nil {
 		return fields
 	}
 	s.proactiveSequence = s.proactiveSequence%10000 + 1
 	return map[string]any{"msg_seq": s.proactiveSequence}
 }
 
-func (s *messageReferences) claimPassive(key scopedMessage) map[string]any {
+func (s *messageReferences) claimPassive(key scopedMessage, limit int) map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.claimPassiveLocked(key)
+	return s.claimPassiveLocked(key, limit)
 }
 
-func (s *messageReferences) claimPassiveLocked(key scopedMessage) map[string]any {
+func (s *messageReferences) claimPassiveLocked(key scopedMessage, limit int) map[string]any {
 	if reply, ok := s.passive[key]; ok {
-		window, limit := passiveLimits(key.scene)
-		if time.Since(reply.at) < window && reply.used < limit {
+		if time.Since(reply.at) < time.Hour && reply.used < limit {
 			reply.used++
 			s.passive[key] = reply
 			return map[string]any{"msg_id": key.id, "msg_seq": reply.used}
 		}
 	}
 	return nil
+}
+
+func (a *Adapter) passiveLimit(scene, openID string, groups map[string]string) int {
+	if scene != "group" {
+		return 4
+	}
+	groupID := groups[openID]
+	for _, group := range a.settings.QQOfficial.DeveloperAdminGroups {
+		if group.ID == openID || group.ID == groupID {
+			return 50
+		}
+	}
+	return 5
 }

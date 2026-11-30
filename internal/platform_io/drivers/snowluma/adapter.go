@@ -3,7 +3,10 @@ package snowluma
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -18,23 +21,29 @@ type HostHooks struct {
 	APIs               LocalAPIBinder
 	ReportGatewayState func(ctx context.Context, state *RuntimeState) error
 	RegisterDriver     func(ctx context.Context, adapter platformio.Adapter) error
+	ResolveFile        platformio.PluginFileResolver
+	BanStatePath       string
+	ReportStatusBadges func([]any) error
 }
 
 // Adapter 进程内 SnowLuma/OneBot 适配器
 type Adapter struct {
 	platformio.BaseAdapter
-	mu        sync.Mutex
-	desc      platformio.DriverDescriptor
-	settings  Settings
-	runtime   *RuntimeState
-	profile   *ProfileState
-	transport *Transport
-	actions   *ActionService
-	query     *QueryService
-	router    *Router
-	hostHooks *HostHooks
-	started   bool
-	cancel    context.CancelFunc
+	mu          sync.Mutex
+	lifecycle   sync.Mutex
+	routingMu   sync.Mutex
+	badgeExpiry float64
+	desc        platformio.DriverDescriptor
+	settings    Settings
+	runtime     *RuntimeState
+	profile     *ProfileState
+	transport   *Transport
+	actions     *ActionService
+	query       *QueryService
+	router      *Router
+	hostHooks   *HostHooks
+	started     bool
+	cancel      context.CancelFunc
 }
 
 // NewAdapter 构造适配器；enabled=false 时 Start 不拨号
@@ -70,6 +79,9 @@ func NewAdapter(settings Settings, hooks *HostHooks) *Adapter {
 	adapter.actions = NewActionService(adapter.transport, profile)
 	adapter.query = NewQueryService(adapter.actions)
 	adapter.router = NewRouter(settings, runtime, profile, adapter.query, sink)
+	if hooks != nil {
+		adapter.router.bans.path = hooks.BanStatePath
+	}
 	return adapter
 }
 
@@ -88,14 +100,15 @@ func (a *Adapter) Start(ctx context.Context) error {
 	if a == nil {
 		return fmt.Errorf("snowluma adapter 为空")
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	if a.started {
 		return nil
 	}
 	if !a.settings.Plugin.Enabled {
 		return nil
 	}
+	a.router.bans.load()
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.started = true
@@ -103,7 +116,12 @@ func (a *Adapter) Start(ctx context.Context) error {
 	if a.hostHooks != nil && a.hostHooks.APIs != nil {
 		RegisterLocalAPIs(a.hostHooks.APIs, a)
 	}
-	return a.transport.Start(runCtx)
+	if err := a.transport.Start(runCtx); err != nil {
+		cancel()
+		return err
+	}
+	go a.watchIdentityMode(runCtx)
+	return nil
 }
 
 // Stop 停止连接并清 identity
@@ -111,14 +129,16 @@ func (a *Adapter) Stop(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
 	if a.cancel != nil {
 		a.cancel()
 		a.cancel = nil
 	}
 	if a.transport != nil {
-		_ = a.transport.Stop(ctx)
+		if err := a.transport.Stop(ctx); err != nil {
+			return err
+		}
 	}
 	if a.router != nil {
 		a.router.ClearIdentity()
@@ -143,9 +163,16 @@ func (a *Adapter) Send(ctx context.Context, outbound platformio.OutboundMessageE
 		DriverID:          a.Descriptor().DriverID,
 		DriverKind:        platformio.DriverKindPlugin,
 	}
-	if a == nil || a.transport == nil {
+	if a == nil || a.actions == nil || !a.runtime.Connected() {
 		receipt.Status = platformio.DeliveryStatusFailed
 		receipt.Error = "适配器未启动"
+		return receipt, fmt.Errorf("%s", receipt.Error)
+	}
+	account, scope := a.runtime.AccountID(), a.runtime.Scope()
+	if (routeKey.Platform != "" && routeKey.Platform != PlatformQQ) ||
+		(routeKey.AccountID != "" && routeKey.AccountID != account) ||
+		(routeKey.Scope != "" && routeKey.Scope != scope) {
+		receipt.Status, receipt.Error = platformio.DeliveryStatusFailed, "出站消息的路由身份与 OneBot 网关不一致"
 		return receipt, fmt.Errorf("%s", receipt.Error)
 	}
 	if a.runtime != nil && !a.runtime.RoutingEnabled() {
@@ -154,44 +181,102 @@ func (a *Adapter) Send(ctx context.Context, outbound platformio.OutboundMessageE
 		return receipt, nil
 	}
 	profile := a.profile.Profile()
-	segments, err := EncodeOutboundSegments(ctx, outbound)
-	if err != nil {
-		receipt.Status = platformio.DeliveryStatusFailed
-		receipt.Error = err.Error()
-		return receipt, err
-	}
-	if len(segments) == 0 {
-		receipt.Status = platformio.DeliveryStatusFailed
-		receipt.Error = "消息内容为空"
-		return receipt, fmt.Errorf("%s", receipt.Error)
-	}
-	action, params := ResolveSendAction(profile, outbound.ChatType, outbound.TargetID, segments)
-	resp, err := a.transport.CallAction(ctx, action, params)
-	if err != nil {
-		receipt.Status = platformio.DeliveryStatusFailed
-		receipt.Error = err.Error()
-		return receipt, err
-	}
-	if asString(resp["status"]) != "ok" || asInt(resp["retcode"], 0) != 0 {
-		receipt.Status = platformio.DeliveryStatusFailed
-		receipt.Error = asString(resp["message"])
-		if receipt.Error == "" {
-			receipt.Error = "对端返回失败"
+	outbound.Segments = slices.Clone(outbound.Segments)
+	for index, segment := range outbound.Segments {
+		if segment.Kind != platformio.SegmentFile {
+			continue
 		}
-		return receipt, fmt.Errorf("%s", receipt.Error)
+		fileRef := firstNonEmpty(asString(asMap(segment.Data)["file_ref"]), segment.Extra["file_ref"])
+		if fileRef == "" || mediaReference(segment, asMap(segment.Data)) != "" {
+			continue
+		}
+		if profile.ClientType == OneBotV11Profile.ClientType {
+			receipt.Status, receipt.Error = platformio.DeliveryStatusFailed, "OneBot v11 标准模式不支持文件上传"
+			return receipt, fmt.Errorf("%s", receipt.Error)
+		}
+		if a.hostHooks == nil || a.hostHooks.ResolveFile == nil {
+			receipt.Status, receipt.Error = platformio.DeliveryStatusFailed, "出站附件缺少宿主下载地址"
+			return receipt, fmt.Errorf("%s", receipt.Error)
+		}
+		address, err := a.hostHooks.ResolveFile(ctx, fileRef, outbound.SessionID)
+		if err != nil {
+			receipt.Status, receipt.Error = platformio.DeliveryStatusFailed, err.Error()
+			return receipt, err
+		}
+		segment.URL = address
+		outbound.Segments[index] = segment
 	}
-	if data := asMap(resp["data"]); data != nil {
-		receipt.ExternalMessageID = asString(data["message_id"])
+	actions, err := buildOutboundActions(ctx, profile, outbound, account)
+	if err != nil {
+		receipt.Status = platformio.DeliveryStatusFailed
+		receipt.Error = err.Error()
+		return receipt, err
+	}
+	a.applyOutboundConversions(ctx, actions)
+	for index, action := range actions {
+		resp, err := a.actions.Call(ctx, action.name, action.params)
+		if err != nil {
+			if index > 0 {
+				err = fmt.Errorf("已发送 %d 段后失败: %w", index, err)
+			}
+			receipt.Status, receipt.Error = platformio.DeliveryStatusFailed, err.Error()
+			return receipt, err
+		}
+		if data := asMap(resp["data"]); receipt.ExternalMessageID == "" && data != nil {
+			receipt.ExternalMessageID = asString(data["message_id"])
+		}
 	}
 	receipt.Status = platformio.DeliveryStatusSent
 	return receipt, nil
+}
+
+func (a *Adapter) applyOutboundConversions(ctx context.Context, actions []outboundAction) {
+	var members []map[string]any
+	queriedMembers := false
+	for _, action := range actions {
+		segments, ok := action.params["message"].([]map[string]any)
+		if !ok || (action.name != "send_msg" && action.name != "send_group_msg" && action.name != "send_private_msg") {
+			continue
+		}
+		if a.settings.Plugin.EnableTextFaceConversion {
+			segments = convertTextFaces(segments)
+		}
+		if group := asString(action.params["group_id"]); group != "" {
+			if a.settings.Plugin.EnableTextAtConversion && slices.ContainsFunc(segments, func(segment map[string]any) bool {
+				return segment["type"] == "text" && strings.Contains(rawString(asMap(segment["data"])["text"]), "@")
+			}) {
+				if !queriedMembers {
+					members, _ = a.query.GetGroupMemberList(ctx, group, false)
+					queriedMembers = true
+				}
+				segments = convertTextMentions(segments, members)
+			}
+			segments = mergeAdjacentMentions(segments)
+		}
+		action.params["message"] = segments
+	}
+}
+
+func (a *Adapter) watchIdentityMode(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := a.syncIdentityMode(ctx); err != nil && ctx.Err() == nil {
+				zap.L().Warn("OneBot 身份查询路由同步失败", zap.Error(err))
+			}
+		}
+	}
 }
 
 func (a *Adapter) onConnectionOpened(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
-	resp, err := a.transport.CallAction(ctx, "get_login_info", map[string]any{})
+	resp, err := a.actions.Call(ctx, "get_login_info", map[string]any{})
 	if err != nil {
 		return err
 	}
@@ -227,6 +312,7 @@ func (a *Adapter) onConnectionOpened(ctx context.Context) error {
 			return err
 		}
 	}
+	go a.router.watchBans(ctx)
 	return nil
 }
 
@@ -235,11 +321,16 @@ func (a *Adapter) onConnectionClosed(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
+	a.routingMu.Lock()
+	defer a.routingMu.Unlock()
 	if a.router != nil {
 		a.router.ClearIdentity()
 	}
 	if a.runtime != nil {
 		a.runtime.MarkDisconnected()
+	}
+	if err := a.reportIdentityBadge(""); err != nil {
+		zap.L().Warn("清除 OneBot 身份查询运行标记失败", zap.Error(err))
 	}
 	if a.hostHooks != nil && a.hostHooks.ReportGatewayState != nil {
 		_ = a.hostHooks.ReportGatewayState(context.Background(), a.runtime)
@@ -251,7 +342,38 @@ func (a *Adapter) onPayload(ctx context.Context, payload map[string]any) error {
 	if a == nil || a.router == nil {
 		return nil
 	}
+	if asString(payload["post_type"]) == "meta_event" && asString(payload["meta_event_type"]) == "heartbeat" {
+		return a.applyPeerHeartbeat(ctx, payload)
+	}
+	if a.runtime.AccountID() == "" && a.Descriptor().AccountID != "" {
+		return nil
+	}
 	return a.router.HandlePayload(ctx, payload)
+}
+
+func (a *Adapter) applyPeerHeartbeat(ctx context.Context, payload map[string]any) error {
+	a.routingMu.Lock()
+	defer a.routingMu.Unlock()
+	desc := a.Descriptor()
+	if ctx.Err() != nil || desc.AccountID == "" || asString(payload["self_id"]) != desc.AccountID {
+		return nil
+	}
+	status := asMap(payload["status"])
+	online := asBool(status["online"], false) &&
+		(a.profile.Profile().ClientType == SnowLumaProfile.ClientType || asBool(status["good"], false))
+	if a.runtime.Connected() == online {
+		return nil
+	}
+	if online {
+		a.runtime.MarkConnected(desc.AccountID, desc.Scope, asString(desc.Metadata["protocol"]))
+		a.runtime.SetRoutingEnabled(!a.router.IdentityOnlyLease().Active(desc.AccountID))
+	} else {
+		a.runtime.MarkDisconnected()
+	}
+	if a.hostHooks != nil && a.hostHooks.ReportGatewayState != nil {
+		return a.hostHooks.ReportGatewayState(ctx, a.runtime)
+	}
+	return nil
 }
 
 func (a *Adapter) probeAndApplyProfile(ctx context.Context) error {
@@ -292,6 +414,15 @@ func (a *Adapter) probeAndApplyProfile(ctx context.Context) error {
 func (a *Adapter) Runtime() *RuntimeState { return a.runtime }
 
 func (a *Adapter) Settings() Settings { return a.settings }
+
+func (a *Adapter) ClientProfile() ClientProfile { return a.profile.Profile() }
+
+func (a *Adapter) CallToolAction(ctx context.Context, action string, params map[string]any) (map[string]any, error) {
+	if !a.runtime.Connected() || !a.runtime.RoutingEnabled() {
+		return nil, ErrNotConnected
+	}
+	return a.actions.Call(ctx, action, params)
+}
 
 func (a *Adapter) Dialed() bool {
 	if a == nil || a.transport == nil {

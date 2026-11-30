@@ -2,6 +2,8 @@ package snowluma
 
 import (
 	"fmt"
+	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -22,11 +24,11 @@ const (
 
 // PluginOptions 对齐 [plugin]
 type PluginOptions struct {
-	Enabled                 bool
-	QQFaceParseMode         string
+	Enabled                  bool
+	QQFaceParseMode          string
 	EnableTextFaceConversion bool
-	EnableTextAtConversion  bool
-	ConfigVersion           string
+	EnableTextAtConversion   bool
+	ConfigVersion            string
 }
 
 // ChatAbilities 对齐 [chat_abilities]
@@ -86,10 +88,10 @@ type DebugConfig struct {
 
 // MuteConfig 对齐 [mute]
 type MuteConfig struct {
-	AdminUsers     []string
-	AllowedGroups  []string
-	MinDuration    int
-	MaxDuration    int
+	AdminUsers    []string
+	AllowedGroups []string
+	MinDuration   int
+	MaxDuration   int
 }
 
 // Settings 完整配置
@@ -181,7 +183,7 @@ func SettingsToMap(s Settings) map[string]any {
 			"connection_id":       s.Client.ConnectionID,
 		},
 		"notice": map[string]any{
-			"enabled":                    s.Notice.Enabled,
+			"enabled":                     s.Notice.Enabled,
 			"enable_poke":                 s.Notice.EnablePoke,
 			"enable_friend_recall":        s.Notice.EnableFriendRecall,
 			"enable_group_recall":         s.Notice.EnableGroupRecall,
@@ -267,11 +269,19 @@ func ParseSettings(raw map[string]any) (Settings, error) {
 		s.Notice.EnableGroupName = asBool(notice["enable_group_name"], true)
 	}
 	if filters := asMap(migrated["filters"]); filters != nil {
-		s.Filters.BanUserID = asStringSlice(filters["ban_user_id"])
+		for _, userID := range asStringSlice(filters["ban_user_id"]) {
+			if !slices.Contains(s.Filters.BanUserID, userID) {
+				s.Filters.BanUserID = append(s.Filters.BanUserID, userID)
+			}
+		}
 		s.Filters.BanQQBot = asBool(filters["ban_qq_bot"], false)
 		s.Filters.RegexFilterEnabled = asBool(filters["regex_filter_enabled"], false)
 		s.Filters.RegexFilterMode = normalizeRegexMode(asString(filters["regex_filter_mode"]))
-		s.Filters.RegexFilterPatterns = asStringSlice(filters["regex_filter_patterns"])
+		for _, pattern := range asStringSlice(filters["regex_filter_patterns"]) {
+			if !slices.Contains(s.Filters.RegexFilterPatterns, pattern) {
+				s.Filters.RegexFilterPatterns = append(s.Filters.RegexFilterPatterns, pattern)
+			}
+		}
 		s.Filters.RegexFilterShowDropped = asBool(filters["regex_filter_show_dropped"], false)
 	}
 	if debug := asMap(migrated["debug"]); debug != nil {
@@ -397,6 +407,9 @@ func migrateLegacyConfig(raw map[string]any) map[string]any {
 				continue
 			}
 			if _, exists := client[target]; !exists {
+				if canonical, exists := legacy[target]; exists {
+					legacyValue = canonical
+				}
 				client[target] = legacyValue
 			}
 		}
@@ -416,7 +429,11 @@ func migrateLegacyConfig(raw map[string]any) map[string]any {
 }
 
 func (c ClientConfig) BuildWSURL() string {
-	return fmt.Sprintf("ws://%s:%d", c.Server, c.Port)
+	host := c.Server
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return "ws://" + net.JoinHostPort(host, strconv.Itoa(c.Port))
 }
 
 func normalizeClientType(value string) string {
@@ -429,7 +446,7 @@ func normalizeClientType(value string) string {
 }
 
 func normalizeRegexMode(value string) string {
-	if strings.EqualFold(strings.TrimSpace(value), "whitelist") {
+	if strings.TrimSpace(value) == "whitelist" {
 		return "whitelist"
 	}
 	return "blacklist"
