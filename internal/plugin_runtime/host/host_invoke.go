@@ -9,6 +9,7 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 	"go.uber.org/zap"
 
+	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/qq_official"
 	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/platform_io/drivers/telegram"
@@ -426,13 +427,13 @@ func (h *Host) inspectNativePluginConfig(pluginID string, configData map[string]
 	if current == nil {
 		current = map[string]any{}
 	}
-	normalized := mergeNativeConfig(defaultConfig, current)
-	if pluginID == snowluma.PluginID {
-		settings, err := snowluma.ParseSettings(current)
-		if err != nil {
+	normalized, err := validateNativePluginConfig(pluginID, current)
+	if err != nil {
+		if _, known := KnownNativeAdapterIDs[pluginID]; !known && !platformio.DefaultNativeRuntime().IsRegistered(pluginID) {
+			normalized = mergeNativeConfig(defaultConfig, current)
+		} else {
 			return InspectPluginConfigResult{Success: false, ConfigError: err.Error(), DefaultConfig: defaultConfig, ConfigSchema: configSchema}, nil
 		}
-		normalized = snowluma.SettingsToMap(settings)
 	}
 	enabled := false
 	if section, ok := normalized["plugin"].(map[string]any); ok {

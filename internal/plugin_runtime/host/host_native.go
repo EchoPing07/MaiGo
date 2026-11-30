@@ -260,6 +260,9 @@ func (h *Host) StartNativeRuntimeIfEnabled(ctx context.Context, pluginID string)
 	if err != nil {
 		return err
 	}
+	if snapshot.ConfigError != "" {
+		return fmt.Errorf("插件配置无效: %s", snapshot.ConfigError)
+	}
 	switch pluginID {
 	case "maibot-team.snowluma-adapter":
 		return h.startSnowlumaIfEnabled(ctx, snapshot.NormalizedConfig)

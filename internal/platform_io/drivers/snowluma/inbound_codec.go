@@ -6,15 +6,13 @@ package snowluma
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
-
-// maxForwardDepth 限制嵌套转发解析层数，避免对端返回自引用节点时无限递归
-const maxForwardDepth = 5
 
 // NormalizeInboundMessage 将 OneBot 事件转为 Host 可接受的消息字典
 func NormalizeInboundMessage(payload map[string]any, accountID, scope string) map[string]any {
@@ -253,10 +251,10 @@ func inboundFileData(file map[string]any) map[string]any {
 }
 
 func (r *Router) resolveInboundForwards(ctx context.Context, message map[string]any) {
-	message["raw_message"] = r.resolveForwardSegments(ctx, segmentItems(message["raw_message"]), 0)
+	message["raw_message"] = r.resolveForwardSegments(ctx, segmentItems(message["raw_message"]), map[string]bool{}, map[uintptr]bool{})
 }
 
-func (r *Router) resolveForwardSegments(ctx context.Context, segments []any, depth int) []any {
+func (r *Router) resolveForwardSegments(ctx context.Context, segments []any, visitedIDs map[string]bool, visitedPtrs map[uintptr]bool) []any {
 	resolved := make([]any, 0, len(segments))
 	for _, raw := range segments {
 		segment := asMap(raw)
@@ -264,57 +262,104 @@ func (r *Router) resolveForwardSegments(ctx context.Context, segments []any, dep
 			resolved = append(resolved, raw)
 			continue
 		}
-		data := asMap(segment["data"])
-		id := asString(data["id"])
-		details := normalizeForwardPayload(data)
-		if details == nil && id != "" && r.query != nil && depth < maxForwardDepth {
-			details, _ = r.query.GetForwardMessage(ctx, id, "")
+		if item := r.resolveForwardSegment(ctx, segment, visitedIDs, visitedPtrs); item != nil {
+			resolved = append(resolved, item)
 		}
-		if details == nil && id == "" {
-			continue
-		}
-		nodes := make([]any, 0)
-		for _, rawNode := range segmentItems(details["messages"]) {
-			node := asMap(rawNode)
-			if node == nil || depth >= maxForwardDepth {
-				continue
-			}
-			sender, nodeData := asMap(node["sender"]), asMap(node["data"])
-			user := firstNonEmpty(asString(sender["user_id"]), asString(sender["uin"]), asString(nodeData["user_id"]), asString(nodeData["uin"]))
-			if user == "1094950020" {
-				user = ""
-			}
-			var content []any
-			for _, candidate := range []any{node["content"], node["message"], nodeData["content"], nodeData["message"]} {
-				if parts := segmentItems(candidate); parts != nil {
-					content, _, _, _ = convertInboundSegments(parts, nil, "")
-					break
-				}
-			}
-			if len(content) == 0 {
-				content = []any{buildTextSegment("[empty]")}
-			}
-			content = r.resolveForwardSegments(ctx, content, depth+1)
-			r.resolveInboundImages(ctx, map[string]any{"raw_message": content})
-			messageID := firstNonEmpty(asString(node["message_id"]), asString(node["id"]), asString(nodeData["id"]))
-			if messageID == "" {
-				messageID = strings.ReplaceAll(uuid.NewString(), "-", "")
-			}
-			nodes = append(nodes, map[string]any{
-				"user_id":       nilIfEmpty(user),
-				"user_nickname": firstNonEmpty(asString(sender["nickname"]), asString(sender["name"]), asString(nodeData["nickname"]), asString(nodeData["name"]), "未知用户"),
-				"user_cardname": nilIfEmpty(firstNonEmpty(asString(sender["card"]), asString(nodeData["card"]))),
-				"message_id":    messageID, "content": content,
-			})
-		}
-		if len(nodes) == 0 {
-			resolved = append(resolved, buildTextSegment("[forward]"))
-			continue
-		}
-		segment["data"] = nodes
-		resolved = append(resolved, segment)
 	}
 	return resolved
+}
+
+func (r *Router) resolveForwardSegment(ctx context.Context, segment map[string]any, visitedIDs map[string]bool, visitedPtrs map[uintptr]bool) any {
+	data := asMap(segment["data"])
+	id := asString(data["id"])
+	segPtr := mapPointer(segment)
+	dataPtr := mapPointer(data)
+	if (segPtr != 0 && visitedPtrs[segPtr]) || (dataPtr != 0 && visitedPtrs[dataPtr]) || (id != "" && visitedIDs[id]) {
+		return buildTextSegment("[forward]")
+	}
+	if segPtr != 0 {
+		visitedPtrs[segPtr] = true
+		defer delete(visitedPtrs, segPtr)
+	}
+	if dataPtr != 0 {
+		visitedPtrs[dataPtr] = true
+		defer delete(visitedPtrs, dataPtr)
+	}
+	if id != "" {
+		visitedIDs[id] = true
+		defer delete(visitedIDs, id)
+	}
+
+	details := normalizeForwardPayload(data)
+	if details == nil && id != "" && r.query != nil {
+		details, _ = r.query.GetForwardMessage(ctx, id, "")
+	}
+	if details == nil && id == "" {
+		return nil
+	}
+	if detailsPtr := mapPointer(details); detailsPtr != 0 && detailsPtr != dataPtr {
+		if visitedPtrs[detailsPtr] {
+			return buildTextSegment("[forward]")
+		}
+		visitedPtrs[detailsPtr] = true
+		defer delete(visitedPtrs, detailsPtr)
+	}
+	nodes := make([]any, 0)
+	for _, rawNode := range segmentItems(details["messages"]) {
+		node := asMap(rawNode)
+		if node == nil {
+			continue
+		}
+		nodePtr := mapPointer(node)
+		if nodePtr != 0 && visitedPtrs[nodePtr] {
+			continue
+		}
+		if nodePtr != 0 {
+			visitedPtrs[nodePtr] = true
+		}
+		sender, nodeData := asMap(node["sender"]), asMap(node["data"])
+		user := firstNonEmpty(asString(sender["user_id"]), asString(sender["uin"]), asString(nodeData["user_id"]), asString(nodeData["uin"]))
+		if user == "1094950020" {
+			user = ""
+		}
+		var content []any
+		for _, candidate := range []any{node["content"], node["message"], nodeData["content"], nodeData["message"]} {
+			if parts := segmentItems(candidate); parts != nil {
+				content, _, _, _ = convertInboundSegments(parts, nil, "")
+				break
+			}
+		}
+		if len(content) == 0 {
+			content = []any{buildTextSegment("[empty]")}
+		}
+		content = r.resolveForwardSegments(ctx, content, visitedIDs, visitedPtrs)
+		r.resolveInboundImages(ctx, map[string]any{"raw_message": content})
+		if nodePtr != 0 {
+			delete(visitedPtrs, nodePtr)
+		}
+		messageID := firstNonEmpty(asString(node["message_id"]), asString(node["id"]), asString(nodeData["id"]))
+		if messageID == "" {
+			messageID = strings.ReplaceAll(uuid.NewString(), "-", "")
+		}
+		nodes = append(nodes, map[string]any{
+			"user_id":       nilIfEmpty(user),
+			"user_nickname": firstNonEmpty(asString(sender["nickname"]), asString(sender["name"]), asString(nodeData["nickname"]), asString(nodeData["name"]), "未知用户"),
+			"user_cardname": nilIfEmpty(firstNonEmpty(asString(sender["card"]), asString(nodeData["card"]))),
+			"message_id":    messageID, "content": content,
+		})
+	}
+	if len(nodes) == 0 {
+		return buildTextSegment("[forward]")
+	}
+	segment["data"] = nodes
+	return segment
+}
+
+func mapPointer(m map[string]any) uintptr {
+	if m == nil {
+		return 0
+	}
+	return reflect.ValueOf(m).Pointer()
 }
 
 func buildPlainText(rawMessage []any) string {

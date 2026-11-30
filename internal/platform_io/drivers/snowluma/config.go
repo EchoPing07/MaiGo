@@ -1,11 +1,16 @@
 package snowluma
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"net"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"MaiGo/internal/platform_io"
 )
 
 const (
@@ -218,82 +223,189 @@ func SettingsToMap(s Settings) map[string]any {
 	}
 }
 
-// ParseSettings 从原始 map 解析并迁移旧键
+// ParseSettings 从原始 map 解析并迁移旧键，按上游 Pydantic 模型执行严格校验
 func ParseSettings(raw map[string]any) (Settings, error) {
 	s := DefaultSettings()
 	if raw == nil {
 		return s, nil
 	}
+	for _, sectionName := range []string{
+		"plugin", "chat_abilities", "client", "notice", "filters", "debug", "mute",
+		"chat", "luma_client", "napcat_server", "connection",
+	} {
+		if value, exists := raw[sectionName]; exists && value != nil && asMap(value) == nil {
+			return Settings{}, fmt.Errorf("%s 必须为配置对象", sectionName)
+		}
+	}
+	if rawPlugin := asMap(raw["plugin"]); rawPlugin != nil {
+		if versionVal, exists := rawPlugin["config_version"]; exists {
+			if _, err := parseSettingString(versionVal); err != nil {
+				return Settings{}, fmt.Errorf("plugin.config_version: %w", err)
+			}
+		}
+	}
+
 	migrated := migrateLegacyConfig(raw)
 	if plugin := asMap(migrated["plugin"]); plugin != nil {
-		s.Plugin.Enabled = asBool(plugin["enabled"], false)
-		s.Plugin.QQFaceParseMode = firstNonEmpty(asString(plugin["qq_face_parse_mode"]), "description")
-		s.Plugin.EnableTextFaceConversion = asBool(plugin["enable_text_face_conversion"], false)
-		s.Plugin.EnableTextAtConversion = asBool(plugin["enable_text_at_conversion"], false)
-		version := asString(plugin["config_version"])
-		if version == "" {
-			version = SupportedConfigVersion
+		if err := parseSettingBoolField(plugin, "plugin", "enabled", &s.Plugin.Enabled); err != nil {
+			return Settings{}, err
 		}
-		s.Plugin.ConfigVersion = version
+		if err := parseSettingEnumField(plugin, "plugin", "qq_face_parse_mode", []string{"description", "emoji"}, false, &s.Plugin.QQFaceParseMode); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingBoolField(plugin, "plugin", "enable_text_face_conversion", &s.Plugin.EnableTextFaceConversion); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingBoolField(plugin, "plugin", "enable_text_at_conversion", &s.Plugin.EnableTextAtConversion); err != nil {
+			return Settings{}, err
+		}
+		if rawVersion, exists := plugin["config_version"]; exists {
+			version, err := parseSettingString(rawVersion)
+			if err != nil {
+				return Settings{}, fmt.Errorf("plugin.config_version: %w", err)
+			}
+			if version == "" {
+				version = SupportedConfigVersion
+			}
+			s.Plugin.ConfigVersion = version
+		}
 	}
 	if chat := asMap(migrated["chat_abilities"]); chat != nil {
-		s.ChatAbilities.EnablePrivateChatTool = asBool(chat["enable_private_chat_tool"], false)
-		s.ChatAbilities.EnablePokeTool = asBool(chat["enable_poke_tool"], false)
-		s.ChatAbilities.EnableRecallTool = asBool(chat["enable_recall_tool"], false)
-		s.ChatAbilities.EnableMuteTool = asBool(chat["enable_mute_tool"], false)
-		s.ChatAbilities.EnableEmojiLikeTool = asBool(chat["enable_emoji_like_tool"], false)
-		s.ChatAbilities.EnableForwardTool = asBool(chat["enable_forward_tool"], false)
+		for _, item := range []struct {
+			key string
+			dst *bool
+		}{
+			{"enable_private_chat_tool", &s.ChatAbilities.EnablePrivateChatTool},
+			{"enable_poke_tool", &s.ChatAbilities.EnablePokeTool},
+			{"enable_recall_tool", &s.ChatAbilities.EnableRecallTool},
+			{"enable_mute_tool", &s.ChatAbilities.EnableMuteTool},
+			{"enable_emoji_like_tool", &s.ChatAbilities.EnableEmojiLikeTool},
+			{"enable_forward_tool", &s.ChatAbilities.EnableForwardTool},
+		} {
+			if err := parseSettingBoolField(chat, "chat_abilities", item.key, item.dst); err != nil {
+				return Settings{}, err
+			}
+		}
 	}
 	if client := asMap(migrated["client"]); client != nil {
-		s.Client.ClientType = normalizeClientType(asString(client["client_type"]))
-		s.Client.Server = firstNonEmpty(asString(client["server"]), DefaultClientHost)
-		s.Client.Port = asInt(client["port"], DefaultClientPort)
-		s.Client.Token = asString(client["token"])
-		s.Client.HeartbeatInterval = asFloat(client["heartbeat_interval"], DefaultHeartbeatSec)
-		s.Client.ReconnectDelaySec = asFloat(client["reconnect_delay_sec"], DefaultReconnectSec)
-		s.Client.ActionTimeoutSec = asFloat(client["action_timeout_sec"], DefaultActionTimeout)
-		s.Client.ConnectionID = asString(client["connection_id"])
+		if err := parseSettingEnumField(client, "client", "client_type", []string{"auto", "onebot_v11", "napcat", "snowluma"}, true, &s.Client.ClientType); err != nil {
+			return Settings{}, err
+		}
+		if rawServer, exists := client["server"]; exists {
+			server, err := parseSettingString(rawServer)
+			if err != nil {
+				return Settings{}, fmt.Errorf("client.server: %w", err)
+			}
+			if server == "" {
+				server = DefaultClientHost
+			}
+			s.Client.Server = server
+		}
+		if err := parseSettingIntField(client, "client", "port", 1, 65535, true, &s.Client.Port); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingStringField(client, "client", "token", &s.Client.Token); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingPositiveFloatField(client, "client", "heartbeat_interval", &s.Client.HeartbeatInterval); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingPositiveFloatField(client, "client", "reconnect_delay_sec", &s.Client.ReconnectDelaySec); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingPositiveFloatField(client, "client", "action_timeout_sec", &s.Client.ActionTimeoutSec); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingStringField(client, "client", "connection_id", &s.Client.ConnectionID); err != nil {
+			return Settings{}, err
+		}
 	}
 	if notice := asMap(migrated["notice"]); notice != nil {
-		s.Notice.Enabled = asBool(notice["enabled"], true)
-		s.Notice.EnablePoke = asBool(notice["enable_poke"], true)
-		s.Notice.EnableFriendRecall = asBool(notice["enable_friend_recall"], true)
-		s.Notice.EnableGroupRecall = asBool(notice["enable_group_recall"], true)
-		s.Notice.EnableGroupBan = asBool(notice["enable_group_ban"], true)
-		s.Notice.EnableGroupMsgEmojiLike = asBool(notice["enable_group_msg_emoji_like"], true)
-		s.Notice.EnableGroupUpload = asBool(notice["enable_group_upload"], true)
-		s.Notice.EnableGroupIncrease = asBool(notice["enable_group_increase"], true)
-		s.Notice.EnableGroupDecrease = asBool(notice["enable_group_decrease"], true)
-		s.Notice.EnableGroupAdmin = asBool(notice["enable_group_admin"], true)
-		s.Notice.EnableEssence = asBool(notice["enable_essence"], true)
-		s.Notice.EnableGroupName = asBool(notice["enable_group_name"], true)
+		for _, item := range []struct {
+			key string
+			dst *bool
+		}{
+			{"enabled", &s.Notice.Enabled},
+			{"enable_poke", &s.Notice.EnablePoke},
+			{"enable_friend_recall", &s.Notice.EnableFriendRecall},
+			{"enable_group_recall", &s.Notice.EnableGroupRecall},
+			{"enable_group_ban", &s.Notice.EnableGroupBan},
+			{"enable_group_msg_emoji_like", &s.Notice.EnableGroupMsgEmojiLike},
+			{"enable_group_upload", &s.Notice.EnableGroupUpload},
+			{"enable_group_increase", &s.Notice.EnableGroupIncrease},
+			{"enable_group_decrease", &s.Notice.EnableGroupDecrease},
+			{"enable_group_admin", &s.Notice.EnableGroupAdmin},
+			{"enable_essence", &s.Notice.EnableEssence},
+			{"enable_group_name", &s.Notice.EnableGroupName},
+		} {
+			if err := parseSettingBoolField(notice, "notice", item.key, item.dst); err != nil {
+				return Settings{}, err
+			}
+		}
 	}
 	if filters := asMap(migrated["filters"]); filters != nil {
-		for _, userID := range asStringSlice(filters["ban_user_id"]) {
-			if !slices.Contains(s.Filters.BanUserID, userID) {
-				s.Filters.BanUserID = append(s.Filters.BanUserID, userID)
+		if rawBanUsers, exists := filters["ban_user_id"]; exists {
+			users, err := parseSettingBanUserIDs(rawBanUsers)
+			if err != nil {
+				return Settings{}, fmt.Errorf("filters.ban_user_id: %w", err)
 			}
+			s.Filters.BanUserID = users
 		}
-		s.Filters.BanQQBot = asBool(filters["ban_qq_bot"], false)
-		s.Filters.RegexFilterEnabled = asBool(filters["regex_filter_enabled"], false)
-		s.Filters.RegexFilterMode = normalizeRegexMode(asString(filters["regex_filter_mode"]))
-		for _, pattern := range asStringSlice(filters["regex_filter_patterns"]) {
-			if !slices.Contains(s.Filters.RegexFilterPatterns, pattern) {
-				s.Filters.RegexFilterPatterns = append(s.Filters.RegexFilterPatterns, pattern)
+		if err := parseSettingBoolField(filters, "filters", "ban_qq_bot", &s.Filters.BanQQBot); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingBoolField(filters, "filters", "regex_filter_enabled", &s.Filters.RegexFilterEnabled); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingEnumField(filters, "filters", "regex_filter_mode", []string{"blacklist", "whitelist"}, false, &s.Filters.RegexFilterMode); err != nil {
+			return Settings{}, err
+		}
+		if rawPatterns, exists := filters["regex_filter_patterns"]; exists {
+			patterns, err := parseSettingStringList(rawPatterns)
+			if err != nil {
+				return Settings{}, fmt.Errorf("filters.regex_filter_patterns: %w", err)
 			}
+			s.Filters.RegexFilterPatterns = patterns
 		}
-		s.Filters.RegexFilterShowDropped = asBool(filters["regex_filter_show_dropped"], false)
+		if err := parseSettingBoolField(filters, "filters", "regex_filter_show_dropped", &s.Filters.RegexFilterShowDropped); err != nil {
+			return Settings{}, err
+		}
 	}
 	if debug := asMap(migrated["debug"]); debug != nil {
-		s.Debug.EnableAdaDebugRawMessageLog = asBool(debug["enable_ada_debug_raw_message_log"], false)
-		s.Debug.EnableAdaDebugRawOutboundMessageLog = asBool(debug["enable_ada_debug_raw_outbound_message_log"], false)
-		s.Debug.IgnoreSelfMessage = asBool(debug["ignore_self_message"], false)
+		for _, item := range []struct {
+			key string
+			dst *bool
+		}{
+			{"enable_ada_debug_raw_message_log", &s.Debug.EnableAdaDebugRawMessageLog},
+			{"enable_ada_debug_raw_outbound_message_log", &s.Debug.EnableAdaDebugRawOutboundMessageLog},
+			{"ignore_self_message", &s.Debug.IgnoreSelfMessage},
+		} {
+			if err := parseSettingBoolField(debug, "debug", item.key, item.dst); err != nil {
+				return Settings{}, err
+			}
+		}
 	}
 	if mute := asMap(migrated["mute"]); mute != nil {
-		s.Mute.AdminUsers = asStringSlice(mute["admin_users"])
-		s.Mute.AllowedGroups = asStringSlice(mute["allowed_groups"])
-		s.Mute.MinDuration = asInt(mute["min_duration"], 60)
-		s.Mute.MaxDuration = asInt(mute["max_duration"], 2592000)
+		if rawAdmins, exists := mute["admin_users"]; exists {
+			admins, err := parseSettingStringList(rawAdmins)
+			if err != nil {
+				return Settings{}, fmt.Errorf("mute.admin_users: %w", err)
+			}
+			s.Mute.AdminUsers = admins
+		}
+		if rawGroups, exists := mute["allowed_groups"]; exists {
+			groups, err := parseSettingStringList(rawGroups)
+			if err != nil {
+				return Settings{}, fmt.Errorf("mute.allowed_groups: %w", err)
+			}
+			s.Mute.AllowedGroups = groups
+		}
+		if err := parseSettingIntField(mute, "mute", "min_duration", 1, 0, false, &s.Mute.MinDuration); err != nil {
+			return Settings{}, err
+		}
+		if err := parseSettingIntField(mute, "mute", "max_duration", 1, 0, false, &s.Mute.MaxDuration); err != nil {
+			return Settings{}, err
+		}
 	}
 	if s.Plugin.ConfigVersion != SupportedConfigVersion && s.Plugin.ConfigVersion != "" {
 		s.Plugin.ConfigVersion = SupportedConfigVersion
@@ -434,6 +546,277 @@ func (c ClientConfig) BuildWSURL() string {
 		host = host[1 : len(host)-1]
 	}
 	return "ws://" + net.JoinHostPort(host, strconv.Itoa(c.Port))
+}
+
+var strictConfigIntPattern = regexp.MustCompile(`^([+-]?[0-9]+)(?:\.0+)?$`)
+
+func parseSettingBoolField(section map[string]any, sectionName, key string, dst *bool) error {
+	val, exists := section[key]
+	if !exists {
+		return nil
+	}
+	if val == nil {
+		return fmt.Errorf("%s.%s: 字段值不能为空", sectionName, key)
+	}
+	parsed, err := platformio.ParseNativeConfigBool(val)
+	if err != nil {
+		return fmt.Errorf("%s.%s: %w", sectionName, key, err)
+	}
+	*dst = parsed
+	return nil
+}
+
+func parseSettingString(value any) (string, error) {
+	if value == nil {
+		return "", fmt.Errorf("字段值不能为空")
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("必须为字符串")
+	}
+	return strings.TrimSpace(text), nil
+}
+
+func parseSettingStringField(section map[string]any, sectionName, key string, dst *string) error {
+	val, exists := section[key]
+	if !exists {
+		return nil
+	}
+	parsed, err := parseSettingString(val)
+	if err != nil {
+		return fmt.Errorf("%s.%s: %w", sectionName, key, err)
+	}
+	*dst = parsed
+	return nil
+}
+
+func parseSettingEnumField(section map[string]any, sectionName, key string, allowed []string, caseInsensitive bool, dst *string) error {
+	val, exists := section[key]
+	if !exists {
+		return nil
+	}
+	text, err := parseSettingString(val)
+	if err != nil {
+		return fmt.Errorf("%s.%s: %w", sectionName, key, err)
+	}
+	if caseInsensitive {
+		text = strings.ToLower(text)
+	}
+	if !slices.Contains(allowed, text) {
+		return fmt.Errorf("%s.%s: 必须为以下选项之一：%v", sectionName, key, allowed)
+	}
+	*dst = text
+	return nil
+}
+
+func parseSettingIntField(section map[string]any, sectionName, key string, minVal, maxVal int, hasMax bool, dst *int) error {
+	val, exists := section[key]
+	if !exists {
+		return nil
+	}
+	if val == nil {
+		return fmt.Errorf("%s.%s: 字段值不能为空", sectionName, key)
+	}
+	parsed, ok := parseStrictInt(val)
+	if !ok {
+		return fmt.Errorf("%s.%s: 必须为整数", sectionName, key)
+	}
+	if parsed < minVal {
+		return fmt.Errorf("%s.%s: 必须大于或等于 %d", sectionName, key, minVal)
+	}
+	if hasMax && parsed > maxVal {
+		return fmt.Errorf("%s.%s: 必须小于或等于 %d", sectionName, key, maxVal)
+	}
+	*dst = parsed
+	return nil
+}
+
+func parseSettingPositiveFloatField(section map[string]any, sectionName, key string, dst *float64) error {
+	val, exists := section[key]
+	if !exists {
+		return nil
+	}
+	if val == nil {
+		return fmt.Errorf("%s.%s: 字段值不能为空", sectionName, key)
+	}
+	parsed, ok := parseStrictFloat(val)
+	if !ok {
+		return fmt.Errorf("%s.%s: 必须为有效数字", sectionName, key)
+	}
+	if parsed <= 0 {
+		return fmt.Errorf("%s.%s: 必须大于 0", sectionName, key)
+	}
+	*dst = parsed
+	return nil
+}
+
+func parseStrictInt(value any) (int, bool) {
+	switch v := value.(type) {
+	case bool:
+		return 0, false
+	case int:
+		return v, true
+	case int64:
+		return int(v), int64(int(v)) == v
+	case float64:
+		limit := math.Ldexp(1, strconv.IntSize-1)
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < -limit || v >= limit || math.Trunc(v) != v {
+			return 0, false
+		}
+		return int(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n), int64(int(n)) == n
+		}
+		if f, err := v.Float64(); err == nil {
+			return parseStrictInt(f)
+		}
+		return 0, false
+	case string:
+		match := strictConfigIntPattern.FindStringSubmatch(strings.TrimSpace(v))
+		if match == nil {
+			return 0, false
+		}
+		n, err := strconv.Atoi(match[1])
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func parseStrictFloat(value any) (float64, bool) {
+	var n float64
+	switch v := value.(type) {
+	case bool:
+		return 0, false
+	case float64:
+		n = v
+	case float32:
+		n = float64(v)
+	case int:
+		n = float64(v)
+	case int64:
+		n = float64(v)
+	case json.Number:
+		parsed, err := v.Float64()
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	default:
+		return 0, false
+	}
+	return n, !math.IsInf(n, 0) && !math.IsNaN(n)
+}
+
+func parseSettingBanUserIDs(value any) ([]string, error) {
+	if value == nil {
+		return nil, fmt.Errorf("字段值不能为空")
+	}
+	var items []any
+	switch typed := value.(type) {
+	case []string:
+		items = make([]any, len(typed))
+		for i, v := range typed {
+			items[i] = v
+		}
+	case []any:
+		items = typed
+	default:
+		return nil, fmt.Errorf("必须是 QQ 号列表")
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		id, ok := parsePositiveQQID(item)
+		if !ok {
+			return nil, fmt.Errorf("中的 QQ 号必须是正整数")
+		}
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func parsePositiveQQID(value any) (string, bool) {
+	switch v := value.(type) {
+	case int:
+		if v <= 0 {
+			return "", false
+		}
+		return strconv.Itoa(v), true
+	case int64:
+		if v <= 0 {
+			return "", false
+		}
+		return strconv.FormatInt(v, 10), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return strconv.FormatInt(n, 10), true
+		}
+		return "", false
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v >= math.Ldexp(1, 63) {
+			return "", false
+		}
+		return strconv.FormatInt(int64(v), 10), true
+	case string:
+		text := strings.TrimSpace(v)
+		if text == "" {
+			return "", false
+		}
+		for i := 0; i < len(text); i++ {
+			if text[i] < '0' || text[i] > '9' {
+				return "", false
+			}
+		}
+		n, err := strconv.ParseUint(text, 10, 64)
+		if err != nil || n == 0 {
+			return "", false
+		}
+		return strconv.FormatUint(n, 10), true
+	default:
+		return "", false
+	}
+}
+
+func parseSettingStringList(value any) ([]string, error) {
+	if value == nil {
+		return nil, fmt.Errorf("字段值不能为空")
+	}
+	var out []string
+	switch typed := value.(type) {
+	case []string:
+		out = make([]string, 0, len(typed))
+		for _, item := range typed {
+			text := strings.TrimSpace(item)
+			if text != "" && !slices.Contains(out, text) {
+				out = append(out, text)
+			}
+		}
+		return out, nil
+	case []any:
+		out = make([]string, 0, len(typed))
+		for i, item := range typed {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("第 %d 项必须为字符串", i+1)
+			}
+			text := strings.TrimSpace(s)
+			if text != "" && !slices.Contains(out, text) {
+				out = append(out, text)
+			}
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("必须为列表")
+	}
 }
 
 func normalizeClientType(value string) string {

@@ -186,3 +186,43 @@ func TestPrivateImageRecoversBytesThroughGetImage(t *testing.T) {
 		t.Fatal("private image did not reach the host")
 	}
 }
+
+func TestReadInboundImageLoopbackRedirectBypassProxyAndExceeds64MiB(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+	const totalSize = 65<<20 + 256
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/big.png", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/fail" {
+			w.WriteHeader(http.StatusPartialContent)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 1<<20)
+		copy(chunk, "\x89PNG\r\n\x1a\n")
+		for remaining := totalSize; remaining > 0; {
+			n := min(remaining, len(chunk))
+			if _, err := w.Write(chunk[:n]); err != nil {
+				return
+			}
+			remaining -= n
+		}
+	}))
+	defer server.Close()
+
+	got := readInboundImage(t.Context(), server.URL+"/redirect")
+	if len(got) != totalSize {
+		t.Fatalf("readInboundImage length = %d, want %d", len(got), totalSize)
+	}
+	if non200 := readInboundMedia(t.Context(), server.URL+"/fail"); non200 != nil {
+		t.Fatalf("expected non-200 status to return nil, got %d bytes", len(non200))
+	}
+	if dirBytes := readInboundMedia(t.Context(), t.TempDir()); dirBytes != nil {
+		t.Fatalf("expected directory path to return nil, got %d bytes", len(dirBytes))
+	}
+}

@@ -13,7 +13,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"MaiGo/internal/common/utils"
+	"MaiGo/internal/platform_io"
 )
 
 func (r *Router) resolveInboundImages(ctx context.Context, message map[string]any) {
@@ -94,15 +94,27 @@ func readInboundMedia(ctx context.Context, ref string) []byte {
 		data, _ := base64.StdEncoding.DecodeString(encoded)
 		return data
 	}
-	var source io.ReadCloser
+	var (
+		source   io.ReadCloser
+		sizeHint int64
+	)
 	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
 		downloadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		response, err := utils.OpenPublicHTTP(downloadCtx, ref)
+		request, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, ref, nil)
 		if err != nil {
 			return nil
 		}
+		response, err := platformio.AdapterMediaHTTPClient(15*time.Second).Do(request)
+		if err != nil {
+			return nil
+		}
+		if response.StatusCode != http.StatusOK {
+			_ = response.Body.Close()
+			return nil
+		}
 		source = response.Body
+		sizeHint = response.ContentLength
 	} else {
 		ref = strings.TrimPrefix(ref, "file://")
 		info, err := os.Stat(ref)
@@ -114,11 +126,11 @@ func readInboundMedia(ctx context.Context, ref string) []byte {
 			return nil
 		}
 		source = file
+		sizeHint = info.Size()
 	}
 	defer source.Close()
-	const mediaLimit = 64 << 20
-	data, err := io.ReadAll(io.LimitReader(source, mediaLimit+1))
-	if err != nil || len(data) > mediaLimit {
+	data, err := platformio.ReadMediaStream(source, sizeHint)
+	if err != nil {
 		return nil
 	}
 	return data

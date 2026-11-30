@@ -62,7 +62,7 @@ func ConfigSchemaMap() map[string]any {
 			Label: "服务地址", Description: "正向 WebSocket 服务地址。", Order: 1,
 		}),
 		"port": platformio.NativeSchemaField("port", "integer", client["port"], platformio.NativeFieldOpts{
-			Label: "端口", Description: "正向 WebSocket 端口。", Order: 2,
+			Label: "端口", Description: "正向 WebSocket 端口。", Min: 1, Max: 65535, Order: 2,
 		}),
 		"token": platformio.NativeSchemaField("token", "string", client["token"], platformio.NativeFieldOpts{
 			Label: "访问令牌", Description: "访问令牌；可留空。", InputType: "password", Placeholder: "可留空", Order: 3,
@@ -137,10 +137,10 @@ func ConfigSchemaMap() map[string]any {
 			Label: "禁言群白名单", ItemType: "string", Order: 1,
 		}),
 		"min_duration": platformio.NativeSchemaField("min_duration", "integer", mute["min_duration"], platformio.NativeFieldOpts{
-			Label: "最短时长（秒）", Order: 2,
+			Label: "最短时长（秒）", Min: 1, Order: 2,
 		}),
 		"max_duration": platformio.NativeSchemaField("max_duration", "integer", mute["max_duration"], platformio.NativeFieldOpts{
-			Label: "最长时长（秒）", Order: 3,
+			Label: "最长时长（秒）", Min: 1, Order: 3,
 		}),
 	}
 
