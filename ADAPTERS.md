@@ -98,7 +98,7 @@ flowchart TB
 ### 3.2 汇聚驱动、插件网关驱动与内部聊天通道
 
 - **`legacy.maimmsg`（`maim_bridge.Adapter`）**：在主配置文件启用 `maim_message` WS 服务时注册，设置 `allow_any_platform = true`。不绑定固定 `platform`，支持通过 `RouteHub` 按 `(platform, account_id, scope)` 精确投递，精确连接不存在时回退至平台级广播；入站经 `maim_bridge.InboundFromMessageBase` 进入 `Manager.RouteInbound`。
-- **`PluginPlatformDriver`（`gateway:<plugin_id>:<gateway_name>`）**：供插件通过 `MESSAGE_GATEWAY` 组件接入新平台。网关声明就绪后由 `Host.UpdateMessageGatewayStateContext` 注册驱动并绑定路由，出站通过 `Host.InvokeMessageGateway` 调用插件组件，入站通过 `Host.RouteMessage` 注入 `hostports.Gateway`。注意：当前 `go_native` / `python_static` 子进程通道（`host/go_plugins.go`）仅放行 `cap.call`，`host.route_message` 与 `host.update_message_gateway_state` RPC 入口当前实现在 `host/rpc_dispatch.go`，尚未在 `openGoPlugin` 回调中转发。
+- **`PluginPlatformDriver`（`gateway:<plugin_id>:<gateway_name>`）**：供插件通过 `MESSAGE_GATEWAY` 组件接入新平台。网关声明就绪后由 `Host.UpdateMessageGatewayStateContext` 注册驱动并绑定路由，出站通过 `Host.InvokeMessageGateway` 调用插件组件，入站通过 `Host.RouteMessage` 注入 `hostports.Gateway`。`go_native` 子进程通道（`host/go_plugins.go`）在生命周期与组件调用中放行 `cap.call`、`host.route_message` 与 `host.update_message_gateway_state`，插件可通过 `sdk.Context.RouteMessage` / `sdk.Context.UpdateMessageGatewayState` 直接接入。
 - **`LegacyPlatformDriver`（`legacy.send.<platform>`）**：`Manager.Start` / `EnsureSendPipelineReady` 调用 `SyncLegacySendDrivers` 自动为 `webui`、`internal` 等平台补齐广播兜底驱动。其中 `internal` 平台（桌面宠物与网页主人私聊共享的 `internal / owner` 会话，见 [docs/desktop-pet.md](docs/desktop-pet.md)）在 `SendService.Send` 中直接走 `WebChatBroadcast` 广播，不经过外部平台驱动。
 
 ---
@@ -170,7 +170,7 @@ flowchart TB
 ### 5.2 新增平台驱动的两种接入方式
 
 1. **通过 `MESSAGE_GATEWAY` 组件协议扩展新平台**
-   - `internal/platform_io/plugin_gateway_broker.go` 与 `internal/plugin_runtime/host/host_gateway_driver.go` 已提供完整的 `PluginPlatformDriver` 驱动注册与收发路由机制（开发规范见 [PLUGINS.md](./PLUGINS.md)）；若由 `go_native` / `python_static` 子进程插件承载，需先在 `host/go_plugins.go` 的宿主回调中放行 `host.update_message_gateway_state` 与 `host.route_message`。
+   - `internal/platform_io/plugin_gateway_broker.go` 与 `internal/plugin_runtime/host/host_gateway_driver.go` 已提供完整的 `PluginPlatformDriver` 驱动注册与收发路由机制（开发规范见 [PLUGINS.md](./PLUGINS.md)）；`go_native` 子进程插件可直接通过 `sdk.Context.UpdateMessageGatewayState` 与 `sdk.Context.RouteMessage` 宿主回调接入。
 2. **新增进程内原生 Go 驱动（用于高频或深耦合核心平台）**
    - 在 `internal/platform_io/drivers/<driver>/` 实现 `platformio.Adapter` 接口（可嵌入 `platformio.BaseAdapter`），使用 `platformio.BuildNativeAdapterDescriptor` 构造 `Kind = DriverKindPlugin` 且 `Metadata["plugin_type"] = "adapter"` 的描述符。
    - 在 `internal/plugin_runtime/native_adapter_register.go` 登记 `NativeRegistration`，并在 `internal/plugin_runtime/host/` 添加 `KnownNativeAdapterIDs`、配置校验与 `StartNativeRuntimeIfEnabled` 分支。

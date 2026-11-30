@@ -128,10 +128,6 @@ func (h *Host) DesktopPetButtons(ctx context.Context, pluginID, buttonID string)
 		return protocol.DesktopPetButtonSnapshot{}, fmt.Errorf("未声明的桌宠按钮")
 	}
 
-	server := h.rpcServerForGroup(rec.RunnerGroup)
-	if server == nil {
-		return protocol.DesktopPetButtonSnapshot{}, fmt.Errorf("Runner 未连接")
-	}
 	timeoutMS := int64(defaultDesktopPetButtonStatesTimeoutMS)
 	payload := map[string]any{"button_id": nil}
 	if buttonID != "" {
@@ -139,7 +135,7 @@ func (h *Host) DesktopPetButtons(ctx context.Context, pluginID, buttonID string)
 		payload["button_id"] = buttonID
 	}
 
-	resp, err := server.SendRequest(ctx, protocol.MethodPluginDesktopPetButtons, pluginID, payload, timeoutMS)
+	resp, err := h.sendPluginRequest(ctx, protocol.MethodPluginDesktopPetButtons, pluginID, payload, timeoutMS)
 	if err != nil {
 		return protocol.DesktopPetButtonSnapshot{}, fmt.Errorf("桌宠按钮请求失败: %w", err)
 	}

@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-
-	"MaiGo/internal/plugin_runtime/translate"
 )
 
 type Manifest struct {
@@ -51,8 +49,8 @@ type Prepared struct {
 type Mode string
 
 const (
-	ModeNative Mode = "go_native"
-	ModeStatic Mode = "python_static"
+	ModeNative       Mode = "go_native"
+	ModePythonBridge Mode = "python_bridge"
 )
 
 func executableName() string {
@@ -77,7 +75,7 @@ func PackageMode(dir string) Mode {
 		return ModeNative
 	}
 	if info, err := os.Lstat(filepath.Join(dir, "plugin.py")); err == nil && info.Mode().IsRegular() {
-		return ModeStatic
+		return ModePythonBridge
 	}
 	return ""
 }
@@ -125,30 +123,18 @@ func Prepare(ctx context.Context, dir, cache string) (Prepared, error) {
 	if err != nil {
 		return Prepared{}, err
 	}
-	for _, dependency := range manifest.Dependencies {
-		if dependency.Type == "python_package" {
-			return Prepared{}, &translate.Diagnostic{File: "_manifest.json", Line: 1, Column: 1,
-				Reason: fmt.Sprintf("没有等价 Go 实现的 Python 包依赖 %s %s", dependency.Name, dependency.Version)}
-		}
+	switch PackageMode(dir) {
+	case ModePythonBridge:
+		return Prepared{}, fmt.Errorf("插件 %s 是 Python 源码插件，需由 python_bridge 运行时加载", manifest.ID)
+	case ModeNative:
+	default:
+		return Prepared{}, errors.New("插件目录缺少当前平台的 Go 产物或 plugin.py")
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return Prepared{}, err
 	}
 	defer root.Close()
-	if PackageMode(dir) == ModeStatic {
-		compiled, err := translate.Build(ctx, root.FS(), filepath.Join(cache, "static"), translate.Manifest{
-			ID: manifest.ID, Version: manifest.Version, Name: manifest.Name, Description: manifest.Description,
-			Author: manifest.Author.Name, Capabilities: manifest.Capabilities,
-		})
-		if err != nil {
-			return Prepared{}, err
-		}
-		if err := validateBinary(compiled.Path); err != nil {
-			return Prepared{}, err
-		}
-		return Prepared{Manifest: manifest, Source: dir, Executable: compiled.Path, Digest: compiled.Digest, Mode: ModeStatic}, nil
-	}
 	return prepareNative(ctx, root, dir, cache, manifest)
 }
 

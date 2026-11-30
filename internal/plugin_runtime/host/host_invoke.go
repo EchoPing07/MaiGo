@@ -72,6 +72,9 @@ func (h *Host) sendPluginRequest(ctx context.Context, method, pluginID string, p
 	if h.goPluginInstance(id) != nil {
 		return h.invokeGoPlugin(ctx, method, id, payload, timeoutMS)
 	}
+	if backend := h.pluginBackendFor(id); backend != nil {
+		return backend.SendRequest(ctx, method, id, payload, timeoutMS)
+	}
 	rpc := h.activeRPCServer()
 	if rpc == nil {
 		return protocol.Envelope{}, fmt.Errorf("插件 %s 运行时未连接", id)

@@ -20,6 +20,7 @@ import (
 
 	"MaiGo/internal/config/maibot"
 	pluginruntime "MaiGo/internal/plugin_runtime"
+	"MaiGo/internal/plugin_runtime/artifact"
 	"MaiGo/internal/plugin_runtime/host"
 	"MaiGo/internal/plugin_runtime/hostports"
 	htmlrender "MaiGo/internal/services/html_render"
@@ -239,17 +240,17 @@ func TestHTMLRenderPluginCapability(t *testing.T) {
 	})
 	pluginHost.StartGoPlugins(t.Context())
 	if pluginHost.LoadedPluginVersions()["test.render-probe"] != "1.0.0" {
-		t.Fatalf("static render probe did not load: %v", pluginHost.PluginLoadFailureReasons())
+		t.Fatalf("native render probe did not load: %v", pluginHost.PluginLoadFailureReasons())
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	response, err := pluginHost.InvokeAPI(ctx, "test.render-probe", "render_probe", map[string]any{"html": html}, 8000)
 	if err != nil || response.Error != nil {
-		t.Fatalf("static plugin render: %+v, %v", response, err)
+		t.Fatalf("native plugin render: %+v, %v", response, err)
 	}
 	pluginPicture, ok := response.Payload["result"].(map[string]any)
 	if !ok {
-		t.Fatalf("unexpected static plugin render response: %+v", response.Payload)
+		t.Fatalf("unexpected native plugin render response: %+v", response.Payload)
 	}
 	checkRenderedPicture(t, pluginPicture)
 }
@@ -284,28 +285,53 @@ func writeRenderProbePlugin(t *testing.T, dir string) {
 		"sdk": {"min_version":"2.20.0","max_version":"2.99.99"}, "capabilities":["render.html2png"],
 		"i18n": {"default_locale":"zh-CN","supported_locales":["zh-CN"]}
 	}`
-	source := `from maibot_sdk import API, MaiBotPlugin
-
-class RenderProbe(MaiBotPlugin):
-    async def on_load(self):
-        pass
-
-    async def on_unload(self):
-        pass
-
-    async def on_config_update(self, scope, config_data, version):
-        pass
-
-    @API(name="render_probe", description="Render a card")
-    async def render_probe(self, html: str):
-        return await self.ctx.render.html2png(html=html, selector="#card", device_scale_factor=2)
-
-def create_plugin() -> RenderProbe:
-    return RenderProbe()
-`
-	for name, content := range map[string]string{"_manifest.json": manifest, "plugin.py": source} {
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod := fmt.Sprintf("module render.probe.fixture\n\ngo 1.26.5\n\nrequire MaiGo v0.0.0\nreplace MaiGo => %q\n", filepath.ToSlash(root))
+	for name, content := range map[string]string{"_manifest.json": manifest, "go.mod": goMod, "main.go": renderProbeFixture} {
 		if err := os.WriteFile(filepath.Join(plugin, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	executable := artifact.NativeEntrypoint(plugin)
+	if err := os.MkdirAll(filepath.Dir(executable), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runNativePluginCommand(t, plugin, "go", "build", "-o", executable, ".")
 }
+
+const renderProbeFixture = `package main
+
+import "MaiGo/plugins/sdk"
+
+func main() {
+	err := sdk.Serve(sdk.Plugin{
+		Metadata: sdk.Metadata{
+			ID: "test.render-probe", Version: "1.0.0",
+			Components: []sdk.Component{{
+				Type: "API", Name: "render_probe",
+				Invoke: func(ctx *sdk.Context, args map[string]any) (any, error) {
+					html, _ := args["html"].(string)
+					value, err := ctx.Call("render.html2png", map[string]any{
+						"html": html, "selector": "#card", "device_scale_factor": 2,
+					})
+					if err != nil {
+						return nil, err
+					}
+					if payload, ok := value.(map[string]any); ok {
+						if result, exists := payload["result"]; exists {
+							return result, nil
+						}
+					}
+					return value, nil
+				},
+			}},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+`

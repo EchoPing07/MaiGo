@@ -14,15 +14,24 @@ import (
 const ContractVersion = "2.23.0"
 
 type Metadata struct {
-	WireVersion   int            `json:"wire_version"`
-	ID            string         `json:"plugin_id"`
-	Version       string         `json:"plugin_version"`
-	Components    []Component    `json:"components"`
-	DefaultConfig map[string]any `json:"default_config,omitempty"`
-	ConfigSchema  map[string]any `json:"config_schema,omitempty"`
-	ConfigScopes  []string       `json:"config_reload_subscriptions,omitempty"`
-	WebUI         map[string]any `json:"webui,omitempty"`
-	LLMProviders  []LLMProvider  `json:"llm_providers,omitempty"`
+	WireVersion       int                `json:"wire_version"`
+	ID                string             `json:"plugin_id"`
+	Version           string             `json:"plugin_version"`
+	Components        []Component        `json:"components"`
+	DefaultConfig     map[string]any     `json:"default_config,omitempty"`
+	ConfigSchema      map[string]any     `json:"config_schema,omitempty"`
+	ConfigScopes      []string           `json:"config_reload_subscriptions,omitempty"`
+	WebUI             map[string]any     `json:"webui,omitempty"`
+	LLMProviders      []LLMProvider      `json:"llm_providers,omitempty"`
+	DesktopPetButtons []DesktopPetButton `json:"desktop_pet_buttons,omitempty"`
+}
+
+// DesktopPetButton 桌宠扩展菜单中的按钮声明，对齐 SDK 2.21 的 DesktopPetButton。
+type DesktopPetButton struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Icon  string `json:"icon"`
+	Order int    `json:"order"`
 }
 
 type Component struct {
@@ -61,6 +70,10 @@ type Plugin struct {
 	ValidateConfig func(map[string]any) (map[string]any, error)
 	ConfigWidgets  func(*Context, string) (map[string]any, error)
 	WebUIDocuments func(*Context) ([]WebUIDocument, error)
+	// DesktopPetButtonStates 返回当前按钮状态；点击后 Host 会再次调用它读回最新状态。
+	DesktopPetButtonStates func(*Context) (map[string]any, error)
+	// OnDesktopPetButtonClick 接收按钮点击，buttonID 为被点击的按钮。
+	OnDesktopPetButtonClick func(*Context, string) error
 }
 
 type Context struct {
@@ -79,6 +92,36 @@ func (c *Context) Call(capability string, args map[string]any) (any, error) {
 		return nil, err
 	}
 	return result["result"], nil
+}
+
+// RouteMessageOptions 入站消息路由的附带字段，对齐上游 RouteMessagePayload。
+type RouteMessageOptions struct {
+	GatewayName       string         `json:"gateway_name,omitempty"`
+	RouteMetadata     map[string]any `json:"route_metadata,omitempty"`
+	ExternalMessageID string         `json:"external_message_id,omitempty"`
+	DedupeKey         string         `json:"dedupe_key,omitempty"`
+}
+
+// RouteMessage 把消息网关的入站消息交给宿主主链；accepted 为 false 表示被拒绝或重复。
+func (c *Context) RouteMessage(message map[string]any, opts RouteMessageOptions) (bool, map[string]any, error) {
+	result, err := c.callHost(c, "host.route_message", map[string]any{
+		"gateway_name":        opts.GatewayName,
+		"message":             message,
+		"route_metadata":      opts.RouteMetadata,
+		"external_message_id": opts.ExternalMessageID,
+		"dedupe_key":          opts.DedupeKey,
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	accepted, _ := result["accepted"].(bool)
+	routeKey, _ := result["route_key"].(map[string]any)
+	return accepted, routeKey, nil
+}
+
+// UpdateMessageGatewayState 上报消息网关运行时连接状态，返回宿主记录的连接信息。
+func (c *Context) UpdateMessageGatewayState(payload map[string]any) (map[string]any, error) {
+	return c.callHost(c, "host.update_message_gateway_state", payload)
 }
 
 // Serve exposes one plugin to its host over the process's standard input and output.
@@ -177,6 +220,8 @@ func (w *worker) dispatch(ctx context.Context, method string, args map[string]an
 		return map[string]any{"documents": documents}, nil
 	case "plugin.invoke_llm_provider":
 		return w.invokeProvider(ctx, args)
+	case "plugin.desktop_pet_buttons":
+		return w.desktopPetButtons(ctx, args)
 	default:
 		return w.invoke(ctx, method, args)
 	}
@@ -330,6 +375,33 @@ func (w *worker) invoke(ctx context.Context, method string, payload map[string]a
 		return map[string]any{"success": true, "continue_processing": true, "custom_result": result}, nil
 	}
 	return map[string]any{"success": true, "result": result}, nil
+}
+
+func (w *worker) desktopPetButtons(ctx context.Context, args map[string]any) (map[string]any, error) {
+	buttonID, _ := args["button_id"].(string)
+	c := w.context(ctx)
+	if buttonID != "" {
+		if w.plugin.OnDesktopPetButtonClick == nil {
+			return nil, fmt.Errorf("插件未实现桌宠按钮点击 %s", buttonID)
+		}
+		if err := w.plugin.OnDesktopPetButtonClick(c, buttonID); err != nil {
+			return nil, err
+		}
+	}
+	if w.plugin.DesktopPetButtonStates == nil {
+		if len(w.plugin.DesktopPetButtons) == 0 {
+			return map[string]any{"buttons": []DesktopPetButton{}, "states": map[string]any{}}, nil
+		}
+		return nil, fmt.Errorf("插件声明了桌宠按钮但未实现状态回调")
+	}
+	states, err := w.plugin.DesktopPetButtonStates(c)
+	if err != nil {
+		return nil, err
+	}
+	if states == nil {
+		states = map[string]any{}
+	}
+	return map[string]any{"buttons": w.plugin.DesktopPetButtons, "states": states}, nil
 }
 
 func (w *worker) invokeProvider(ctx context.Context, payload map[string]any) (map[string]any, error) {

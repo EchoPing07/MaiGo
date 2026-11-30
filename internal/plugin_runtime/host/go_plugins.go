@@ -246,21 +246,50 @@ func (h *Host) openGoPlugin(ctx context.Context, source string, dependencies boo
 	auth.RegisterPlugin(prepared.ID, prepared.Capabilities)
 	p := &goPlugin{prepared: prepared}
 	handler := func(ctx context.Context, method string, payload map[string]any) (map[string]any, error) {
-		if method != "cap.call" {
-			return nil, fmt.Errorf("未知的宿主调用 %s", method)
-		}
 		if !p.calls.Load() {
 			return nil, errors.New("插件能力只能在生命周期或组件调用中使用")
 		}
-		capability := payloadText(payload, "capability")
-		if ok, reason := auth.Check(prepared.ID, capability); !ok {
-			return nil, errors.New(reason)
+		switch method {
+		case protocol.MethodCapCall:
+			capability := payloadText(payload, "capability")
+			if ok, reason := auth.Check(prepared.ID, capability); !ok {
+				return nil, errors.New(reason)
+			}
+			value, err := h.InvokeCapability(ctx, prepared.ID, capability, payloadMap(payload, "args"))
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"result": value}, nil
+		case protocol.MethodHostRouteMessage:
+			request := protocol.RouteMessagePayload{
+				GatewayName:       payloadText(payload, "gateway_name"),
+				Message:           payloadMap(payload, "message"),
+				RouteMetadata:     payloadMap(payload, "route_metadata"),
+				ExternalMessageID: payloadText(payload, "external_message_id"),
+				DedupeKey:         payloadText(payload, "dedupe_key"),
+			}
+			accepted, routeKey, err := h.RouteMessage(ctx, prepared.ID, request)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"accepted": accepted, "route_key": routeKey}, nil
+		case protocol.MethodHostUpdateMessageGatewayState:
+			request := protocol.MessageGatewayStateUpdatePayload{
+				GatewayName: payloadText(payload, "gateway_name"),
+				Ready:       payloadBool(payload, "ready", false),
+				Platform:    payloadText(payload, "platform"),
+				AccountID:   payloadText(payload, "account_id"),
+				Scope:       payloadText(payload, "scope"),
+				Metadata:    payloadMap(payload, "metadata"),
+			}
+			state, routeKey, err := h.UpdateMessageGatewayStateContext(ctx, prepared.ID, request)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"accepted": true, "ready": state.Ready, "route_key": routeKey}, nil
+		default:
+			return nil, fmt.Errorf("未知的宿主调用 %s", method)
 		}
-		value, err := h.InvokeCapability(ctx, prepared.ID, capability, payloadMap(payload, "args"))
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"result": value}, nil
 	}
 	process, err := artifact.Open(ctx, prepared, handler)
 	if err != nil {
@@ -288,6 +317,17 @@ func (h *Host) describeGoPlugin(p *goPlugin) error {
 			Name: component.Name, ComponentType: component.Type, PluginID: m.ID,
 			Metadata: component.Metadata, ChatScope: component.ChatScope, Platforms: component.Platforms, AllowedSession: component.AllowedSession,
 		})
+	}
+	if len(meta.DesktopPetButtons) > 0 {
+		buttons := make([]protocol.DesktopPetButton, 0, len(meta.DesktopPetButtons))
+		for _, button := range meta.DesktopPetButtons {
+			buttons = append(buttons, protocol.DesktopPetButton{ID: button.ID, Label: button.Label, Icon: button.Icon, Order: button.Order})
+		}
+		normalized, err := NormalizeDesktopPetButtons(buttons, "")
+		if err != nil {
+			return err
+		}
+		p.record.DesktopPetButtons = normalized
 	}
 	for _, provider := range meta.LLMProviders {
 		p.record.LLMProviders = append(p.record.LLMProviders, protocol.LLMProviderDeclaration{
@@ -337,9 +377,6 @@ func (h *Host) PrepareGoPlugin(ctx context.Context, source string) error {
 	if snapshot.ConfigError != "" {
 		return errors.New(snapshot.ConfigError)
 	}
-	if plugin.prepared.Mode == artifact.ModeStatic {
-		return writeInitialPluginConfig(ResolvePluginConfigPath(source), snapshot.NormalizedConfig)
-	}
 	return nil
 }
 
@@ -383,12 +420,6 @@ func (h *Host) applyGoPlugin(ctx context.Context, id string, reload bool) (strin
 			err = errors.New(snapshot.ConfigError)
 		}
 		return "config_error", err
-	}
-	if candidate.prepared.Mode == artifact.ModeStatic {
-		if err := writeInitialPluginConfig(ResolvePluginConfigPath(source), snapshot.NormalizedConfig); err != nil {
-			candidate.process.Close()
-			return "config_error", err
-		}
 	}
 	if !snapshot.Enabled {
 		candidate.process.Close()
@@ -580,13 +611,6 @@ func (h *Host) invokeGoPlugin(ctx context.Context, method, id string, args map[s
 	if err != nil {
 		if ctx.Err() != nil {
 			return protocol.Envelope{}, ctx.Err()
-		}
-		if p.prepared.Mode == artifact.ModeStatic {
-			switch method {
-			case "plugin.invoke_command", "plugin.invoke_tool", "plugin.invoke_action", methodPluginInvokeAPI,
-				methodPluginInvokeReplyExtension, methodPluginInvokeMessageGateway:
-				return request.MakeResponse(map[string]any{"success": false, "result": err.Error()}, nil), nil
-			}
 		}
 		return request.MakeErrorResponse(string(protocol.ErrorCodeCapabilityFailed), err.Error(), nil), nil
 	}

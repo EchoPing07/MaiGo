@@ -53,6 +53,8 @@ type Host struct {
 	nativeMessageLookup func(context.Context, string, string) (*database.MessageLog, error)
 	plugins             map[string]PluginRecord
 	goPlugins           goPluginRuntime
+	pluginBackendsMu    sync.RWMutex
+	pluginBackends      []PluginBackend
 	pluginRevision      map[string]uint64
 	runners             map[RunnerGroup]*RunnerState
 	hooks               *hooks.Registry
