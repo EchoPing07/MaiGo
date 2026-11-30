@@ -25,7 +25,6 @@ import (
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/onebot"
 	"MaiGo/internal/plugin_runtime"
-	"MaiGo/internal/runtime/execution/policy"
 
 	"github.com/jellydator/ttlcache/v3"
 	"go.uber.org/zap"
@@ -51,7 +50,6 @@ type Agent struct {
 	llmRouter      *llm.Router
 	instanceMu     sync.RWMutex
 	instanceHolder *maibotcfg.InstanceHolder
-	policies       *policy.Registry
 	arrivalSeq     sync.Map
 	sessions       *sessionStore
 	chatSessions   *chatsession.Manager
@@ -117,7 +115,7 @@ type pendingThink struct {
 }
 
 // New 创建稳定 Agent；模型/MCP 在 generation 中延迟构建
-func New(mem *memory.Manager, models *modelprofiles.Store, mcpServers *mcp.Store, policies *policy.Registry) (*Agent, error) {
+func New(mem *memory.Manager, models *modelprofiles.Store, mcpServers *mcp.Store) (*Agent, error) {
 	if mem == nil {
 		return nil, fmt.Errorf("记忆系统未就绪")
 	}
@@ -132,7 +130,6 @@ func New(mem *memory.Manager, models *modelprofiles.Store, mcpServers *mcp.Store
 		modelStore:           models,
 		mcpStore:             mcpServers,
 		llmRouter:            llm.NewRouter(models, nil),
-		policies:             policies,
 		sessions:             newSessionStore(mem),
 		chatSessions:         chatsession.NewManager(mem.GetDB()),
 		gates:                newGateStore(),

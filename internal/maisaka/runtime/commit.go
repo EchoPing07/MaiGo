@@ -6,14 +6,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	messagereceive "MaiGo/internal/chat/message_receive"
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/common/media"
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/runtime/execution/policy"
 	"MaiGo/internal/services"
 
 	"MaiGo/internal/platform_io"
@@ -48,41 +46,15 @@ type arrivalCounter struct {
 	value uint64
 }
 
-func (counter *arrivalCounter) reserve(committer policy.MessageCommitter, kind string, targetID int64, seq *uint64) (func(func()), error) {
+func (a *Agent) recordArrival(kind string, targetID int64, seq *uint64) {
+	entry, _ := a.arrivalSeq.LoadOrStore(recallScopeKey(kind, targetID), &arrivalCounter{})
+	counter := entry.(*arrivalCounter)
 	counter.mu.Lock()
 	defer counter.mu.Unlock()
-	commit, err := committer.Reserve(kind, targetID)
-	if err == nil {
-		if *seq == 0 {
-			*seq = counter.value + 1
-		}
-		counter.value = max(counter.value, *seq)
+	if *seq == 0 {
+		*seq = counter.value + 1
 	}
-	return commit, err
-}
-
-func (a *Agent) reserveCommit(ctx context.Context, kind string, targetID int64, seq *uint64) (context.Context, func(func()), error) {
-	committer, scoped, release, err := a.policies.MessageCommitter.Acquire(ctx)
-	if err != nil {
-		return ctx, nil, err
-	}
-	entry, _ := a.arrivalSeq.LoadOrStore(recallScopeKey(kind, targetID), &arrivalCounter{})
-	commit, err := entry.(*arrivalCounter).reserve(committer, kind, targetID, seq)
-	if err != nil {
-		release()
-		return ctx, nil, err
-	}
-	var finished atomic.Bool
-	return scoped, func(run func()) {
-		if finished.CompareAndSwap(false, true) {
-			commit(func() {
-				defer release()
-				if run != nil {
-					run()
-				}
-			})
-		}
-	}, nil
+	counter.value = max(counter.value, *seq)
 }
 
 func (a *Agent) messageAllowed(ctx context.Context, msg *onebot.ConversationMessage) bool {
@@ -96,7 +68,7 @@ func (a *Agent) messageAllowed(ctx context.Context, msg *onebot.ConversationMess
 	return err == nil && allowed
 }
 
-// persistConversationMessage 在队列消费时锁住会话许可，已成功发送的自身消息必须保留
+// persistConversationMessage 在写入时锁住会话许可，已成功发送的自身消息必须保留。
 func (a *Agent) persistConversationMessage(ctx context.Context, msg *onebot.ConversationMessage, mediaRefs []media.Ref, forwards []messagereceive.ForwardDraft, platform, sessionID string) (*memory.MessageLog, bool, error) {
 	if platform == "" {
 		platform = platformio.PlatformQQ

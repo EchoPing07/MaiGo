@@ -10,4 +10,3 @@
 - **HTML 渲染**：Go 通过 CDP 驱动 Chromium，浏览器内执行上游同版本的 Playwright 选择器。自动下载和复用沿用上游的 Chromium 构建及缓存路径。Alpine 镜像提供系统 Chromium；其他宿主可使用系统浏览器、配置现有调试端点或启用托管下载。
 - **配置文件回写**：Go 的 TOML 编码器不保留原文件注释与列对齐；Python 使用 tomlkit 保留。字段值、校验与事务语义一致。
 - **Dashboard 版本检查**：宿主启动仍解析原版 dashboard 构建目录；Go 不读取 Python 包元数据做前后端版本兼容提示。
-- **榫卯设置页**：`/go` 是 Go 平台专属页面，Python 无对应界面。宿主输出该页面，并把 `/api/webui/go/*` 转发给当前选中的 Bot，使宿主模式下仍可配置执行模式与开关。

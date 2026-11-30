@@ -332,36 +332,14 @@ func (s *unifiedWSSession) processChatMessage(state *chatSessionState, content, 
 	appendInternalChatFiles(msg, attachments.files)
 
 	s.beginTyping(channelKey)
-	run := func(runCtx context.Context) error {
-		defer s.endTyping(channelKey)
-		s.deps.Agent.HandleInternalChatMessage(runCtx, msg)
-		zap.L().Debug("内部聊天消息已投递", zap.String("session", state.clientSessionID))
-		return nil
-	}
-	var submitter func(context.Context, string, func(context.Context) error) error
-	if provider := s.deps.SessionTaskSubmitter; provider != nil {
-		submitter = provider()
-	}
-	if submitter != nil {
-		submitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := submitter(submitCtx, channelKey, run); err != nil {
-			s.endTyping(channelKey)
-			_ = s.sendChatEvent("system", state.clientSessionID, map[string]any{
-				"type":      "system",
-				"content":   "消息未被调度器接收，请稍后重试",
-				"timestamp": chatTimestamp(),
-			})
-			zap.L().Warn("WebUI 聊天消息被原生会话调度拒绝",
-				zap.String("channel", channelKey),
-				zap.Error(err))
-		}
-		return
-	}
-	_ = run(context.Background())
+	defer s.endTyping(channelKey)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.deps.Agent.HandleInternalChatMessage(ctx, msg)
+	zap.L().Debug("内部聊天消息已投递", zap.String("session", state.clientSessionID))
 }
 
-// beginTyping 按频道计数输入状态，多个排队任务只广播一次 true。
+// beginTyping 按频道计数输入状态，首条消息触发输入提示。
 func (s *unifiedWSSession) beginTyping(channelKey string) {
 	if s == nil || s.deps.ChatHub == nil {
 		return

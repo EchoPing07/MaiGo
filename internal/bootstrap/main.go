@@ -66,7 +66,6 @@ import (
 	"MaiGo/internal/maisaka/builtin_tool"
 	"MaiGo/internal/manager/asynctask"
 	"MaiGo/internal/runtime"
-	"MaiGo/internal/runtime/execution"
 	botservices "MaiGo/internal/services"
 	"MaiGo/internal/services/statistics"
 	"MaiGo/internal/web_search"
@@ -974,23 +973,9 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	}
 	cleanupCancel()
 	zap.L().Info("记忆系统已初始化")
-	executionSettings, err := execution.NewController(startup.Context(), config.InstanceRoot())
-	if err != nil {
-		zap.L().Error("执行配置加载失败", zap.Error(err))
-		return 1
-	}
-	startup.AddCleanup("关闭榫卯策略", executionSettings.Policies().Close)
-	executionStatus := executionSettings.Status()
-	if executionStatus.ConfigError != "" {
-		zap.L().Warn("执行配置无法加载，按默认引擎配置启动", zap.String("detail", executionStatus.ConfigError))
-	}
-	zap.L().Info("执行配置已加载",
-		zap.String("execution_mode", string(executionStatus.Effective.Mode)),
-		zap.Bool("native_mode_active", execution.NativeModeActive(executionStatus.Effective, executionStatus.Features)),
-		zap.Int("worker_pool_size", executionStatus.Effective.WorkerPoolSize))
 	if err := startup.RunStage("startup.agent", 5*time.Minute, func(context.Context) error {
 		var initErr error
-		maiAgent, initErr = maisaruntime.New(memoryMgr, modelStore, mcpStore, executionSettings.Policies())
+		maiAgent, initErr = maisaruntime.New(memoryMgr, modelStore, mcpStore)
 		return initErr
 	}); err != nil {
 		zap.L().Error("Agent 创建失败", zap.Error(err))
@@ -1404,7 +1389,6 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		LLMRouter:                maiAgent.LLMRouter(),
 		VoiceResolver:            newChatVoiceResolver(),
 		EnableVoiceTranscription: chatVoiceASREnabled(instHolder),
-		Policies:                 executionSettings.Policies(),
 	})
 	startup.AddCleanup("关闭聊天主链", chatPipeline.Close)
 
@@ -1448,19 +1432,9 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		if msg == nil {
 			return nil
 		}
-		submit := chatPipeline.SessionTaskSubmitter()
-		channelKey := internalchat.ConversationChannelKey(msg)
-		submitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := submit(submitCtx, channelKey, func(runCtx context.Context) error {
-			maiAgent.HandleInternalChatMessage(runCtx, msg)
-			return nil
-		}); err != nil {
-			zap.L().Warn("插件聊天消息被原生会话调度拒绝",
-				zap.String("channel", channelKey),
-				zap.Error(err))
-			return err
-		}
+		maiAgent.HandleInternalChatMessage(ctx, msg)
 		return nil
 	})
 	if botName := maiAgent.BotName(); botName != "" {
@@ -1857,7 +1831,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	desktopPetChat := func(ctx context.Context, text string) (string, error) {
 		return chatRelay.RelayPluginChatMessage(ctx, "builtin.desktop_pet", text, nil)
 	}
-	app := webapp.New(boot, memoryMgr, maiAgent, modelStore, mcpStore, fileService, newsSvc, chatHub, pluginHost, acpAgentService, desktopPetSvc, desktopPetChat, botAccountService, platformIOMgr.PluginAccountOnline, botAccountPairs, platformIOMgr, avatarService, executionSettings)
+	app := webapp.New(boot, memoryMgr, maiAgent, modelStore, mcpStore, fileService, newsSvc, chatHub, pluginHost, acpAgentService, desktopPetSvc, desktopPetChat, botAccountService, platformIOMgr.PluginAccountOnline, botAccountPairs, platformIOMgr, avatarService)
 	if maimMsgServer != nil {
 		var apiHandler http.HandlerFunc
 		if maimMsgCfg.APIEnabled {
@@ -1872,7 +1846,6 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 			return nil
 		})
 	}
-	app.SetSessionTaskSubmitter(chatPipeline.SessionTaskSubmitter())
 	app.SetConfigRuntimeHooks(
 		maiAgent.ReloadBotConfigFromDisk,
 		maiAgent.ReloadModelConfigFromDisk,

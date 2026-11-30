@@ -19,7 +19,6 @@ import (
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/onebot"
 	"MaiGo/internal/prompt"
-	"MaiGo/internal/runtime/execution/policy"
 )
 
 func newParityTestAgent(t *testing.T) (*Agent, *memory.Manager) {
@@ -55,7 +54,6 @@ func newParityTestAgent(t *testing.T) (*Agent, *memory.Manager) {
 		ctx:                ctx,
 		cancel:             cancel,
 		memory:             mem,
-		policies:           policy.NewRegistry(),
 		sessions:           newSessionStore(mem),
 		chatSessions:       chatsession.NewManager(db),
 		gates:              newGateStore(),
@@ -74,8 +72,8 @@ type stubEmojiPlatformAdapter struct {
 	externalID string
 }
 
-func (a *stubEmojiPlatformAdapter) Start(context.Context) error          { return nil }
-func (a *stubEmojiPlatformAdapter) Stop(context.Context) error           { return nil }
+func (a *stubEmojiPlatformAdapter) Start(context.Context) error         { return nil }
+func (a *stubEmojiPlatformAdapter) Stop(context.Context) error          { return nil }
 func (a *stubEmojiPlatformAdapter) OnMessage(platformio.InboundHandler) {}
 func (a *stubEmojiPlatformAdapter) Send(_ context.Context, _ platformio.OutboundMessageEnvelope, _ platformio.RouteKey) (platformio.DeliveryReceipt, error) {
 	return platformio.DeliveryReceipt{

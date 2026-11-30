@@ -20,7 +20,6 @@ import (
 	maisaruntime "MaiGo/internal/maisaka/runtime"
 	mcp "MaiGo/internal/mcp_module"
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/runtime/execution/policy"
 	webuichat "MaiGo/internal/webui/routers/chat"
 
 	"github.com/go-chi/chi/v5"
@@ -108,7 +107,7 @@ func TestChatViewingFrequencyUsesSessionIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent, err := maisaruntime.New(manager, modelprofiles.NewStore(database), mcp.NewStore(database), policy.NewRegistry())
+	agent, err := maisaruntime.New(manager, modelprofiles.NewStore(database), mcp.NewStore(database))
 	if err != nil {
 		t.Fatal(err)
 	}

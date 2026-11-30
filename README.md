@@ -58,44 +58,6 @@ CI 在 push `main` 时构建并通知服务器，服务器从镜像加速源拉�
 
 Platform IO 中的插件网关驱动负责路由与投递，插件宿主管理适配器连接。网关重连只更新路由绑定，禁用、重载和关停时停止连接。
 
-## 榫卯（Sunmao）· Go 平台特调系统
-
-榫卯把 Go 专属优化装配到类型化槽位。上游功能和修复进入基线。插件宿主独立管理 Go 原生插件与 Python 静态转译插件。
-
-- `internal/runtime/execution` — 执行模式与功能开关
-- `internal/runtime/execution/policy` — 插槽与注册表（`Slot[T]` / `Registry`）
-- `config/runtime.toml` — 持久化配置，与 Python 的 `bot_config.toml` 互不影响
-
-每个槽位有两个实现：
-
-| 实现 | 含义 |
-| --- | --- |
-| `compatibility` | 默认，行为与 Python 一致 |
-| `native` | Go 特调实现，仅在 `mode = "native"` 且对应开关打开时装配 |
-
-全局模式控制所有优化是否允许生效；切换模式不会改写任何单项开关。单项开关只替换对应实现；调整工作池大小只重建已启用的会话调度器。原生模式若没有开启任何已接入引擎，仍运行基线实现。
-
-```toml
-# config/runtime.toml
-[execution]
-mode = "compatibility"   # compatibility | native
-worker_pool_size = 0     # 仅原生会话调度器使用，0 表示按 CPU 核心数
-
-[features]
-native_session_scheduler = false  # 已接入
-native_message_committer = false  # 已接入
-```
-
-当前已接入的开关：`native_session_scheduler`（会话并发调度）、`native_message_committer`（入站提交定序）。其余开关在 `FeatureDescriptions()` 中按阶段登记，标记为未接入时 WebUI 只展示规划状态，不允许开启。
-
-在 `/go` 保存或重置后在线生效；宿主模式下只作用于当前选中的 Bot。保存时暂停受影响槽位的新任务，旧任务及其携带同一上下文的后续操作继续运行。已接收任务排空后先原子写入 `runtime.toml`，再一次性发布新快照，最后回收旧实现。设置接口的排空预算为 5 秒；排空超时或写盘失败不会替换运行中的实现，也不会写入本次配置。未受影响的实现不重建，不清空其状态。
-
-入站定序在预处理开始前登记提交位置，预处理失败或被过滤也会归还该位置。待提交队列属于当前目标实现；切换不会重置 Agent 的会话到达序号，也不要求新队列等待旧实现已经消费的序号。
-
-`MAIBOT_EXECUTION_MODE` 在启动时覆盖实际模式，不改写文件，也不替你开启引擎。`GET /api/webui/go/settings` 分别返回 `configured_execution_mode`、`execution_mode` 和各引擎的 `enabled`（配置）/ `active`（实际生效）。手工编辑 `runtime.toml` 后需重启加载；在线保存不会覆盖外部修改过的已知配置字段。
-
-接入新优化时，先实现基线和候选策略，再用 `RegisterSlot[T]` 注册并由装配层通过 `Slot.With`、`Registry.Update` 发布。业务通过 `Slot.Acquire` 获取实现及租约，把返回的上下文传给嵌套操作；异步任务必须到实际执行结束才释放租约，失败或取消也必须释放。只读的多槽位查询用同一份 `Registry.Snapshot`，不要用 `Slot.Get` 获得长期执行引用。不要跨业务回调持锁，也不要在持有租约的操作里发起并等待切换。
-
 ## 贡献
 
 A_Memorix 的 SQLite 事务在 Go 中独占一条池连接。事务内调用其他存储方法时显式传递 `tx.Conn()`，嵌套事务在原连接上使用保存点；普通调用仍从池中取连接。这对应 Python 按线程复用事务连接的行为。

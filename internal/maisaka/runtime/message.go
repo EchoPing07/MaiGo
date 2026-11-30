@@ -32,12 +32,7 @@ func (a *Agent) processConversationMessage(parent context.Context, msg *onebot.C
 	}
 	ctx, cancel := persistenceContextFrom(parent)
 	defer cancel()
-	ctx, finish, err := a.reserveCommit(ctx, msg.ConversationKind, msg.TargetID, &msg.ArrivalSeq)
-	if err != nil {
-		zap.L().Warn("入站提交未接收消息", zap.Error(err))
-		return
-	}
-	defer finish(nil)
+	a.recordArrival(msg.ConversationKind, msg.TargetID, &msg.ArrivalSeq)
 	a.noteConversationPlatform(msg)
 	builtin_tool.NotifyDesktopPetUserMessage(msg.Platform, msg.UserID, msg.GroupKey != "")
 	a.applyConversationRouteIdentity(msg)
@@ -75,14 +70,12 @@ func (a *Agent) processConversationMessage(parent context.Context, msg *onebot.C
 	if a.handleCommand(ctx, msg, mediaRefs, forwards) {
 		return
 	}
-	finish(func() {
-		a.commitConversationMessage(ctx, commitItem{
-			msg: msg, media: mediaRefs, forwards: forwards, sentByAgent: sentByAgent,
-		})
+	a.commitConversationMessage(ctx, commitItem{
+		msg: msg, media: mediaRefs, forwards: forwards, sentByAgent: sentByAgent,
 	})
 }
 
-// onRecall 撤回事件入口：带到达序号进入提交策略，与会话内消息保持顺序
+// onRecall 记录撤回事件的到达序号并更新会话记录。
 func (a *Agent) onRecall(parent context.Context, kind string, targetID, messageID int64, arrivalSeq uint64) {
 	if kind == "" {
 		kind = memory.ConversationKindGroup
@@ -92,21 +85,16 @@ func (a *Agent) onRecall(parent context.Context, kind string, targetID, messageI
 	}
 	ctx, cancel := persistenceContextFrom(parent)
 	defer cancel()
-	ctx, finish, err := a.reserveCommit(ctx, kind, targetID, &arrivalSeq)
-	if err != nil {
-		zap.L().Warn("入站提交未接收撤回事件", zap.Error(err))
-		return
-	}
-	defer finish(nil)
+	a.recordArrival(kind, targetID, &arrivalSeq)
 	if messageID == 0 {
 		return
 	}
 	// 撤回修正已有原文，不受会话拉黑、退群或数据库暂时不可用影响
 	recall := &recallCommit{kind: kind, targetID: targetID, messageID: messageID}
-	finish(func() { a.commitRecall(ctx, recall) })
+	a.commitRecall(ctx, recall)
 }
 
-// onInteractionMessage 只构造戳一戳的展示内容，返回是否有效；缓冲和思考调度由提交策略统一处理
+// onInteractionMessage 构造戳一戳的展示内容。
 func (a *Agent) onInteractionMessage(msg *onebot.ConversationMessage) bool {
 	if msg.UserID <= 0 || len(msg.AtList) == 0 || msg.AtList[0] <= 0 {
 		return false

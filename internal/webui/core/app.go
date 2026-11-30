@@ -22,7 +22,6 @@ import (
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/plugin_market"
 	"MaiGo/internal/plugin_runtime"
-	"MaiGo/internal/runtime/execution"
 	botservices "MaiGo/internal/services"
 	"MaiGo/internal/services/news"
 	"MaiGo/internal/webui/dashboardstatic"
@@ -64,18 +63,14 @@ type App struct {
 	enforceMu             sync.RWMutex
 	enforcePublicOutbound func() bool
 
-	executionSettings    *execution.Controller
-	schedulerMu          sync.RWMutex
-	sessionTaskSubmitter func(context.Context, string, func(context.Context) error) error
-
-	configHooksMu          sync.RWMutex
-	reloadBotConfig        func() error
-	reloadModelConfig      func() error
-	onChatSessionDeleted   func(context.Context, string)
-	onClearChatHistory     func(context.Context, string)
+	configHooksMu        sync.RWMutex
+	reloadBotConfig      func() error
+	reloadModelConfig    func() error
+	onChatSessionDeleted func(context.Context, string)
+	onClearChatHistory   func(context.Context, string)
 }
 
-func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.Agent, models *modelprofiles.Store, mcpServers *mcp.Store, files *filesvc.Service, newsSvc *news.Service, chatHub *internalchat.Hub, pluginHost *pluginruntime.Host, acpAgent webuiapi.AgentControlService, desktopPet webuiapi.DesktopPetControl, desktopPetChat func(context.Context, string) (string, error), botAccounts *botservices.BotAccountService, botOnline func(platform, accountID string) bool, botAccountPairs func(context.Context) ([][2]string, error), platformAdapters webuiapi.PlatformAdapterSource, avatar *platformio.AvatarService, executionSettings *execution.Controller) *App {
+func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.Agent, models *modelprofiles.Store, mcpServers *mcp.Store, files *filesvc.Service, newsSvc *news.Service, chatHub *internalchat.Hub, pluginHost *pluginruntime.Host, acpAgent webuiapi.AgentControlService, desktopPet webuiapi.DesktopPetControl, desktopPetChat func(context.Context, string) (string, error), botAccounts *botservices.BotAccountService, botOnline func(platform, accountID string) bool, botAccountPairs func(context.Context) ([][2]string, error), platformAdapters webuiapi.PlatformAdapterSource, avatar *platformio.AvatarService) *App {
 	instanceDir := config.InstanceRoot()
 	securityConfig, err := loadAntiCrawlerConfig(instanceDir)
 	if err != nil {
@@ -88,27 +83,26 @@ func New(boot config.Bootstrap, memMgr *memory.Manager, maiAgent *maisaruntime.A
 	})
 	authManager.SetSecureCookie(securityConfig.secureCookie)
 	app := &App{
-		boot:              boot,
-		auth:              authManager,
-		antiCrawler:       newAntiCrawlerMiddleware(securityConfig, authManager),
-		memMgr:            memMgr,
-		maiAgent:          maiAgent,
-		modelStore:        models,
-		mcpStore:          mcpServers,
-		files:             files,
-		newsSvc:           newsSvc,
-		chatHub:           chatHub,
-		pluginMarket:      pluginmarket.NewService(),
-		pluginHost:        pluginHost,
-		acpAgent:          acpAgent,
-		desktopPet:        desktopPet,
-		desktopPetChat:    desktopPetChat,
-		botAccounts:       botAccounts,
-		botOnline:         botOnline,
-		botAccountPairs:   botAccountPairs,
-		platformAdapters:  platformAdapters,
-		avatar:            avatar,
-		executionSettings: executionSettings,
+		boot:             boot,
+		auth:             authManager,
+		antiCrawler:      newAntiCrawlerMiddleware(securityConfig, authManager),
+		memMgr:           memMgr,
+		maiAgent:         maiAgent,
+		modelStore:       models,
+		mcpStore:         mcpServers,
+		files:            files,
+		newsSvc:          newsSvc,
+		chatHub:          chatHub,
+		pluginMarket:     pluginmarket.NewService(),
+		pluginHost:       pluginHost,
+		acpAgent:         acpAgent,
+		desktopPet:       desktopPet,
+		desktopPetChat:   desktopPetChat,
+		botAccounts:      botAccounts,
+		botOnline:        botOnline,
+		botAccountPairs:  botAccountPairs,
+		platformAdapters: platformAdapters,
+		avatar:           avatar,
 	}
 	// 对齐 Python webui/app.py 的 TextGZipMiddleware：最外层包装，只压一次性文本响应
 	router := textGZipMiddleware(app.routes())
@@ -137,26 +131,6 @@ func (a *App) SetHostConsole(submit func(context.Context, string) error, complet
 // PluginMarket 暴露插件市场服务，供启动装配注入运行时协调器
 func (a *App) PluginMarket() *pluginmarket.Service {
 	return a.pluginMarket
-}
-
-// SetSessionTaskSubmitter 注入 WebUI 聊天的会话任务入口。
-func (a *App) SetSessionTaskSubmitter(submitter func(context.Context, string, func(context.Context) error) error) {
-	if a == nil {
-		return
-	}
-	a.schedulerMu.Lock()
-	a.sessionTaskSubmitter = submitter
-	a.schedulerMu.Unlock()
-}
-
-func (a *App) sessionTaskSubmitterSnapshot() func(context.Context, string, func(context.Context) error) error {
-	if a == nil {
-		return nil
-	}
-	a.schedulerMu.RLock()
-	submitter := a.sessionTaskSubmitter
-	a.schedulerMu.RUnlock()
-	return submitter
 }
 
 // SetConfigRuntimeHooks 注入配置热重载与聊天运行期清理钩子。
@@ -292,8 +266,6 @@ func (a *App) routes() http.Handler {
 		EnforcePublicOutbound: a.enforcePublicOutboundEnabled,
 		InstanceDir:           config.InstanceRoot(),
 		BuildVersion:          version.String(),
-		ExecutionSettings:     a.executionSettings,
-		SessionTaskSubmitter:  a.sessionTaskSubmitterSnapshot,
 		ReloadBotConfig:       a.reloadBotConfigHook(),
 		ReloadModelConfig:     a.reloadModelConfigHook(),
 		OnChatSessionDeleted:  a.onChatSessionDeletedHook(),

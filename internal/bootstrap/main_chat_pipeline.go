@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -23,7 +22,6 @@ import (
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/maim_bridge"
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/runtime/execution/policy"
 	"MaiGo/internal/services"
 )
 
@@ -37,7 +35,6 @@ type chatRuntimePipeline struct {
 	manager   *heartflow.Manager
 	sessions  *chatSessionRegistry
 	runtimes  *chatRuntimeProvider
-	policies  *policy.Registry
 	people    *personinfo.Registry
 	cancel    context.CancelFunc
 	inflight  sync.Map
@@ -77,9 +74,6 @@ type chatPipelineOptions struct {
 	BotNickname      string
 	Now              func() time.Time
 
-	// Policies 已装配的局部执行策略；nil 时使用全 compatibility 的默认注册表。
-	Policies *policy.Registry
-
 	LLMRouter                *llm.Router
 	VoiceTranscriber         llm.AudioTranscriber
 	VoiceResolver            chatwiring.VoiceResolver
@@ -112,16 +106,11 @@ func newChatRuntimePipelineWithOptions(parent context.Context, options chatPipel
 		agent:     options.Agent,
 		attaching: map[string]struct{}{},
 	}
-	policies := options.Policies
-	if policies == nil {
-		policies = policy.NewRegistry()
-	}
 	pipeline := &chatRuntimePipeline{
 		agent:    options.Agent,
 		images:   options.Images,
 		sessions: sessions,
 		runtimes: provider,
-		policies: policies,
 		people:   options.People,
 		cancel:   cancel,
 	}
@@ -147,18 +136,18 @@ func newChatRuntimePipelineWithOptions(parent context.Context, options chatPipel
 		DB:           options.DB,
 		InstanceRoot: options.InstanceRoot,
 		Writer:       options.Writer,
-		Broadcaster: options.Broadcaster,
-		Platform:    options.Platform,
-		ImageFiles:  imageFiles,
-		APIHub:      options.APIHub,
-		APIEnabled:  options.APIEnabled,
-		APIRunning:  options.APIRunning,
-		Files:       options.Files,
-		Images:      options.ImageManager,
-		People:      options.People,
-		Messages:    options.Messages,
-		Memory:      options.Memory,
-		SentHook:    options.SentHook,
+		Broadcaster:  options.Broadcaster,
+		Platform:     options.Platform,
+		ImageFiles:   imageFiles,
+		APIHub:       options.APIHub,
+		APIEnabled:   options.APIEnabled,
+		APIRunning:   options.APIRunning,
+		Files:        options.Files,
+		Images:       options.ImageManager,
+		People:       options.People,
+		Messages:     options.Messages,
+		Memory:       options.Memory,
+		SentHook:     options.SentHook,
 		HeartflowOptions: heartflow.ManagerOptions{
 			Sessions: sessions,
 			Policy:   chatPlatformPolicy{manager: options.Platform},
@@ -213,9 +202,6 @@ func (p *chatRuntimePipeline) HandlePluginMessage(ctx context.Context, payload m
 }
 
 // Handle 处理一条 Agent 入站消息：先补图片描述，再走统一接收链与心流校验。
-//
-// 开启原生会话调度后，同一会话的整条接收链按 FIFO 串行，跨会话由有界工作池并行；
-// 未开启或无法解析会话时保持原有直通路径。
 func (p *chatRuntimePipeline) Handle(ctx context.Context, msg *onebot.ConversationMessage) error {
 	if p == nil || msg == nil {
 		return nil
@@ -239,16 +225,7 @@ func (p *chatRuntimePipeline) Handle(ctx context.Context, msg *onebot.Conversati
 		p.dispatch(ctx, msg)
 		return nil
 	}
-	if err := p.policies.SubmitSession(ctx, session.SessionID, func(runCtx context.Context) error {
-		p.handleSessionMessage(runCtx, msg, session)
-		return nil
-	}); err != nil {
-		zap.L().Warn("会话调度拒绝入站消息",
-			zap.String("session_id", session.SessionID),
-			zap.String("message_id", msg.ExternalMessageID),
-			zap.Error(err))
-		return err
-	}
+	p.handleSessionMessage(ctx, msg, session)
 	return nil
 }
 
@@ -323,30 +300,18 @@ func (p *chatRuntimePipeline) HandleMessage(msg *onebot.ConversationMessage) {
 	_ = p.Handle(context.Background(), msg)
 }
 
-// SessionTaskSubmitter 返回按会话提交任务的入口；注册表使用 compatibility 实现时也会内联执行。
-func (p *chatRuntimePipeline) SessionTaskSubmitter() func(context.Context, string, func(context.Context) error) error {
-	if p == nil || p.policies == nil {
-		return nil
-	}
-	return p.policies.SubmitSession
-}
-
-// Close 先关闭策略注册表（排空 native 调度器），再停止心流管理与延迟挂接。
+// Close 停止心流管理与延迟挂接。
 func (p *chatRuntimePipeline) Close(ctx context.Context) error {
 	if p == nil {
 		return nil
-	}
-	var schedulerErr error
-	if p.policies != nil {
-		schedulerErr = p.policies.Close(ctx)
 	}
 	if p.cancel != nil {
 		p.cancel()
 	}
 	if p.manager == nil {
-		return schedulerErr
+		return nil
 	}
-	return errors.Join(schedulerErr, p.manager.Shutdown(ctx))
+	return p.manager.Shutdown(ctx)
 }
 
 func (p *chatRuntimePipeline) dispatch(ctx context.Context, msg *onebot.ConversationMessage) {

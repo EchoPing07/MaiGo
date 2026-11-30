@@ -15,7 +15,6 @@ import (
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/plugin_market"
 	"MaiGo/internal/plugin_runtime"
-	"MaiGo/internal/runtime/execution"
 	botservices "MaiGo/internal/services"
 	"MaiGo/internal/services/news"
 	"MaiGo/internal/webui/middleware"
@@ -61,12 +60,9 @@ type Deps struct {
 	Files            *filesvc.Service
 	ChatHub          *internalchat.Hub
 	// Avatar 外部平台头像服务（对齐 avatar_service）；为空时外部 platform 返回 502
-	Avatar            *platformio.AvatarService
-	InstanceDir       string
-	BuildVersion      string
-	ExecutionSettings *execution.Controller
-	// SessionTaskSubmitter 返回当前进程的会话任务入口；nil 表示未接线。
-	SessionTaskSubmitter func() func(ctx context.Context, sessionKey string, task func(context.Context) error) error
+	Avatar       *platformio.AvatarService
+	InstanceDir  string
+	BuildVersion string
 	// DatabaseDSN 可选 SQLite DSN/路径覆盖；为空时用实例 data/MaiBot.db
 	DatabaseDSN string
 	// EnforcePublicOutbound 返回当前 webui.enforce_public_outbound_url，每次请求读取
@@ -102,7 +98,7 @@ type Deps struct {
 	adapterPolicy func() (*platformio.AdapterPolicyManager, error)
 
 	// ReloadBotConfig / ReloadModelConfig 对齐 config_manager.reload_config；为空则依赖文件监视器
-	ReloadBotConfig  func() error
+	ReloadBotConfig   func() error
 	ReloadModelConfig func() error
 	// OnChatSessionDeleted 删除聊天流后清理 message_receive 与心流缓存
 	OnChatSessionDeleted func(ctx context.Context, sessionID string)
