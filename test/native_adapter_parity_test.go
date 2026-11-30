@@ -506,12 +506,12 @@ func TestNativeAdapterQQOfficialAPI(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			update := fmt.Sprintf(`{"op":0,"t":"GROUP_MESSAGE_CREATE","s":2,"d":{"id":9007199254740993,"group_openid":"group","author":{"member_openid":"peer"},"timestamp":%q,"content":"<faceType=1>","attachments":[{"content_type":"image/png","url":"//grouppro.grouppro.qq.com/sticker"}],"message_scene":{"ext":["msg_idx=REFIDX_abc"]}}}`, time.Now().UTC().Format(time.RFC3339Nano))
+			update := fmt.Sprintf(`{"op":0,"t":"GROUP_MESSAGE_CREATE","s":2,"d":{"id":9007199254740993,"group_openid":"group","author":{"member_openid":"peer"},"timestamp":%q,"content":"<faceType=1>","attachments":[{"content_type":"image/png","url":"//grouppro.grouppro.qq.com/sticker"}],"message_scene":{"ext":["msg_idx=REFIDX_abc"]}}}`, time.Now().Add(-10*time.Minute).UTC().Format(time.RFC3339Nano))
 			if err := conn.Write(r.Context(), websocket.MessageText, []byte(update)); err != nil {
 				t.Error(err)
 				return
 			}
-			second := `{"op":0,"t":"GROUP_MESSAGE_CREATE","s":3,"d":{"id":"second","group_openid":"group","author":{"member_openid":"peer"},"timestamp":"2026-11-21T01:00:00Z","content":"第二条"}}`
+			second := `{"op":0,"t":"GROUP_MESSAGE_CREATE","s":3,"d":{"id":"second","group_openid":"group","author":{"member_openid":"peer","avatar":"https://qq.example/member.png"},"timestamp":"2026-11-21T01:00:00Z","content":"第二条"}}`
 			if err := conn.Write(r.Context(), websocket.MessageText, []byte(second)); err != nil {
 				t.Error(err)
 				return
@@ -595,6 +595,7 @@ func TestNativeAdapterQQOfficialAPI(t *testing.T) {
 	settings.QQOfficial.AppID, settings.QQOfficial.AppSecret = "local-app", "local-secret"
 	settings.QQOfficial.UnifiedAccountID = "1234"
 	settings.QQOfficial.APIBaseURL = "https://grouppro.grouppro.qq.com"
+	settings.QQOfficial.DeveloperAdminGroups = []qq_official.ConfigTarget{{Platform: "qq", Type: "group", ID: "9007199254740997"}}
 	settings.Mute.Enabled, settings.Kick.Enabled, settings.Recall.Enabled = true, true, true
 	dir := t.TempDir()
 	apis := nativeAdapterAPIs{}
@@ -658,6 +659,10 @@ func TestNativeAdapterQQOfficialAPI(t *testing.T) {
 	if profileLookups.Load() != 1 {
 		t.Fatalf("QQ bot avatar cache requests = %d", profileLookups.Load())
 	}
+	avatar, err := apis["adapter.avatar.get"](ctx, "", "", map[string]any{"platform": "qq", "target_id": "peer"})
+	if err != nil || avatar.(map[string]any)["url"] != "https://qq.example/member.png" {
+		t.Fatalf("QQ user avatar from inbound metadata: %#v, %v", avatar, err)
+	}
 	out := platformio.OutboundMessageEnvelope{
 		TargetID: "group", ChatType: platformio.ChatTypeGroup, ExternalReplyToMessageID: "9007199254740993",
 		Segments: []platformio.Segment{
@@ -697,6 +702,20 @@ func TestNativeAdapterQQOfficialAPI(t *testing.T) {
 	value, err := apis["webui_group_mappings"](ctx, "", "", nil)
 	if err != nil || !reflect.DeepEqual(value, map[string]any{"total": 1, "groups": []any{map[string]any{"group_openid": "group", "group_id": "9007199254740997"}}}) {
 		t.Fatalf("QQ binding WebUI status: %#v, %v", value, err)
+	}
+	out.Segments = []platformio.Segment{{Kind: platformio.SegmentText, Text: "群回复"}}
+	for sequence := 4; sequence <= 51; sequence++ {
+		if _, err := adapter.Send(ctx, out, platformio.RouteKey{Platform: "qq", AccountID: "1234"}); err != nil {
+			t.Fatal(err)
+		}
+		body := <-wire
+		if sequence <= 50 {
+			if body["msg_id"] != out.ExternalReplyToMessageID || body["msg_seq"] != float64(sequence) {
+				t.Fatalf("QQ group passive sequence %d: %#v", sequence, body)
+			}
+		} else if body["msg_id"] != nil {
+			t.Fatalf("QQ group exceeded 50 passive replies: %#v", body)
+		}
 	}
 	stamp := time.Now()
 	recordedEvidence.Store(stamp.UnixMicro())

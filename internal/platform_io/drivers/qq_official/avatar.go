@@ -17,6 +17,38 @@ type botAvatarEntry struct {
 	expires time.Time
 }
 
+type userAvatarEntry struct {
+	url     string
+	expires time.Time
+}
+
+func (a *Adapter) rememberUserAvatar(openID, userID, address string) {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	for id, entry := range a.userAvatars {
+		if !now.Before(entry.expires) {
+			delete(a.userAvatars, id)
+		}
+	}
+	entry := userAvatarEntry{url: address, expires: now.Add(24 * time.Hour)}
+	a.userAvatars[openID], a.userAvatars[userID] = entry, entry
+	for len(a.userAvatars) > 2000 {
+		var oldestID string
+		oldest := entry.expires
+		for id, candidate := range a.userAvatars {
+			if oldestID == "" || candidate.expires.Before(oldest) {
+				oldestID, oldest = id, candidate.expires
+			}
+		}
+		delete(a.userAvatars, oldestID)
+	}
+}
+
 func (a *Adapter) avatar(ctx context.Context, _, _ string, args map[string]any) (any, error) {
 	if args["platform"] != PlatformQQ {
 		return map[string]any{"status": "unsupported"}, nil
@@ -35,6 +67,8 @@ func (a *Adapter) avatar(ctx context.Context, _, _ string, args map[string]any) 
 	}
 	a.mu.Lock()
 	client := a.client
+	identities := a.union
+	cached := a.userAvatars[target]
 	mapping := a.mapping.User
 	if kind == "group" {
 		mapping = a.mapping.Group
@@ -45,6 +79,9 @@ func (a *Adapter) avatar(ctx context.Context, _, _ string, args map[string]any) 
 	a.mu.Unlock()
 	if kind == "user" && (target == account || target == unified) {
 		return a.fetchBotAvatar(ctx, client, account), nil
+	}
+	if kind == "user" && time.Now().Before(cached.expires) {
+		return availableAvatar(cached.url, max(1, int(time.Until(cached.expires).Seconds()))), nil
 	}
 	if strings.Trim(target, "0123456789") == "" {
 		id := strings.TrimLeft(target, "0")
@@ -59,6 +96,21 @@ func (a *Adapter) avatar(ctx context.Context, _, _ string, args map[string]any) 
 	}
 	if kind == "group" || appID == "" {
 		return map[string]any{"status": "unsupported"}, nil
+	}
+	if openID, err := identities.resolveUser(appID, "", target, mapping); err == nil {
+		target = openID
+	} else {
+		var latest unionBinding
+		for _, row := range identities.Bindings {
+			if row.AppID == appID && (row.UnionOpenID == target || row.OpenID == target) &&
+				(latest.OpenID == "" || row.ObservedAt > latest.ObservedAt) {
+				latest = row
+			}
+		}
+		if latest.OpenID == "" {
+			return map[string]any{"status": "unsupported"}, nil
+		}
+		target = latest.OpenID
 	}
 	pathPart := func(value string) string { return strings.ReplaceAll(url.QueryEscape(value), "+", "%20") }
 	return availableAvatar("https://q.qlogo.cn/qqapp/"+pathPart(appID)+"/"+pathPart(target)+"/100", 86400), nil

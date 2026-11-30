@@ -292,7 +292,9 @@ func (s *Sender) segmentFromMap(node map[string]any) (platformio.Segment, error)
 		}
 		return platformio.Segment{}, fmt.Errorf("图片段缺少 base64 或 URL")
 	case "at":
-		return platformio.Segment{Kind: platformio.SegmentAt, AtUserID: firstNonEmpty(asString(node["data"]), asString(node["user_id"]))}, nil
+		raw, _ := node["data"].(string)
+		return platformio.Segment{Kind: platformio.SegmentAt, AtUserID: firstNonEmpty(
+			customDataValue(node["data"], "target_user_id"), raw, asString(node["user_id"]))}, nil
 	case "reply":
 		targetID := firstNonEmpty(asString(node["target_message_id"]), customDataValue(node["data"], "target_message_id"))
 		if targetID == "" {
@@ -300,7 +302,8 @@ func (s *Sender) segmentFromMap(node map[string]any) (platformio.Segment, error)
 		}
 		return platformio.Segment{Kind: platformio.SegmentReply, Text: targetID, Extra: map[string]string{"id": targetID}}, nil
 	case "face":
-		return platformio.Segment{Kind: platformio.SegmentFace, Text: asString(node["data"])}, nil
+		return platformio.Segment{Kind: platformio.SegmentFace, Text: firstNonEmpty(
+			customDataValue(node["data"], "id"), asString(node["data"]))}, nil
 	default:
 		return platformio.Segment{}, fmt.Errorf("hybrid 不支持的段类型: %s", kind)
 	}

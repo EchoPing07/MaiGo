@@ -1,6 +1,9 @@
 package snowluma
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 const (
 	MsgActionStyleTargeted = "targeted"
@@ -70,6 +73,7 @@ func ProfileByType(clientType string) (ClientProfile, bool) {
 
 // ProfileState 当前生效画像容器
 type ProfileState struct {
+	mu      sync.RWMutex
 	profile ClientProfile
 }
 
@@ -81,6 +85,8 @@ func (s *ProfileState) Profile() ClientProfile {
 	if s == nil {
 		return OneBotV11Profile
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.profile
 }
 
@@ -88,6 +94,8 @@ func (s *ProfileState) Update(profile ClientProfile) ClientProfile {
 	if s == nil {
 		return profile
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.profile = profile
 	return s.profile
 }

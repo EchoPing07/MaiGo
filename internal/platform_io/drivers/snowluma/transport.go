@@ -78,27 +78,24 @@ func (t *Transport) Stop(ctx context.Context) error {
 		t.mu.Unlock()
 		return nil
 	}
-	close(t.stopCh)
+	select {
+	case <-t.stopCh:
+	default:
+		close(t.stopCh)
+	}
 	conn := t.conn
-	t.conn = nil
-	t.running = false
 	done := t.loopDone
 	t.mu.Unlock()
 	if conn != nil {
-		_ = conn.Close(websocket.StatusNormalClosure, "stop")
+		_ = conn.CloseNow()
 	}
 	t.failPending("连接已关闭")
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
-		}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	if t.onClose != nil {
-		_ = t.onClose(ctx)
-	}
-	return nil
 }
 
 func (t *Transport) CallAction(ctx context.Context, action string, params map[string]any) (map[string]any, error) {
@@ -143,7 +140,12 @@ func (t *Transport) CallAction(ctx context.Context, action string, params map[st
 }
 
 func (t *Transport) connectionLoop(parent context.Context) {
-	defer close(t.loopDone)
+	defer func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.running = false
+		close(t.loopDone)
+	}()
 	for {
 		t.mu.Lock()
 		stopCh := t.stopCh
@@ -197,17 +199,24 @@ func (t *Transport) dialOnce(parent context.Context, cfg ClientConfig) error {
 	// 与原版 aiohttp 的默认 WebSocket 消息上限一致，允许媒体动作返回内联数据。
 	conn.SetReadLimit(4 << 20)
 	t.mu.Lock()
+	if err := parent.Err(); err != nil {
+		t.mu.Unlock()
+		_ = conn.CloseNow()
+		return err
+	}
 	t.conn = conn
 	stopCh := t.stopCh
 	t.mu.Unlock()
+	connectionCtx, cancelConnection := context.WithCancel(parent)
 	zap.L().Info("SnowLuma 适配器已连接", zap.String("url", displayURL(cfg)))
 	defer func() {
+		cancelConnection()
 		t.mu.Lock()
 		if t.conn == conn {
 			t.conn = nil
 		}
 		t.mu.Unlock()
-		_ = conn.Close(websocket.StatusNormalClosure, "closed")
+		_ = conn.CloseNow()
 		t.failPending("连接已中断")
 		if t.onClose != nil {
 			_ = t.onClose(parent)
@@ -217,12 +226,15 @@ func (t *Transport) dialOnce(parent context.Context, cfg ClientConfig) error {
 	// 先起读循环再跑 onOpen：get_login_info 等 CallAction 依赖 echo 回包
 	readDone := make(chan error, 1)
 	go func() {
-		readDone <- t.readLoop(parent, conn, stopCh, cfg)
+		readDone <- t.readLoop(connectionCtx, conn)
 	}()
+	if interval := time.Duration(cfg.HeartbeatInterval * float64(time.Second)); interval > 0 {
+		go keepOneBotAlive(connectionCtx, conn, interval)
+	}
 	if t.onOpen != nil {
 		if err := t.onOpen(parent); err != nil {
 			zap.L().Warn("SnowLuma 连接就绪回调失败", zap.Error(err))
-			_ = conn.Close(websocket.StatusNormalClosure, "onOpen failed")
+			_ = conn.CloseNow()
 			select {
 			case <-readDone:
 			case <-time.After(3 * time.Second):
@@ -240,18 +252,28 @@ func (t *Transport) dialOnce(parent context.Context, cfg ClientConfig) error {
 	}
 }
 
-func (t *Transport) readLoop(parent context.Context, conn *websocket.Conn, stopCh <-chan struct{}, cfg ClientConfig) error {
+func keepOneBotAlive(ctx context.Context, conn *websocket.Conn, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-stopCh:
-			return nil
-		case <-parent.Done():
-			return nil
-		default:
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, interval/2)
+			err := conn.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				_ = conn.CloseNow()
+				return
+			}
 		}
-		readCtx, readCancel := context.WithTimeout(parent, time.Duration(cfg.HeartbeatInterval*2*float64(time.Second))+30*time.Second)
-		_, data, err := conn.Read(readCtx)
-		readCancel()
+	}
+}
+
+func (t *Transport) readLoop(parent context.Context, conn *websocket.Conn) error {
+	for {
+		_, data, err := conn.Read(parent)
 		if err != nil {
 			return err
 		}
@@ -265,7 +287,9 @@ func (t *Transport) readLoop(parent context.Context, conn *websocket.Conn, stopC
 		}
 		if t.onPayload != nil {
 			go func(p map[string]any) {
-				_ = t.onPayload(parent, p)
+				if err := t.onPayload(parent, p); err != nil && parent.Err() == nil {
+					zap.L().Warn("OneBot 入站事件处理失败", zap.Error(err))
+				}
 			}(payload)
 		}
 	}

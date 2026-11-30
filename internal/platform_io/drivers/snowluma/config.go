@@ -2,6 +2,7 @@ package snowluma
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 )
@@ -22,11 +23,11 @@ const (
 
 // PluginOptions 对齐 [plugin]
 type PluginOptions struct {
-	Enabled                 bool
-	QQFaceParseMode         string
+	Enabled                  bool
+	QQFaceParseMode          string
 	EnableTextFaceConversion bool
-	EnableTextAtConversion  bool
-	ConfigVersion           string
+	EnableTextAtConversion   bool
+	ConfigVersion            string
 }
 
 // ChatAbilities 对齐 [chat_abilities]
@@ -86,10 +87,10 @@ type DebugConfig struct {
 
 // MuteConfig 对齐 [mute]
 type MuteConfig struct {
-	AdminUsers     []string
-	AllowedGroups  []string
-	MinDuration    int
-	MaxDuration    int
+	AdminUsers    []string
+	AllowedGroups []string
+	MinDuration   int
+	MaxDuration   int
 }
 
 // Settings 完整配置
@@ -181,7 +182,7 @@ func SettingsToMap(s Settings) map[string]any {
 			"connection_id":       s.Client.ConnectionID,
 		},
 		"notice": map[string]any{
-			"enabled":                    s.Notice.Enabled,
+			"enabled":                     s.Notice.Enabled,
 			"enable_poke":                 s.Notice.EnablePoke,
 			"enable_friend_recall":        s.Notice.EnableFriendRecall,
 			"enable_group_recall":         s.Notice.EnableGroupRecall,
@@ -397,6 +398,9 @@ func migrateLegacyConfig(raw map[string]any) map[string]any {
 				continue
 			}
 			if _, exists := client[target]; !exists {
+				if canonical, exists := legacy[target]; exists {
+					legacyValue = canonical
+				}
 				client[target] = legacyValue
 			}
 		}
@@ -416,7 +420,11 @@ func migrateLegacyConfig(raw map[string]any) map[string]any {
 }
 
 func (c ClientConfig) BuildWSURL() string {
-	return fmt.Sprintf("ws://%s:%d", c.Server, c.Port)
+	host := c.Server
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return "ws://" + net.JoinHostPort(host, strconv.Itoa(c.Port))
 }
 
 func normalizeClientType(value string) string {

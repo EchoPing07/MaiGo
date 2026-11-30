@@ -39,6 +39,8 @@ func ConfigSchemaMap() map[string]any {
 			Description: "QQ 开放平台 API 地址",
 			Order:       2,
 		}),
+		"developer_admin_groups": targetListField("developer_admin_groups", "group", "开发者管理的群",
+			"机器人开发者担任群主或管理员的群，每条群消息可回复 50 次，其余群为 5 次", qq["developer_admin_groups"], 3),
 	}
 	syncFields := map[string]any{
 		"unified_account_id": platformio.NativeSchemaField("unified_account_id", "string", qq["unified_account_id"], platformio.NativeFieldOpts{

@@ -5,24 +5,20 @@ import (
 	"strings"
 )
 
-// MessageFilters 入站过滤骨架（P0 stub，可编译）
+// MessageFilters 过滤发送者与处理后的消息正文。
 type MessageFilters struct {
-	banUsers           map[string]struct{}
-	banQQBot           bool
-	regexEnabled       bool
-	regexMode          string
-	regexPatterns      []*regexp.Regexp
-	showDropped        bool
-	ignoreSelfMessage  bool
+	banUsers          map[string]struct{}
+	regexEnabled      bool
+	regexMode         string
+	regexPatterns     []*regexp.Regexp
+	ignoreSelfMessage bool
 }
 
 func NewMessageFilters(settings Settings) *MessageFilters {
 	f := &MessageFilters{
 		banUsers:          map[string]struct{}{},
-		banQQBot:          settings.Filters.BanQQBot,
 		regexEnabled:      settings.Filters.RegexFilterEnabled,
 		regexMode:         settings.Filters.RegexFilterMode,
-		showDropped:       settings.Filters.RegexFilterShowDropped,
 		ignoreSelfMessage: settings.Debug.IgnoreSelfMessage,
 	}
 	for _, id := range settings.Filters.BanUserID {
@@ -40,20 +36,12 @@ func NewMessageFilters(settings Settings) *MessageFilters {
 	return f
 }
 
-// ShouldDrop 返回是否丢弃；reason 仅诊断
-func (f *MessageFilters) ShouldDrop(userID, plainText string, isBot bool, isSelf bool) (bool, string) {
-	if f == nil {
-		return false, ""
-	}
-	if f.ignoreSelfMessage && isSelf {
-		return true, "ignore_self_message"
-	}
-	if _, banned := f.banUsers[userID]; banned {
-		return true, "ban_user_id"
-	}
-	if f.banQQBot && isBot {
-		return true, "ban_qq_bot"
-	}
+func (f *MessageFilters) dropSender(userID string, isSelf bool) bool {
+	_, banned := f.banUsers[userID]
+	return banned || (f.ignoreSelfMessage && isSelf)
+}
+
+func (f *MessageFilters) dropText(plainText string) (bool, string) {
 	if !f.regexEnabled || len(f.regexPatterns) == 0 {
 		return false, ""
 	}

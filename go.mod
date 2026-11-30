@@ -8,6 +8,7 @@ require (
 	github.com/cloudwego/eino v0.9.22
 	github.com/lee00jx/json-repair-go v0.1.0
 	github.com/parquet-go/parquet-go v0.25.1
+	github.com/rolandhe/silk-go v0.0.1
 	github.com/tamnd/gopapy/v2 v2.0.0
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	gorm.io/gorm v1.31.1

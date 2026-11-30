@@ -150,17 +150,23 @@ func (a *Adapter) syncIdentityMode(ctx context.Context) error {
 	if a == nil || a.runtime == nil || a.router == nil {
 		return nil
 	}
+	a.routingMu.Lock()
+	defer a.routingMu.Unlock()
 	accountID := a.runtime.AccountID()
 	if accountID == "" {
 		return nil
 	}
 	active := a.router.IdentityOnlyLease().Active(accountID)
-	a.runtime.SetRoutingEnabled(!active)
-	if a.hostHooks == nil {
+	enabled := !active
+	if a.runtime.RoutingEnabled() == enabled {
 		return nil
 	}
-	if err := a.hostHooks.ReportGatewayState(ctx, a.runtime); err != nil {
-		return fmt.Errorf("Host 未接受 QQ 连接器收发路由切换: %w", err)
+	a.runtime.SetRoutingEnabled(enabled)
+	if a.hostHooks != nil && a.hostHooks.ReportGatewayState != nil {
+		if err := a.hostHooks.ReportGatewayState(ctx, a.runtime); err != nil {
+			a.runtime.SetRoutingEnabled(!enabled)
+			return fmt.Errorf("Host 未接受 QQ 连接器收发路由切换: %w", err)
+		}
 	}
 	return nil
 }

@@ -72,7 +72,7 @@ func EncodeOutbound(outbound platformio.OutboundMessageEnvelope, maxBytes int) (
 }
 
 func encodeOutbound(ctx context.Context, outbound platformio.OutboundMessageEnvelope, maxBytes int) (target string, parts []OutboundPart, err error) {
-	if outbound.MessageInfo.GroupInfo != nil {
+	if outbound.ChatType == platformio.ChatTypeGroup || outbound.MessageInfo.GroupInfo != nil {
 		return "", nil, fmt.Errorf("ClawBot 适配器不支持群聊")
 	}
 	if outbound.MessageInfo.AdditionalConfig != nil {

@@ -2,6 +2,7 @@ package snowluma
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -29,6 +30,9 @@ func (s *ActionService) Call(ctx context.Context, action string, params map[stri
 		normalized[key] = value
 	}
 	if s.profile != nil && s.profile.Profile().ClientType == OneBotV11Profile.ClientType {
+		if err := requireStandardAction(action, normalized); err != nil {
+			return nil, err
+		}
 		for _, key := range []string{"user_id", "group_id", "message_id"} {
 			raw, ok := normalized[key]
 			if !ok {
@@ -53,6 +57,55 @@ func (s *ActionService) Call(ctx context.Context, action string, params map[stri
 		return nil, err
 	}
 	return response, nil
+}
+
+var standardActions = map[string]bool{
+	"send_private_msg": true, "send_group_msg": true, "send_msg": true, "delete_msg": true, "get_msg": true,
+	"get_forward_msg": true, "send_like": true, "set_group_kick": true, "set_group_ban": true,
+	"set_group_anonymous_ban": true, "set_group_whole_ban": true, "set_group_admin": true,
+	"set_group_anonymous": true, "set_group_card": true, "set_group_name": true, "set_group_leave": true,
+	"set_group_special_title": true, "set_friend_add_request": true, "set_group_add_request": true,
+	"get_login_info": true, "get_stranger_info": true, "get_friend_list": true, "get_group_info": true,
+	"get_group_list": true, "get_group_member_info": true, "get_group_member_list": true,
+	"get_group_honor_info": true, "get_cookies": true, "get_csrf_token": true, "get_credentials": true,
+	"get_record": true, "get_image": true, "can_send_image": true, "can_send_record": true, "get_status": true,
+	"get_version_info": true, "set_restart": true, "clean_cache": true,
+}
+
+func requireStandardAction(action string, params map[string]any) error {
+	if !standardActions[action] {
+		return fmt.Errorf("OneBot v11 标准模式不支持扩展动作: %s", action)
+	}
+	switch action {
+	case "send_msg", "send_private_msg", "send_group_msg":
+		message := params["message"]
+		if text, ok := message.(string); ok {
+			var err error
+			message, err = parseCQMessage(text)
+			if err != nil {
+				return err
+			}
+		}
+		items := segmentItems(message)
+		if items == nil {
+			return fmt.Errorf("发送消息必须是字符串或消息段数组")
+		}
+		for _, item := range items {
+			data := asMap(item)
+			if data == nil {
+				return fmt.Errorf("消息段必须为对象")
+			}
+			kind := asString(data["type"])
+			switch kind {
+			case "text", "face", "image", "record", "video", "at", "rps", "dice", "shake",
+				"poke", "anonymous", "share", "contact", "location", "music", "reply",
+				"forward", "node", "xml", "json":
+			default:
+				return fmt.Errorf("OneBot v11 标准模式不支持消息段: %s", kind)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *ActionService) CallData(ctx context.Context, action string, params map[string]any) (any, error) {
@@ -119,6 +172,8 @@ func coerceInt(value any) (int64, error) {
 		return typed, nil
 	case float64:
 		return int64(typed), nil
+	case json.Number:
+		return typed.Int64()
 	case string:
 		trimmed := strings.TrimSpace(typed)
 		if trimmed == "" {
