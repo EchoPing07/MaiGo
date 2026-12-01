@@ -85,27 +85,29 @@ func serializeInboundHookMessage(msg *onebot.ConversationMessage) map[string]any
 	// 与 Python hook_payloads.serialize_session_message 对齐：插件按 raw_message 的 text 段
 	// 解析正文，缺这段会当成「没有正文」直接放行
 	out := map[string]any{
-		"message_id":        msg.MessageID,
-		"conversation_kind": msg.ConversationKind,
-		"platform":          platform,
-		"account_id":        msg.AccountID,
-		"scope":             msg.Scope,
-		"target_id":         msg.TargetID,
-		"user_id":           msg.UserID,
-		"nickname":          msg.Nickname,
-		"group_card":        msg.GroupCard,
-		"content":           msg.Content,
-		"final_content":     msg.FinalContent,
+		"message_id":           msg.MessageID,
+		"conversation_kind":    msg.ConversationKind,
+		"platform":             platform,
+		"account_id":           msg.AccountID,
+		"scope":                msg.Scope,
+		"target_id":            msg.TargetID,
+		"user_id":              msg.UserID,
+		"nickname":             msg.Nickname,
+		"group_card":           msg.GroupCard,
+		"content":              msg.Content,
+		"final_content":        msg.FinalContent,
 		"processed_plain_text": inlineHookFirstText(msg.FinalContent, msg.Content),
-		"raw_message":       serializeInboundHookSegments(msg),
-		"message_info":      serializeInboundHookMessageInfo(msg),
-		"is_mentioned":      msg.IsMentioned,
-		"is_at":             msg.IsMentioned || len(msg.AtList) > 0,
-		"is_emoji":          len(msg.Faces) > 0,
-		"is_picture":        len(msg.Images) > 0,
-		"is_notify":         msg.IsNotify,
+		"raw_message":          serializeInboundHookSegments(msg),
+		"message_info":         serializeInboundHookMessageInfo(msg),
+		"is_mentioned":         msg.IsMentioned,
+		"is_at":                msg.IsMentioned || len(msg.AtList) > 0,
+		"is_emoji":             len(msg.Faces) > 0,
+		"is_picture":           len(msg.Images) > 0,
+		"is_command":           hookAdditionalBool(msg, "is_command"),
+		"is_notify":            msg.IsNotify,
 	}
 	if !msg.Time.IsZero() {
+		out["timestamp"] = strconv.FormatFloat(float64(msg.Time.UnixMicro())/1e6, 'f', -1, 64)
 		out["time"] = msg.Time.UTC().Format(time.RFC3339Nano)
 	}
 	if !msg.ReceivedAt.IsZero() {
@@ -150,8 +152,28 @@ func applyHookMessage(msg *onebot.ConversationMessage, kwargs map[string]any, re
 	if v, ok := patch["group_card"].(string); ok {
 		msg.GroupCard = v
 	}
+	if info, ok := patch["message_info"].(map[string]any); ok {
+		if config, ok := info["additional_config"].(map[string]any); ok {
+			msg.AdditionalConfig = config
+		}
+	}
 	msg.ReceivedAt = receivedAt
 	return msg
+}
+
+func hookAdditionalConfig(msg *onebot.ConversationMessage) map[string]any {
+	if msg == nil || msg.AdditionalConfig == nil {
+		return map[string]any{}
+	}
+	return msg.AdditionalConfig
+}
+
+func hookAdditionalBool(msg *onebot.ConversationMessage, key string) bool {
+	if msg == nil {
+		return false
+	}
+	value, _ := msg.AdditionalConfig[key].(bool)
+	return value
 }
 
 // serializeInboundHookSegments 把消息段序列化为 OneBot 风格数组，对齐 Python raw_message 结构
@@ -190,7 +212,10 @@ func serializeInboundHookMessageInfo(msg *onebot.ConversationMessage) map[string
 		"user_nickname": msg.Nickname,
 		"user_cardname": msg.GroupCard,
 	}
-	info := map[string]any{"user_info": userInfo}
+	info := map[string]any{
+		"user_info":         userInfo,
+		"additional_config": hookAdditionalConfig(msg),
+	}
 	if msg.ConversationKind == memory.ConversationKindGroup {
 		groupID := msg.GroupKey
 		if groupID == "" {
