@@ -15,6 +15,8 @@ import (
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 
+	messagereceive "MaiGo/internal/chat/message_receive"
+	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/emoji_system"
 	"MaiGo/internal/person_info/identity"
@@ -56,6 +58,7 @@ type SendRequest struct {
 	ExternalReplyToMessageID string
 	// ReplyPreview 引用目标预览，非空时补进 reply 段并计入纯文本摘要
 	ReplyPreview ReplyPreview
+	Forward      *messagecomponent.ForwardNodeComponent
 	// Kind 用于区分布尔发送类型，目前仅表情发送参与打字时长计算
 	Kind string
 }
@@ -80,6 +83,7 @@ type MaisakaSentMessage struct {
 	ChatType          string
 	Text              string
 	SourceKind        string
+	IsForward         bool
 	// SpeakerName bot 自身展示名，用于 message.sent 监控
 	SpeakerName string
 	// ReplyToMessageID 被引用消息编号，写入 Planner 前缀的 quote 属性
@@ -408,8 +412,13 @@ func (s *SendService) Send(ctx context.Context, request SendRequest, options Sen
 			finalID = external
 		}
 	}
+	var forwardDrafts []messagereceive.ForwardDraft
+	if options.StorageMessage && request.Forward != nil && request.SessionID != "" {
+		plainText, forwardDrafts = messagereceive.DescribeForward(*request.Forward)
+		request.PlainText = plainText
+	}
 	if options.StorageMessage {
-		if err := s.storeSentMessage(ctx, request, finalID, platformMessageID); err != nil {
+		if err := s.storeSentMessage(ctx, request, finalID, platformMessageID, forwardDrafts); err != nil {
 			return SendResult{}, err
 		}
 	}
@@ -657,6 +666,7 @@ func (s *SendService) syncSentMessageToHistory(ctx context.Context, request Send
 		Platform: request.Platform, AccountID: request.AccountID, Scope: request.Scope,
 		TargetID: request.TargetID, ChatType: string(request.ChatType), Text: text,
 		SourceKind: sourceKind, SpeakerName: s.BotName, Timestamp: time.Now(),
+		IsForward:        request.Forward != nil,
 		ReplyToMessageID: firstNonEmpty(request.ExternalReplyToMessageID, request.ReplyToMessageID),
 	}
 	if err := s.History.AppendSentMessage(ctx, entry); err != nil {
@@ -670,7 +680,7 @@ func (s *SendService) syncSentMessageToHistory(ctx context.Context, request Send
 	return true
 }
 
-func (s *SendService) storeSentMessage(ctx context.Context, request SendRequest, messageID, platformMessageID string) error {
+func (s *SendService) storeSentMessage(ctx context.Context, request SendRequest, messageID, platformMessageID string, drafts []messagereceive.ForwardDraft) error {
 	if s == nil || s.DB == nil {
 		return errors.New("已发送消息数据库未接线")
 	}
@@ -678,6 +688,12 @@ func (s *SendService) storeSentMessage(ctx context.Context, request SendRequest,
 		return nil
 	}
 	row := s.buildSentMessageLog(request, messageID, platformMessageID)
+	if request.Forward != nil {
+		if request.ChatType == platformio.ChatTypeGroup {
+			row.GroupID = request.TargetID
+		}
+		return storeSentForward(ctx, s.DB, &row, *request.Forward, drafts)
+	}
 	if err := s.DB.WithContext(ctx).Create(&row).Error; err != nil {
 		return fmt.Errorf("写入已发送消息失败: %w", err)
 	}

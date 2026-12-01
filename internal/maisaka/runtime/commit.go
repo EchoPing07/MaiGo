@@ -9,6 +9,7 @@ import (
 	"time"
 
 	messagereceive "MaiGo/internal/chat/message_receive"
+	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/common/media"
 	"MaiGo/internal/platform_io/drivers/onebot"
@@ -131,26 +132,26 @@ func (a *Agent) persistConversationMessage(ctx context.Context, msg *onebot.Conv
 			}
 			return memory.AttachMessageLogSessionIDTx(tx, log.ID, sessionID)
 		}
-		return saveMessageForwards(tx, log, forwards)
+		if len(forwards) > 0 {
+			var components []messagecomponent.ForwardNodeComponent
+			for _, part := range msg.MessageParts {
+				if part.Forward != nil {
+					components = append(components, *part.Forward)
+				}
+			}
+			refs, err := messagereceive.PersistForwardMedia(ctx, tx, components)
+			if err != nil {
+				return err
+			}
+			log.RawContent = messagereceive.BuildRawContent(msg, mediaRefs)
+			log.MediaRefs = append(mediaRefs, refs...)
+			if err := tx.Model(log).UpdateColumns(map[string]any{"raw_content": log.RawContent, "media_refs": log.MediaRefs}).Error; err != nil {
+				return err
+			}
+		}
+		return messagereceive.SaveForwardDrafts(tx, log.ID, forwards)
 	})
 	return log, created, err
-}
-
-// saveMessageForwards 把合并转发内容跟着消息一起落库，父级先于嵌套写入
-func saveMessageForwards(tx *gorm.DB, log *memory.MessageLog, drafts []messagereceive.ForwardDraft) error {
-	if log == nil || len(drafts) == 0 {
-		return nil
-	}
-	rows := make([]memory.MessageForward, 0, len(drafts))
-	for _, draft := range drafts {
-		rows = append(rows, memory.MessageForward{
-			Handle:       draft.Handle,
-			MessageLogID: log.ID,
-			ParentHandle: draft.Parent,
-			Nodes:        draft.Nodes,
-		})
-	}
-	return memory.SaveMessageForwards(tx, rows)
 }
 
 // commitConversationMessage 群私消息、观察与重复事件共用持久化、撤回补偿及发布边界

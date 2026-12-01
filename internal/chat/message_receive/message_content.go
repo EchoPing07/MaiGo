@@ -119,11 +119,9 @@ func ParseMessageContent(ctx context.Context, msg *onebot.ConversationMessage, r
 		case "forward":
 			text := "[合并转发消息]"
 			if part.Forward != nil {
-				drafts := buildForwardDrafts(*part.Forward, "", 1)
-				if len(drafts) > 0 {
-					text = "[合并转发消息:" + drafts[0].Handle + "]"
-					forwards = append(forwards, drafts...)
-				}
+				var drafts []ForwardDraft
+				text, drafts = DescribeForward(*part.Forward)
+				forwards = append(forwards, drafts...)
 			}
 			pieces = append(pieces, ContentPiece{Text: text, MediaIdx: -1})
 		case "record":

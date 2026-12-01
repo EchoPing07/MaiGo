@@ -107,6 +107,12 @@ func EncodeOutboundSegments(ctx context.Context, outbound platformio.OutboundMes
 			} else {
 				segments = append(segments, outboundText("[file]"))
 			}
+		case platformio.SegmentForward:
+			nodes, err := encodeForwardNodes(ctx, []platformio.Segment{segment}, "")
+			if err != nil {
+				return nil, err
+			}
+			segments = append(segments, nodes...)
 		case platformio.SegmentDict:
 			part, err := encodeCustomSegment(ctx, data)
 			if err != nil {

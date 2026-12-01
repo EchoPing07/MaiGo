@@ -68,6 +68,10 @@ func (a *maisakaHistoryAppender) AppendSentMessage(ctx context.Context, message 
 	if replyTo := strings.TrimSpace(message.ReplyToMessageID); replyTo != "" {
 		quoteIDs = append(quoteIDs, replyTo)
 	}
+	role, selfMessage := maisaka.RoleAssistant, true
+	if message.IsForward {
+		role, selfMessage = maisaka.RoleUser, sourceKind == "guided_reply"
+	}
 	plannerPrefix := maisakactx.BuildPlannerPrefix(maisakactx.PlannerPrefixInput{
 		Timestamp:        timestamp,
 		UserName:         speakerName,
@@ -77,10 +81,10 @@ func (a *maisakaHistoryAppender) AppendSentMessage(ctx context.Context, message 
 		QuoteIDs:         quoteIDs,
 		IncludeMessageID: messageIDText != "",
 		IncludeChatID:    runtime.FocusModeActive(),
-		IsSelfMessage:    true,
+		IsSelfMessage:    selfMessage,
 	})
 	historyMessage := maisaka.ContextMessage{
-		Role:           maisaka.RoleAssistant,
+		Role:           role,
 		Content:        plannerPrefix + content,
 		VisibleText:    maisakactx.FormatSpeakerContent(speakerName, content, &timestamp, messageIDText),
 		Source:         sourceKind,

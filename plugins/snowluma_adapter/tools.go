@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -358,7 +359,18 @@ func snowlumaForward(ctx *sdk.Context, adapter *snowluma.Adapter, session string
 		for _, item := range pictures {
 			picture, ok := item.(map[string]any)
 			id, mediaIndex := valueString(picture["msg_id"]), valueString(picture["media_index"])
-			index, parseErr := strconv.Atoi(valueString(picture["index"]))
+			index := 0
+			var parseErr error
+			if raw, exists := picture["index"]; exists {
+				switch value := raw.(type) {
+				case json.Number:
+					index, parseErr = strconv.Atoi(value.String())
+				case int:
+					index = value
+				default:
+					parseErr = fmt.Errorf("图片 index 必须是非负整数")
+				}
+			}
 			if !ok || (id == "") == (mediaIndex == "") || parseErr != nil || index < 0 {
 				return nil, fmt.Errorf("图片引用必须包含 msg_id 或 media_index，以及非负整数 index")
 			}
@@ -388,5 +400,5 @@ func snowlumaForward(ctx *sdk.Context, adapter *snowluma.Adapter, session string
 		label = "用户 " + user + " 的私聊"
 	}
 	return map[string]any{"content": fmt.Sprintf("已把 %d 条消息打包成合并转发发送到%s。", count, label),
-		"target_group_id": group, "target_user_id": user, "count": count}, nil
+		"target": label, "forwarded_count": count, "message_ids": messageIDs}, nil
 }

@@ -8,6 +8,8 @@ import (
 	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/platform_io/drivers/onebot"
+
+	"gorm.io/gorm"
 )
 
 // ForwardDraft 一份待落库的合并转发，父级排在嵌套之前
@@ -15,6 +17,24 @@ type ForwardDraft struct {
 	Handle string
 	Parent string
 	Nodes  []memory.ForwardNode
+}
+
+func DescribeForward(forward messagecomponent.ForwardNodeComponent) (string, []ForwardDraft) {
+	drafts := buildForwardDrafts(forward, "", 1)
+	if len(drafts) == 0 {
+		return "[合并转发消息]", nil
+	}
+	return "[合并转发消息:" + drafts[0].Handle + "]", drafts
+}
+
+func SaveForwardDrafts(tx *gorm.DB, messageLogID uint, drafts []ForwardDraft) error {
+	rows := make([]memory.MessageForward, 0, len(drafts))
+	for _, draft := range drafts {
+		rows = append(rows, memory.MessageForward{
+			Handle: draft.Handle, MessageLogID: messageLogID, ParentHandle: draft.Parent, Nodes: draft.Nodes,
+		})
+	}
+	return memory.SaveMessageForwards(tx, rows)
 }
 
 func buildForwardDrafts(forward messagecomponent.ForwardNodeComponent, parent string, depth int) []ForwardDraft {

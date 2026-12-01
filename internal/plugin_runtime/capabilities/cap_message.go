@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	voicesystem "MaiGo/internal/chat/voice_system"
 	"MaiGo/internal/common/database"
 	commonutils "MaiGo/internal/common/utils"
 	"github.com/vmihailenco/msgpack/v5"
@@ -188,27 +189,60 @@ func pluginMessageContent(row *memory.MessageLog) ([]map[string]any, error) {
 		return nil, fmt.Errorf("消息 %d 缺少转发内容", row.MessageID)
 	}
 	for _, segment := range content {
-		if segment["type"] != "image" && segment["type"] != "emoji" || stringValue(segment["binary_data_base64"]) != "" {
-			continue
-		}
-		hash := stringValue(segment["hash"])
-		for _, ref := range row.MediaRefs {
-			if hash == "" || ref.Hash != hash {
-				continue
-			}
-			info, err := os.Stat(ref.Path)
-			if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<20 {
-				return nil, fmt.Errorf("无法读取消息 %d 的转发图片", row.MessageID)
-			}
-			raw, err := os.ReadFile(ref.Path)
-			if err != nil {
-				return nil, err
-			}
-			segment["binary_data_base64"] = base64.StdEncoding.EncodeToString(raw)
-			break
+		if err := hydrateForwardMedia(row, segment); err != nil {
+			return nil, err
 		}
 	}
 	return content, nil
+}
+
+func hydrateForwardMedia(row *memory.MessageLog, segment map[string]any) error {
+	kind := stringValue(segment["type"])
+	if kind == "forward" {
+		nodes, _ := segment["data"].([]any)
+		for _, node := range nodes {
+			entry, _ := node.(map[string]any)
+			children, _ := entry["content"].([]any)
+			for _, child := range children {
+				part, _ := child.(map[string]any)
+				if err := hydrateForwardMedia(row, part); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	hash := stringValue(segment["hash"])
+	if hash == "" || stringValue(segment["binary_data_base64"]) != "" {
+		return nil
+	}
+	if kind == "voice" {
+		raw, err := voicesystem.ReadVoice(memory.InstanceRoot(), hash)
+		if err != nil {
+			return fmt.Errorf("无法读取消息 %d 的转发语音: %w", row.MessageID, err)
+		}
+		segment["binary_data_base64"] = base64.StdEncoding.EncodeToString(raw)
+		return nil
+	}
+	if kind != "image" && kind != "emoji" {
+		return nil
+	}
+	for _, ref := range row.MediaRefs {
+		if ref.Hash != hash {
+			continue
+		}
+		info, err := os.Stat(ref.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<20 {
+			return fmt.Errorf("无法读取消息 %d 的转发图片", row.MessageID)
+		}
+		raw, err := os.ReadFile(ref.Path)
+		if err != nil {
+			return err
+		}
+		segment["binary_data_base64"] = base64.StdEncoding.EncodeToString(raw)
+		break
+	}
+	return nil
 }
 
 func makeMessageGetByTimeInChatHandler(mem *memory.Manager) CapabilityHandler {

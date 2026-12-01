@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"MaiGo/internal/chat/session"
+	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/plugin_runtime"
 	"MaiGo/internal/services"
@@ -174,6 +175,9 @@ func (s *Sender) SendPluginMessage(ctx context.Context, req pluginruntime.Plugin
 		ReplyToMessageID: req.ReplyMessageID,
 		Kind:             req.Kind,
 	}
+	if req.Kind == "forward" {
+		request.Forward = messagecomponent.ForwardNodeFromPluginData(req.ForwardNodes)
+	}
 	options := services.SendOptions{
 		Typing:               typing,
 		SetReply:             req.SetReply,
@@ -210,7 +214,7 @@ func (s *Sender) segmentsForRequest(req pluginruntime.PluginSendRequest) ([]plat
 	case "hybrid":
 		return s.segmentsFromMaps(req.HybridNodes)
 	case "forward":
-		nodes, err := platformio.ForwardNodesFromPluginMessages(req.ForwardNodes, s.segmentFromMap)
+		nodes, err := platformio.ForwardNodesFromPluginMessages(req.ForwardNodes, s.forwardSegmentFromMap)
 		if err != nil {
 			return nil, err
 		}
@@ -307,6 +311,50 @@ func (s *Sender) segmentFromMap(node map[string]any) (platformio.Segment, error)
 	default:
 		return platformio.Segment{}, fmt.Errorf("hybrid 不支持的段类型: %s", kind)
 	}
+}
+
+func (s *Sender) forwardSegmentFromMap(node map[string]any) (platformio.Segment, error) {
+	data := node["data"]
+	kind := strings.ToLower(strings.TrimSpace(asString(node["type"])))
+	switch kind {
+	case "forward":
+		rawNodes, _ := data.([]any)
+		nodes := make([]map[string]any, 0, len(rawNodes))
+		for _, raw := range rawNodes {
+			if item, ok := raw.(map[string]any); ok {
+				nodes = append(nodes, item)
+			}
+		}
+		children, err := platformio.ForwardNodesFromPluginMessages(nodes, s.forwardSegmentFromMap)
+		return platformio.Segment{Kind: platformio.SegmentForward, ForwardNodes: children}, err
+	case "image", "emoji", "voice":
+		encoded := asString(node["binary_data_base64"])
+		if encoded != "" {
+			return platformio.Segment{Kind: platformio.SegmentKind(kind), Extra: map[string]string{"base64": encoded}}, nil
+		}
+		if kind == "voice" {
+			return platformio.Segment{Kind: platformio.SegmentVoice, URL: asString(data)}, nil
+		}
+	case "reply":
+		id := firstNonEmpty(customDataValue(data, "target_message_id"), asString(data), asString(node["target_message_id"]))
+		return platformio.Segment{Kind: platformio.SegmentReply, Text: id}, nil
+	case "file":
+		file, ok := data.(map[string]any)
+		if !ok {
+			return platformio.Segment{Kind: platformio.SegmentFile, Text: asString(data)}, nil
+		}
+		extra := make(map[string]string, len(file))
+		for key, value := range file {
+			extra[key] = asString(value)
+		}
+		return platformio.Segment{Kind: platformio.SegmentFile, Text: extra["name"], URL: extra["url"], Extra: extra, Data: file}, nil
+	case "text", "at", "face":
+	case "dict":
+		return platformio.Segment{Kind: platformio.SegmentDict, Data: data}, nil
+	default:
+		return platformio.Segment{Kind: platformio.SegmentDict, Data: node}, nil
+	}
+	return s.segmentFromMap(node)
 }
 
 func plainTextForRequest(req pluginruntime.PluginSendRequest) string {
