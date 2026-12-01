@@ -251,14 +251,14 @@ jobs:
               "${DEPLOY_USER}@${DEPLOY_HOST}" "${GITHUB_SHA}"
 
       # ssh 已同步返回部署结果，此时才清理；并发由 maigo-deploy 串行化，
-      # 保留最新 10 个 rolling-* 供回看与过渡期兜底。
+      # 保留最新 3 个 rolling-* 供回看与过渡期兜底。
       - name: 清理旧滚动 Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           gh release list --limit 100 --json tagName,createdAt \
-            | jq -r 'map(select(.tagName | startswith("rolling-"))) | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+            | jq -r 'map(select(.tagName | startswith("rolling-"))) | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
             | while read -r tag; do
                 [ -n "$tag" ] || continue
                 echo "清理 ${tag}"
