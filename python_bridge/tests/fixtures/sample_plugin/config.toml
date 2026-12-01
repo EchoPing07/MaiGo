@@ -1,8 +1,0 @@
-[plugin]
-enabled = true
-config_version = "1.0.0"
-
-[sample]
-message = "hello"
-count = 3
-mode = "a"
