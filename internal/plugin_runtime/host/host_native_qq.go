@@ -76,30 +76,21 @@ type qqOfficialAPIInvoker struct {
 }
 
 func (i qqOfficialAPIInvoker) InvokeAPI(ctx context.Context, pluginID, componentName string, args map[string]any, timeoutMS int64) (map[string]any, error) {
-	_ = timeoutMS
 	if i.host == nil {
 		return nil, fmt.Errorf("Host 未初始化")
 	}
-	// identity 只走 snowluma LocalAPI 短路；未就绪则跳过，绝不落到 Python 插件运行时
-	apis := i.host.APIRegistry()
-	if apis == nil {
-		return nil, fmt.Errorf("snowluma LocalAPI 未就绪")
-	}
-	entry := apis.GetAPI(pluginID, componentName, "", false)
+	entry := i.host.APIRegistry().GetAPI(pluginID, componentName, "1", false)
 	if entry == nil {
-		return nil, fmt.Errorf("snowluma LocalAPI 未就绪")
+		return nil, fmt.Errorf("OneBot 身份查询 API 未就绪")
 	}
-	handler := entry.LocalHandler()
-	if handler == nil {
-		return nil, fmt.Errorf("snowluma LocalAPI 未就绪")
-	}
-	if args == nil {
-		args = map[string]any{}
-	}
-	result, err := handler(ctx, pluginID, componentName, args)
+	response, err := i.host.InvokeAPI(ctx, pluginID, entry.HandlerName, args, timeoutMS)
 	if err != nil {
 		return nil, err
 	}
+	if response.Error != nil {
+		return nil, fmt.Errorf("%s", envelopeErrorMessage(response.Error, "OneBot 身份查询 API 调用失败"))
+	}
+	result := response.Payload["result"]
 	if result == nil {
 		return map[string]any{}, nil
 	}

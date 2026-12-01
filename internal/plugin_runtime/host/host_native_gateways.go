@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"MaiGo/internal/platform_io/drivers/qq_official"
-	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/platform_io/drivers/telegram"
 	"MaiGo/internal/platform_io/drivers/weixin_clawbot"
 	"MaiGo/internal/plugin_runtime/protocol"
@@ -19,7 +18,6 @@ func (h *Host) EnsureNativeMessageGateways() {
 	if h == nil || h.components == nil {
 		return
 	}
-	h.ensureNativeMessageGateway(snowluma.PluginID, snowluma.GatewayName, snowluma.PlatformQQ, snowluma.RouteTypeDuplex, "", "SnowLuma / NapCat 正向 WebSocket 双工消息网关")
 	h.ensureNativeMessageGateway(telegram.PluginID, telegram.GatewayName, telegram.PlatformTelegram, telegram.RouteTypeDuplex, telegram.ProtocolBotAPI, "Telegram Bot API 双向消息网关")
 	h.ensureNativeMessageGateway(qq_official.PluginID, qq_official.GatewayName, qq_official.PlatformQQ, qq_official.RouteTypeDuplex, qq_official.ProtocolOfficial, "QQ 官方机器人群聊与单聊消息网关")
 	for _, name := range weixin_clawbot.AllGatewayNames() {

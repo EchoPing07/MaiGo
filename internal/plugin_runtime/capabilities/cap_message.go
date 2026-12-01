@@ -2,7 +2,10 @@ package capabilities
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +13,7 @@ import (
 
 	"MaiGo/internal/common/database"
 	commonutils "MaiGo/internal/common/utils"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 func pluginTimeRange(args map[string]any) (time.Time, time.Time) {
@@ -135,6 +139,27 @@ func makeMessageGetByIDHandler(mem *memory.Manager) CapabilityHandler {
 		if rawID == "" {
 			return capabilityFailure("缺少必要参数 message_id"), nil
 		}
+		if resolve, _ := args["resolve_external_id"].(bool); resolve {
+			chatID := strings.TrimSpace(coalesceString(args, "chat_id", "stream_id", "session_id"))
+			sessionID, err := resolvePluginChatSessionID(ctx, mem, chatID)
+			if err != nil {
+				return capabilityFailure("%s", err.Error()), nil
+			}
+			row, err := mem.FindMessageBySessionIDAndMessageID(ctx, sessionID, rawID)
+			if err != nil || row == nil {
+				return map[string]any{"success": true, "message": nil}, nil
+			}
+			message := serializePluginMessages([]memory.MessageLog{*row})[0]
+			message["external_user_id"] = row.ExternalUserID
+			if raw, _ := args["include_raw_message"].(bool); raw {
+				content, err := pluginMessageContent(row)
+				if err != nil {
+					return capabilityFailure("%s", err.Error()), nil
+				}
+				message["raw_message"] = content
+			}
+			return map[string]any{"success": true, "message": message}, nil
+		}
 		messageID, err := strconv.ParseInt(rawID, 10, 64)
 		if err != nil {
 			return map[string]any{"success": true, "message": nil}, nil
@@ -155,6 +180,35 @@ func makeMessageGetByIDHandler(mem *memory.Manager) CapabilityHandler {
 		}
 		return map[string]any{"success": true, "message": serializePluginMessages([]memory.MessageLog{row})[0]}, nil
 	}
+}
+
+func pluginMessageContent(row *memory.MessageLog) ([]map[string]any, error) {
+	var content []map[string]any
+	if len(row.RawContent) == 0 || msgpack.Unmarshal(row.RawContent, &content) != nil || len(content) == 0 {
+		return nil, fmt.Errorf("消息 %d 缺少转发内容", row.MessageID)
+	}
+	for _, segment := range content {
+		if segment["type"] != "image" && segment["type"] != "emoji" || stringValue(segment["binary_data_base64"]) != "" {
+			continue
+		}
+		hash := stringValue(segment["hash"])
+		for _, ref := range row.MediaRefs {
+			if hash == "" || ref.Hash != hash {
+				continue
+			}
+			info, err := os.Stat(ref.Path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<20 {
+				return nil, fmt.Errorf("无法读取消息 %d 的转发图片", row.MessageID)
+			}
+			raw, err := os.ReadFile(ref.Path)
+			if err != nil {
+				return nil, err
+			}
+			segment["binary_data_base64"] = base64.StdEncoding.EncodeToString(raw)
+			break
+		}
+	}
+	return content, nil
 }
 
 func makeMessageGetByTimeInChatHandler(mem *memory.Manager) CapabilityHandler {

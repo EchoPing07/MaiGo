@@ -62,6 +62,8 @@ jobs:
                 go build -tags=rlottie -trimpath \
                 -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION} -X MaiGo/internal/common/version.revision=${GITHUB_SHA}" \
                 -o dist/maigo .
+              CGO_ENABLED=1 CGO_LDFLAGS="-static -lwebp -lsharpyuv -lm" \
+                sh plugins/snowluma_adapter/build.sh dist/bundled-plugins/maibot-team_snowluma-adapter
               cp -a /usr/local/share/licenses/rlottie dist/rlottie-licenses
             '
 
@@ -112,6 +114,7 @@ jobs:
 
           # 仓库内非内置插件随包发布；deploy.sh 会同步到实例 plugins/
           mkdir -p "$stage/bundled-plugins"
+          cp -a dist/bundled-plugins/. "$stage/bundled-plugins/"
           if [ -d plugins ]; then
             for plugin_dir in plugins/*; do
               [ -d "$plugin_dir" ] || continue
@@ -123,6 +126,7 @@ jobs:
               plugin_id="$(python -c "import json,sys; m=json.load(open(sys.argv[1],encoding='utf-8')); info=m.get('plugin_info') if isinstance(m.get('plugin_info'), dict) else {}; print((m.get('id') or info.get('id') or info.get('plugin_id') or '').strip())" "$plugin_dir/_manifest.json")"
               [ -n "$plugin_id" ] || continue
               dest_name="${plugin_id//./_}"
+              [ ! -f "$stage/bundled-plugins/$dest_name/_manifest.json" ] || continue
               mkdir -p "$stage/bundled-plugins/$dest_name"
               tar -C "$plugin_dir" \
                 --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' \
@@ -139,6 +143,10 @@ jobs:
             chmod +x "$stage/host-scripts/$script"
           done
           name="maigo-${version}-linux-amd64"
+          adapter="$stage/bundled-plugins/maibot-team_snowluma-adapter"
+          adapter_version="$(jq -r .version "$adapter/_manifest.json")"
+          (cd "$adapter" && python -m zipfile -c "$GITHUB_WORKSPACE/maigo-onebot-${adapter_version}-linux-amd64.zip" \
+            _manifest.json config.toml README.md assets bin)
           tar -C "$stage" -czf "$name.tar.gz" .
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           cat "$name.tar.gz.sha256"
@@ -150,6 +158,7 @@ jobs:
           path: |
             maigo-*.tar.gz
             maigo-*.tar.gz.sha256
+            maigo-onebot-*.zip
           retention-days: 14
 
       # main 推送每次出独立 rolling-<短提交> 预发布，下载 URL 随之变化，镜像无法命中旧包；
@@ -176,10 +185,10 @@ jobs:
           if [ "$rolling" -eq 1 ]; then
             # 同一提交重跑时 tag 已存在，覆盖资产兜底。
             if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 --clobber
+              gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 maigo-onebot-*.zip --clobber
             else
               gh release create "$tag" --target "$GITHUB_SHA" --draft=false --prerelease --title "滚动构建（main）" \
-                --notes "$notes" maigo-*.tar.gz maigo-*.tar.gz.sha256
+                --notes "$notes" maigo-*.tar.gz maigo-*.tar.gz.sha256 maigo-onebot-*.zip
             fi
             # 确认 Release 已发布且当前构建资产与公开页面可读。
             for attempt in 1 2 3 4 5; do
@@ -198,10 +207,10 @@ jobs:
             echo "${tag} Release 未就绪或公开页面不可读" >&2
             exit 1
           elif gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 --clobber
+            gh release upload "$tag" maigo-*.tar.gz maigo-*.tar.gz.sha256 maigo-onebot-*.zip --clobber
           else
             gh release create "$tag" --title "$tag" --notes "$notes" \
-              maigo-*.tar.gz maigo-*.tar.gz.sha256
+              maigo-*.tar.gz maigo-*.tar.gz.sha256 maigo-onebot-*.zip
           fi
 
   # 只发一条触发消息（提交号），发布包由服务器自己从镜像加速源拉取

@@ -14,17 +14,36 @@ import (
 
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/qq_official"
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/internal/plugin_runtime/artifact"
 	"MaiGo/internal/plugin_runtime/capabilities"
 	"MaiGo/internal/plugin_runtime/host"
 	"MaiGo/internal/plugin_runtime/hostports"
+	"MaiGo/plugins/snowluma_adapter/driver"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
 
 func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	root := t.TempDir()
+	packageDir := filepath.Join(root, "plugins", snowluma.DirectoryName)
+	executable := artifact.NativeEntrypoint(packageDir)
+	if err := os.MkdirAll(filepath.Dir(executable), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runNativePluginCommand(t, repo, "go", "build", "-o", executable, "./plugins/snowluma_adapter")
+	manifest, err := os.ReadFile(filepath.Join(repo, "plugins", "snowluma_adapter", "_manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packageDir, "_manifest.json"), manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
 	defer cancel()
 	var qqConnections, oneBotSends atomic.Int32
 	closeFirstQQ := make(chan struct{})
@@ -75,12 +94,12 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 				Name   string `json:"action"`
 				Echo   string `json:"echo"`
 				Params struct {
-					GroupID     int64  `json:"group_id"`
+					GroupID     any    `json:"group_id"`
 					MessageID   any    `json:"message_id"`
 					MessageType string `json:"message_type"`
 					Message     []struct {
-						Type string            `json:"type"`
-						Data map[string]string `json:"data"`
+						Type string         `json:"type"`
+						Data map[string]any `json:"data"`
 					} `json:"message"`
 				} `json:"params"`
 			}
@@ -94,8 +113,8 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 			case "get_version_info":
 				data = map[string]any{"app_name": "SnowLuma"}
 			case "send_msg":
-				if action.Params.GroupID != 12345 || action.Params.MessageType != "group" || len(action.Params.Message) != 2 ||
-					action.Params.Message[0].Type != "at" || action.Params.Message[0].Data["qq"] != "23456" ||
+				if fmt.Sprint(action.Params.GroupID) != "12345" || action.Params.MessageType != "group" || len(action.Params.Message) != 2 ||
+					action.Params.Message[0].Type != "at" || fmt.Sprint(action.Params.Message[0].Data["qq"]) != "23456" ||
 					action.Params.Message[1].Type != "text" || action.Params.Message[1].Data["text"] != "partner reply" {
 					t.Errorf("invalid plugin outbound message: %+v", action.Params)
 					return
@@ -123,7 +142,6 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	root := t.TempDir()
 	t.Setenv("MAIBOT_INSTANCE_DIR", root)
 	pluginHost := host.NewHost()
 	pluginHost.SetInstanceRoot(root)
@@ -136,6 +154,13 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 	}
 	defer manager.Stop(ctx)
 	pluginHost.SetMessageGatewayPort(hostports.NewGateway(manager, nil))
+	manager.SetPluginGatewayInvoker(func(ctx context.Context, pluginID, component string, args map[string]any, timeoutMS int64) (map[string]any, error) {
+		reply, err := pluginHost.InvokeMessageGateway(ctx, pluginID, component, args, timeoutMS)
+		if len(reply.Error) > 0 {
+			return nil, fmt.Errorf("gateway: %v", reply.Error)
+		}
+		return reply.Payload, err
+	})
 	if _, err := host.RegisterHostCapabilities(pluginHost, host.HostCapabilityDeps{}); err != nil {
 		t.Fatal(err)
 	}
@@ -151,10 +176,6 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 		registration platformio.NativeRegistration
 		config       string
 	}{
-		{
-			platformio.NativeRegistration{PluginID: snowluma.PluginID, DirectoryName: snowluma.DirectoryName, DefaultConfig: snowluma.DefaultConfigMap(), Factory: snowluma.NewFactoryStandalone()},
-			fmt.Sprintf("[plugin]\nenabled = true\n[client]\nserver = %q\nport = %s\n", server, port),
-		},
 		{
 			platformio.NativeRegistration{PluginID: qq_official.PluginID, DirectoryName: qq_official.DirectoryName, DefaultConfig: qq_official.DefaultConfigMap(), Factory: qq_official.NewFactoryStandalone()},
 			fmt.Sprintf("[plugin]\nenabled = true\n[qq_official]\napp_id = 'local-app'\napp_secret = 'local-secret'\napi_base_url = %q\n[advanced]\nreconnect_delay_sec = 1\n", qqServer.URL),
@@ -184,6 +205,14 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(packageDir, "config.toml"), []byte(fmt.Sprintf("[plugin]\nenabled = true\n[client]\nserver = %q\nport = %s\n", server, port)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pluginHost.StartGoPlugins(ctx)
+	if pluginHost.LoadedPluginVersions()[snowluma.PluginID] != "1.3.3" {
+		t.Fatalf("Go plugin unavailable: %v", pluginHost.PluginLoadFailureReasons())
+	}
+
 	waitReady := func(pluginID, gateway, account string, ready func() bool) {
 		t.Helper()
 		ticker := time.NewTicker(20 * time.Millisecond)
@@ -220,14 +249,22 @@ func TestNativeGatewayReconnectPreservesPluginSending(t *testing.T) {
 	payload, _ := result.(map[string]any)
 	action, _ := payload["result"].(map[string]any)
 	receipt, _ := action["data"].(map[string]any)
-	if err != nil || payload["success"] != true || receipt["message_id"] != int64(9876) || oneBotSends.Load() != 1 {
+	if err != nil || payload["success"] != true || fmt.Sprint(receipt["message_id"]) != "9876" || oneBotSends.Load() != 1 {
 		t.Fatalf("plugin send did not return a real receipt after reconnect: %#v, %v", result, err)
 	}
-	if err := pluginHost.NativeTeardown(ctx, snowluma.PluginID); err != nil {
-		t.Fatal(err)
+	route := platformio.RouteKey{Platform: "qq", AccountID: "10001"}
+	batch := manager.SendMessage(ctx, platformio.OutboundMessageEnvelope{
+		InternalMessageID: "onebot-go-send", RouteKey: route, ChatType: platformio.ChatTypeGroup, TargetID: "12345",
+		Segments: []platformio.Segment{{Kind: platformio.SegmentAt, AtUserID: "23456"}, {Kind: platformio.SegmentText, Text: "partner reply"}},
+	}, route)
+	if sent := batch.SentReceipts(); len(sent) != 1 || sent[0].ExternalMessageID != "9876" || oneBotSends.Load() != 2 {
+		t.Fatalf("Go gateway did not route the outbound message: %+v", batch)
+	}
+	if result, err := pluginHost.UnloadPlugins(ctx, []string{snowluma.PluginID}, "test"); err != nil || !result.Success {
+		t.Fatalf("unload: %+v %v", result, err)
 	}
 	if native.IsStarted(snowluma.PluginID) || manager.GetDriver(platformio.BuildPluginGatewayDriverID(snowluma.PluginID, snowluma.GatewayName)) != nil ||
 		pluginHost.APIRegistry().GetAPI(snowluma.PluginID, sendAPI, "", false) != nil {
-		t.Fatal("teardown left a native connection, driver or API registered")
+		t.Fatal("unload left a connection, driver or API registered")
 	}
 }

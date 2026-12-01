@@ -6,16 +6,16 @@ import (
 
 // RuntimeState 网关就绪与路由开关；断连时 routing 复位为 true
 type RuntimeState struct {
-	mu                 sync.Mutex
-	connected          bool
-	accountID          string
-	scope              string
-	detectedProtocol   string
-	routingEnabled     bool
-	reportedRouting    *bool
-	reportedProtocol   string
-	reportedAccountID  string
-	reportedScope      string
+	mu                sync.Mutex
+	connected         bool
+	accountID         string
+	scope             string
+	detectedProtocol  string
+	routingEnabled    bool
+	reportedRouting   *bool
+	reportedProtocol  string
+	reportedAccountID string
+	reportedScope     string
 }
 
 func NewRuntimeState() *RuntimeState {

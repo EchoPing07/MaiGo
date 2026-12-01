@@ -24,8 +24,8 @@ func Open(ctx context.Context, artifact Prepared, handler sdk.Handler) (*Process
 	cmd := exec.Command(artifact.Executable)
 	cmd.Dir = filepath.Dir(artifact.Executable)
 	cmd.Stderr = os.Stderr
-	cmd.Env = []string{}
-	for _, key := range []string{"SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "TZ"} {
+	cmd.Env = []string{sdk.StreamFramesEnv + "=1"}
+	for _, key := range []string{"SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "TMPDIR", "TZ"} {
 		if value, exists := os.LookupEnv(key); exists {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
@@ -71,6 +71,9 @@ func Open(ctx context.Context, artifact Prepared, handler sdk.Handler) (*Process
 	if err != nil {
 		process.Close()
 		return nil, err
+	}
+	if process.Metadata.StreamFrames {
+		process.peer.EnableStreamFrames()
 	}
 	return process, nil
 }

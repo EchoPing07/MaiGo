@@ -1,0 +1,21 @@
+{
+  "manifest_version": 2,
+  "id": "maibot-team.snowluma-adapter",
+  "version": "1.3.3",
+  "name": "OneBot 适配器",
+  "description": "QQ OneBot v11 适配器，支持通用标准模式和特殊适配",
+  "author": { "name": "MaiBot Team", "url": "https://github.com/Mai-with-u/MaiBot-SnowLuma-Adapter" },
+  "license": "GPL-3.0-or-later",
+  "urls": { "repository": "https://github.com/huntersxy/MaiGo" },
+  "plugin_type": "adapter",
+  "display": { "icon": { "type": "local", "value": "assets/icon-v2.png" } },
+  "host_application": { "min_version": "1.4.4", "max_version": "1.4.99" },
+  "sdk": { "min_version": "2.23.0", "max_version": "2.98.99" },
+  "dependencies": [],
+  "capabilities": [
+    "runtime.set_status_badges", "chat.get_all_streams", "chat.open_session",
+    "component.enable", "component.disable", "message.get_by_id",
+    "maisaka.context.resolve_image", "send.forward"
+  ],
+  "i18n": { "default_locale": "zh-CN", "supported_locales": ["zh-CN", "en-US"] }
+}

@@ -2,7 +2,7 @@
 
 > **文档定位**：本文是 **MaiGo 适配器模块**在仓库中的唯一总入口与权威介绍文档，全部内容基于当前本地 `main`（`7e91a42`）真实代码实现核对编写。
 >
-> **核心结论**：MaiGo 的外部平台接入以 `internal/platform_io` 作为统一路由与策略中枢，承载 **四类进程内 Go 原生适配器**（`snowluma`、`qq_official`、`telegram`、`weixin_clawbot`）、**`maim_message` WS 汇聚驱动**（`maim_bridge`）、**插件消息网关驱动**（`PluginPlatformDriver`）与**旧链广播兜底驱动**（`LegacyPlatformDriver`）。四类官方/OneBot 适配器在运行期不再依赖 Python 插件进程，但继续通过 `Host` 注册组件、配置表单、LocalAPI 与 WebUI 扩展，实现与原版 WebUI 的无缝对齐。
+> **核心结论**：MaiGo 的外部平台接入以 `internal/platform_io` 作为统一路由与策略中枢，承载 **独立 Go OneBot 插件**与**三类进程内 Go 原生适配器**（`qq_official`、`telegram`、`weixin_clawbot`）、**`maim_message` WS 汇聚驱动**（`maim_bridge`）、**插件消息网关驱动**（`PluginPlatformDriver`）与**旧链广播兜底驱动**（`LegacyPlatformDriver`）。这些 Go 适配器通过 `Host` 注册组件、配置表单、LocalAPI 与 WebUI 扩展，实现与原版 WebUI 的无缝对齐。
 
 ---
 
@@ -10,10 +10,10 @@
 
 | 维度 | MaiBot 上游（Python） | MaiGo 当前实现 |
 | --- | --- | --- |
-| **四大主流适配器运行态** | 以 Python 插件形式运行在插件 Runner 子进程中，经 MsgPack RPC 与宿主 `PlatformIOManager` 通信 | **进程内原生 Go 化**（`internal/platform_io/drivers/{snowluma,qq_official,telegram,weixin_clawbot}`），由 `NativeRuntime` 管理生命周期并直接注入 `PlatformIOManager` |
+| **适配器运行态** | Python 插件通过宿主消息网关接入 | OneBot 通过独立 Go 进程提供消息网关。QQ 官方、Telegram、微信 ClawBot 由进程内 NativeRuntime 管理。 |
 | **出站执行路径** | 所有插件网关出站统一经过 `PluginPlatformDriver` -> RPC 调用 Python `MESSAGE_GATEWAY` 组件 | 进程内原生适配器通过 `NativeGatewaySpec` 注册为 `nativeGatewayDriver`，出站直接调用各驱动独立的 `Adapter.Send`，不走子进程 RPC；同时强制 `Kind = "plugin"` 与 `Metadata["plugin_type"] = "adapter"` 以对齐 WebUI |
 | **入站路径** | 插件网关调用 `host.route_message` RPC 注入宿主 | 原生适配器直接调用注入的 `InboundSink`（`hostports.Gateway.ReceiveGatewayMessage`）完成策略评估、去重并进入聊天主链；`maim_bridge` 与 `PluginPlatformDriver` 则走 `Manager.RouteInbound` 的异步后台分发队列 |
-| **配置与启停门闩** | 依赖 Runner 加载插件后检查 `plugin.enabled` | `Host.StartNativeRuntimeIfEnabled` 与 WebUI 配置保存路径均先调用 `validateNativePluginConfig`（如 SnowLuma 通过 `ParseSettings` / `schema.go` 对齐上游 Pydantic 严格类型、枚举与范围校验，非法配置直接报错阻断，不再静默回退）；**`enabled = false` 时绝不构造 Adapter、绝不拨号/轮询**；未启用时仍由 `EnsureNativeMessageGateways` 与 `EnsureSnowlumaLocalAPIs` 提前占位 |
+| **配置与启停门闩** | 插件按 `plugin.enabled` 管理连接 | OneBot 用 `plugin.validate_config` 校验 `ParseSettings` 支持的类型、枚举和范围。进程内适配器使用 `validateNativePluginConfig`。启用配置通过校验后才启动连接。 |
 | **协议与媒体编解码** | Python `aiohttp`/`Pillow`/`rlottie-python` | 纯 Go HTTP/WS 客户端 + `go-webp` / FFmpeg 媒体转换；`internal/platform_io/media.go` 与 `snowluma/inbound_image.go` 通过 `AdapterMediaHTTPClient`（对本地/环回/私网主机直连绕过环境代理）与 256 KiB 分块流式 `ReadMediaStream` 拉取媒体（取消仅公网与 64 MiB 硬限，保留 QQ 官方/Telegram/微信各自官方协议上限）；Linux/Docker 发行版通过 CGO 静态链接 `rlottie`（`-tags=rlottie`）渲染 Telegram `.tgs` 贴纸 |
 | **配置整数与协议字段边界** | Python 任意精度整数与动态字典 | 通用 JSON 整数存为 `int64`（超限保留 `json.Number`）；Telegram Chat/Message ID 与 UTF-16 偏移按协议发整数；QQ 文件/分片大小按协议发字符串；消息 ID 在宿主模型中统一为字符串 |
 
@@ -40,7 +40,7 @@ flowchart TB
     end
 
     subgraph Drivers["底层驱动实现 (internal/platform_io/drivers)"]
-        Snow["snowluma (OneBot/NapCat WS)<br/>platform=qq"]
+        Snow["snowluma (Go 插件)<br/>platform=qq"]
         QQ["qq_official (QQ 官方 WS+OpenAPI)<br/>platform=qq"]
         TG["telegram (Bot API 长轮询)<br/>platform=telegram"]
         WX["weixin_clawbot (iLink 16 槽位)<br/>platform=weixin_clawbot"]
@@ -74,7 +74,7 @@ flowchart TB
 | `internal/platform_io/legacy_driver.go` | `LegacyPlatformDriver`、`SyncLegacySendDrivers` | 维护 `webui`、`internal` 等内部/旧链平台广播兜底驱动（`legacy.send.<platform>`） |
 | `internal/platform_io/drivers/maim_bridge` | `maimbridge.Adapter`、`Hub`、`RouteHub` | 对接 `internal/common/message_server/server` 的 `maim_message` WS 汇聚连接，支持按 `RouteKey` 精确路由或回退平台广播 |
 | `internal/platform_io/drivers/onebot` | `ConversationMessage`、QFace/媒体/身份模型 | 平台无关的会话消息结构与 QQ 表情/媒体辅助模型（不直接持网络传输） |
-| `internal/platform_io/drivers/snowluma` | `Adapter`、`ActionService`、`QueryService`、`Router` | OneBot v11 / NapCat / Lagrange / LLOneBot 正向 WebSocket 原生驱动 |
+| `plugins/snowluma_adapter/driver` | `Adapter`、`ActionService`、`QueryService`、`Router` | OneBot v11 / NapCat / Lagrange / LLOneBot 正向 WebSocket 原生驱动 |
 | `internal/platform_io/drivers/qq_official` | `Adapter`、`Client`、`Transport`、`IdentityBridge`、`QRLogin` | QQ 开放平台官方机器人 WebSocket + OpenAPI 原生驱动 |
 | `internal/platform_io/drivers/telegram` | `Adapter`、`Client`、`Poller`、`Store` | Telegram Bot API 长轮询原生驱动（SQLite 状态库 `telegram.sqlite3`） |
 | `internal/platform_io/drivers/weixin_clawbot` | `Orchestrator`、`SlotAdapter`、`AccountConnection`、`Store` | 微信 ClawBot / iLink 多账号（最多 16 槽）原生驱动 |
@@ -84,18 +84,19 @@ flowchart TB
 
 ## 3. 驱动类型与内置适配器矩阵
 
-### 3.1 四类进程内原生适配器（`KnownNativeAdapterIDs`）
+### 3.1 三类进程内原生适配器（`KnownNativeAdapterIDs`）
 
-`internal/plugin_runtime/native_adapter_register.go` 在启动时向 `DefaultNativeRuntime()` 登记以下四个原生适配器：
+`internal/plugin_runtime/native_adapter_register.go` 在启动时向 `DefaultNativeRuntime()` 登记以下三个原生适配器：
 
 | 插件 ID（`PluginID`） | 网关名（`GatewayName`） | 平台 / 协议 | 配置目录与默认版本 | 专属组件 / LocalAPI / 核心能力 |
 | --- | --- | --- | --- | --- |
-| `maibot-team.snowluma-adapter` | `snowluma_gateway` | `qq` / 动态识别（NapCat 等） | `<instance>/plugins/maibot-team_snowluma-adapter/config.toml`（`2.8.0`） | 注册 `identity_observations`、`identity_only_lease`、`adapter.avatar.get`、`adapter.files.resolve` 及全量 `adapter.napcat.*`（含 `adapter.snowluma.*` / `adapter.onebot.*` 别名）；支持合并转发（`visitedIDs`/`visitedPtrs` 递归防环，无 5 层截断）、消息正则过滤（`filters.go` 将 Python 占有量词 `++`/`*+`/`?+`/`{m,n}+` 与内联标志 `(?a)`/`(?u)`/`(?L)` 等转译为 `regexp2` 等价语法）、戳一戳、表情贴纸、精华/禁言/撤回与群查询 |
 | `Mai-with-u.qq-adapter` | `qq_official_gateway` | `qq` / `qq_official` | `<instance>/config/builtin_plugins/qq_official_adapter/config.toml`（`0.5.4`） | 长 ID 映射（`id_map`）、三条指纹身份匹配（桥接 `snowluma` LocalAPI）、`REFIDX` 与被动回复窗口序号；注册 `/assign_id`、`/assign_group_id` 命令，禁言/踢人/撤回工具与 `adapter.qq_official.*` API，扫码登录 widget 与自定义映射页 `webui/mappings.html` |
 | `maibot-team.telegram-adapter` | `telegram_gateway` | `telegram` / `telegram_bot_api` | `<instance>/config/builtin_plugins/telegram_adapter/config.toml`（`0.1.0`） | 长 ID 与论坛话题（`thread_id`）、UTF-16 `@` 偏移、相册与转发、显式引用、`rlottie` TGS 入站与 APNG/WebP 转 GIF 出站；注册 `telegram_set_reaction` 工具、`telegram_reply_typing` Hook（`maisaka.replyer.before_request`）、`adapter.avatar.get` API 与 `reconnect` widget |
 | `maibot-team.weixin-clawbot-adapter` | `weixin_clawbot_gateway` 及 `_1`..`_15` | `weixin_clawbot` / `weixin_ilink` | `<instance>/config/builtin_plugins/weixin_clawbot_adapter/config.toml`（`0.2.0`） | 由单 `Orchestrator` 管理 **16 个账号槽位**（每个槽位独立 `SlotAdapter`、持久化去重游标与 iLink 图片 AES 加解密）；注册 `accounts` / `add_account` / `rename_account` / `login_account` / `remove_account` LocalAPI 与账号管理页 `web/accounts.html` |
 
 ### 3.2 汇聚驱动、插件网关驱动与内部聊天通道
+
+- **OneBot（SnowLuma）** 使用独立的 `go_native` 进程，声明 `snowluma_gateway`、`adapter.napcat.*`、身份查询 API 和会话工具。连接、配置和启停由原版 WebUI 管理。通过 [OneBot 发布包](plugins/snowluma_adapter/README.md) 独立安装和升级。
 
 - **`legacy.maimmsg`（`maim_bridge.Adapter`）**：在主配置文件启用 `maim_message` WS 服务时注册，设置 `allow_any_platform = true`。不绑定固定 `platform`，支持通过 `RouteHub` 按 `(platform, account_id, scope)` 精确投递，精确连接不存在时回退至平台级广播；入站经 `maim_bridge.InboundFromMessageBase` 进入 `Manager.RouteInbound`。
 - **`PluginPlatformDriver`（`gateway:<plugin_id>:<gateway_name>`）**：供插件通过 `MESSAGE_GATEWAY` 组件接入新平台。网关声明就绪后由 `Host.UpdateMessageGatewayStateContext` 注册驱动并绑定路由，出站通过 `Host.InvokeMessageGateway` 调用插件组件，入站通过 `Host.RouteMessage` 注入 `hostports.Gateway`。`go_native` 子进程通道（`host/go_plugins.go`）在生命周期与组件调用中放行 `cap.call`、`host.route_message` 与 `host.update_message_gateway_state`，插件可通过 `sdk.Context.RouteMessage` / `sdk.Context.UpdateMessageGatewayState` 直接接入。
@@ -139,8 +140,8 @@ flowchart TB
 ### 4.4 适配器生命周期、策略与配置监听
 
 - **旧版目录自动迁移**：`bootstrap` 启动早期自动运行 `MigrateQQOfficialAdapter`、`MigrateTelegramAdapter` 与 `MigrateWeixinClawbotAdapter`，将历史放在第三方 `plugins/` 目录中的旧安装数据与配置安全迁移至 `<instance>/config/builtin_plugins/<dir>/` 和 `data/plugins/<plugin_id>/` 并做备份；单个迁移失败仅隔离该适配器，不阻塞宿主启动。
-- **零拨号占位与冷启动**：`RegisterOfficialNativeAdapterPlaceholders` 登记四类适配器 -> `EnsureNativeMessageGateways` 登记网关组件占位 -> `EnsureSnowlumaLocalAPIs` 提前注册 OneBot LocalAPI -> `StartNativeRuntimeIfEnabled` 仅对 `enabled = true` 的适配器构造实例并拨号/启动长轮询。
-- **配置热更新**：`StartNativePluginConfigWatcher` 独立监听四类原生适配器（及 `chinese_typo`）的 `config.toml`，变更后串行进入 `Host.ApplyPluginConfig`；根据配置切换启停或重建连接。
+- **零拨号占位与冷启动**：`RegisterOfficialNativeAdapterPlaceholders` 登记进程内适配器 -> `EnsureNativeMessageGateways` 登记网关组件占位 -> `StartNativeRuntimeIfEnabled` 仅对 `enabled = true` 的适配器构造实例并拨号/启动长轮询。
+- **配置热更新**：`StartNativePluginConfigWatcher` 独立监听进程内原生适配器（及 `chinese_typo`）的 `config.toml`，变更后串行进入 `Host.ApplyPluginConfig`；根据配置切换启停或重建连接。
 - **一键上下线（`/offline` / `/online`）**：`Host.TakeAdaptersOffline` 通过 `NativeTeardown`（停止传输 -> 注销网关驱动 -> 清理 API/组件/Hook -> `StopRuntime`）下线所有适配器并关闭策略阻塞的聊天流；`Host.BringAdaptersOnline` 按原记录恢复启用。
 - **统一黑白名单策略**：由 `AdapterPolicyManager` 读取 `<instance>/config/adapter_policy.toml`，按 `AdapterIdentity`（支持精确实例、插件、网关、平台多级覆盖）判定 `group` 与 `private` 的允许/拒绝名单，同时在入站与出站两道关口强制执行。
 
@@ -218,7 +219,7 @@ func (a *Adapter) Send(ctx context.Context, out platformio.OutboundMessageEnvelo
 go test ./internal/platform_io
 
 # 测试各原生适配器协议编解码（含 SnowLuma 正则转译、严格配置、深层转发与 >64 MiB 环回媒体）与无拨号/无轮询生命周期
-go test ./internal/platform_io/drivers/snowluma
+go test ./plugins/snowluma_adapter/driver
 go test ./internal/platform_io/drivers/qq_official
 go test ./internal/platform_io/drivers/telegram
 go test ./internal/platform_io/drivers/weixin_clawbot

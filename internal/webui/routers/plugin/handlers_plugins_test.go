@@ -6,16 +6,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 
-	platformio "MaiGo/internal/platform_io"
-	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/plugin_market"
 	pluginruntime "MaiGo/internal/plugin_runtime"
+	"MaiGo/internal/plugin_runtime/artifact"
+	"MaiGo/plugins/snowluma_adapter/driver"
 )
 
 func TestWriteInstallFailureCarriesStructuredConflict(t *testing.T) {
@@ -62,8 +63,22 @@ func TestHandlePluginConfigUpdateRejectsInvalidSnowlumaConfig(t *testing.T) {
 	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(pluginDir, "_manifest.json"), []byte(`{"id":"`+snowluma.PluginID+`","name":"snowluma","version":"1.3.3"}`), 0o600); err != nil {
+	repo, err := filepath.Abs("../../../..")
+	if err != nil {
 		t.Fatal(err)
+	}
+	rawManifest, err := os.ReadFile(filepath.Join(repo, "plugins", "snowluma_adapter", "_manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "_manifest.json"), rawManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	executable := artifact.NativeEntrypoint(pluginDir)
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", executable, "./plugins/snowluma_adapter")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build OneBot: %v\n%s", err, out)
 	}
 	initialTOML := "[plugin]\nenabled = false\nconfig_version = \"2.8.0\"\n"
 	configPath := filepath.Join(pluginDir, "config.toml")
@@ -71,27 +86,8 @@ func TestHandlePluginConfigUpdateRejectsInvalidSnowlumaConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prev, hadPrev := platformio.DefaultNativeRuntime().Get(snowluma.PluginID)
-	t.Cleanup(func() {
-		if hadPrev {
-			_ = platformio.DefaultNativeRuntime().Register(prev)
-		} else {
-			platformio.DefaultNativeRuntime().Unregister(snowluma.PluginID)
-		}
-	})
-	if err := platformio.DefaultNativeRuntime().Register(platformio.NativeRegistration{
-		PluginID:      snowluma.PluginID,
-		DirectoryName: snowluma.DirectoryName,
-		ConfigRoot:    pluginDir,
-		GatewayNames:  []string{snowluma.GatewayName},
-		DefaultConfig: snowluma.DefaultConfigMap(),
-		ConfigSchema:  snowluma.ConfigSchemaMap(),
-		Factory:       snowluma.NewFactoryStandalone(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	host := pluginruntime.NewHost()
+	host.SetInstanceRoot(instanceDir)
 	deps := Deps{PluginHost: host, InstanceDir: instanceDir}
 	router := chi.NewRouter()
 	router.Put("/config/{plugin_id}", deps.handlePluginConfigUpdate)

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"MaiGo/internal/platform_io"
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/plugins/snowluma_adapter/driver"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"

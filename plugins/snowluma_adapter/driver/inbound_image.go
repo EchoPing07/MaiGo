@@ -105,7 +105,7 @@ func readInboundMedia(ctx context.Context, ref string) []byte {
 		if err != nil {
 			return nil
 		}
-		response, err := platformio.AdapterMediaHTTPClient(15*time.Second).Do(request)
+		response, err := platformio.AdapterMediaHTTPClient(15 * time.Second).Do(request)
 		if err != nil {
 			return nil
 		}

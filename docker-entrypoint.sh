@@ -25,5 +25,6 @@ fi
 
 export MAIBOT_INSTANCE_DIR="${MAIBOT_INSTANCE_DIR:-/app}"
 export PYTHONDONTWRITEBYTECODE=1
+sh /usr/local/lib/maigo/sync_bundled_plugins.sh /app
 
 exec su-exec maibot:maibot "$@"

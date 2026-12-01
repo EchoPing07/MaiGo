@@ -35,3 +35,16 @@ func (m *ConversationMessage) HasExternalIdentity() bool {
 		strings.TrimSpace(m.ExternalUserID) != "" ||
 		strings.TrimSpace(m.ExternalMessageID) != ""
 }
+
+const SnowLumaPluginID = "maibot-team.snowluma-adapter"
+
+type IdentityObservation struct {
+	Key         string  `json:"key"`
+	AccountID   string  `json:"account_id"`
+	GroupID     string  `json:"group_id"`
+	UserID      string  `json:"user_id"`
+	Timestamp   float64 `json:"timestamp"`
+	Fingerprint string  `json:"fingerprint"`
+	Nickname    string  `json:"nickname"`
+	Cardname    string  `json:"cardname"`
+}

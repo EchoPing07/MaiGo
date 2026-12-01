@@ -148,6 +148,13 @@ func TestNativeGoPluginWebUILifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("inspect", "1.1.0:updated:test.native-go=updated")
+	build("1.3.0")
+	newPackage := nativePluginZipRequest(t, source)
+	newPackage.AddCookie(&http.Cookie{Name: auth.WebUISessionCookieName, Value: testSessionToken})
+	if response := serve(router, newPackage); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "backup_path") {
+		t.Fatalf("ZIP upgrade: %d %s", response.Code, response.Body.String())
+	}
+	call("inspect", "1.3.0:updated:test.native-go=updated")
 	request(http.MethodPost, "/uninstall", updateBody, http.StatusOK, goPluginID)
 	if len(host.ListPlugins()) != 0 {
 		t.Fatal("uninstalled plugin retained its registration")

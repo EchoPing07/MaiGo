@@ -37,6 +37,7 @@ ARG VERSION=dev
 # 整份静态链接，产物不依赖任何系统动态库；sharpyuv 的 gamma 转换需要 libm
 ENV CGO_LDFLAGS="-static -lwebp -lsharpyuv -lm"
 RUN CGO_ENABLED=1 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags=rlottie -trimpath -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION}" -o /out/maigo .
+RUN CGO_ENABLED=1 GOOS=$TARGETOS GOARCH=$TARGETARCH sh plugins/snowluma_adapter/build.sh /out/bundled-plugins/maibot-team_snowluma-adapter
 
 FROM alpine:3.23
 ARG APK_MIRROR
@@ -52,6 +53,8 @@ RUN if [ "$APK_MIRROR" != "dl-cdn.alpinelinux.org" ]; then \
     addgroup -S maibot && adduser -S -G maibot maibot
 WORKDIR /app
 COPY --chown=maibot:maibot --from=build /out/maigo /app/maigo
+COPY --from=build /out/bundled-plugins /app/bundled-plugins
+COPY deploy/host/sync_bundled_plugins.sh /usr/local/lib/maigo/sync_bundled_plugins.sh
 COPY --from=build /usr/local/share/licenses/rlottie /usr/share/licenses/rlottie
 COPY internal/services/html_render/playwright/LICENSE internal/services/html_render/playwright/NOTICE /usr/share/licenses/maigo/playwright/
 COPY plugins/built_in/chinese_typo/*.LICENSE plugins/built_in/chinese_typo/*.NOTICE /usr/share/licenses/maigo/chinese_typo/

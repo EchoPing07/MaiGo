@@ -3,6 +3,7 @@ package pluginmarket
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -75,12 +76,20 @@ func (s *Service) InstallZipArchive(ctx context.Context, readerAt io.ReaderAt, s
 	if err != nil {
 		return nil, err
 	}
-	if pathExists(target) || pathExists(oldTarget) {
-		return nil, conflictError("插件 %s 已安装，请先卸载后再从 ZIP 安装", manifest.ID)
-	}
-	if installed, err := FindInstalledPlugin(pluginsRoot, manifest.ID); err != nil {
+	installed, err := FindInstalledPlugin(pluginsRoot, manifest.ID)
+	if err != nil {
 		return nil, err
-	} else if installed != "" {
+	}
+	if installed != "" && artifact.PackageMode(installed) == artifact.ModeNative && artifact.PackageMode(candidate) == artifact.ModeNative {
+		old, err := requiredManifest(installed)
+		if err != nil {
+			return nil, err
+		}
+		if manifestVersionText(old) != manifest.Version {
+			return s.updateNativeZip(ctx, manifest.ID, candidate, installed)
+		}
+	}
+	if installed != "" || pathExists(target) || pathExists(oldTarget) {
 		return nil, conflictError("插件 %s 已安装，请先卸载后再从 ZIP 安装", manifest.ID)
 	}
 	if artifact.PackageMode(candidate) != "" {
@@ -96,6 +105,32 @@ func (s *Service) InstallZipArchive(ctx context.Context, readerAt io.ReaderAt, s
 		"plugin_id": manifest.ID,
 		"message":   manifest.Name + " 安装成功，请重启麦麦使其生效",
 	}, nil
+}
+
+func (s *Service) updateNativeZip(ctx context.Context, id, candidate, target string) (map[string]any, error) {
+	if err := preserveUserFiles(ctx, target, candidate); err != nil {
+		return nil, err
+	}
+	if err := s.prepareGoPlugin(ctx, candidate); err != nil {
+		return nil, err
+	}
+	dir, err := workDirectory(filepath.Dir(target), updateBackupDirectory)
+	if err != nil {
+		return nil, err
+	}
+	backup := filepath.Join(dir, filepath.Base(target)+"."+randomHex(16))
+	if err := os.Rename(target, backup); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(candidate, target); err != nil {
+		return nil, errors.Join(err, os.Rename(backup, target))
+	}
+	commitCtx := context.WithoutCancel(ctx)
+	if err := s.activateRuntime(commitCtx, id); err != nil {
+		restoreErr := restorePluginDirectory(target, candidate, backup)
+		return nil, nativeActivationFailure(err, s.restoreGoPluginRuntime(commitCtx, id, restoreErr))
+	}
+	return map[string]any{"success": true, "plugin_id": id, "message": "Go 插件更新成功", "backup_path": backup}, nil
 }
 
 // extractZipArchive 对齐 _archive_entries 与解压流程，返回条目与插件根目录

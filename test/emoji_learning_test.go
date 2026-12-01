@@ -9,7 +9,7 @@ import (
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/common/database/migrations"
 	"MaiGo/internal/emoji_system"
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/plugins/snowluma_adapter/driver"
 )
 
 func TestFirstSeenEmojiAppearsInLearningList(t *testing.T) {

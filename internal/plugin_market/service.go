@@ -3,9 +3,13 @@ package pluginmarket
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+
+	"MaiGo/internal/plugin_runtime/artifact"
 )
 
 // Service 插件市场服务，对齐 plugin_market.service 的只读查询与发布版本解析
@@ -119,11 +123,48 @@ func (s *Service) List(ctx context.Context, compatibleOnly bool, forceRefresh bo
 	if err != nil {
 		return CatalogResponse{}, err
 	}
-	plugins := pluginsFromSnapshot(snapshot)
+	plugins := s.filterForeignNativeReleases(pluginsFromSnapshot(snapshot))
 	if compatibleOnly {
 		plugins = filterCompatible(plugins)
 	}
 	return CatalogResponse{Success: true, Metadata: snapshot.Meta, Plugins: plugins}, nil
+}
+
+func (s *Service) filterForeignNativeReleases(items []PluginCatalogItem) []PluginCatalogItem {
+	root, err := resolveInstanceRoot(s.instanceDirectory())
+	if err != nil {
+		return items
+	}
+	dir := filepath.Join(root, "plugins")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return items
+	}
+	repositories := make(map[string]string)
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !artifact.HasNativeEntrypoint(path) {
+			continue
+		}
+		manifest, err := LoadManifestJSON(filepath.Join(path, "_manifest.json"))
+		if err == nil {
+			if repo := updateSourceURL(manifest); repo != "" {
+				repositories[strings.ToLower(strings.TrimSpace(safeString(manifest["id"])))] = repo
+			}
+		}
+	}
+	filtered := make([]PluginCatalogItem, 0, len(items))
+	for _, item := range items {
+		if repo := repositories[strings.ToLower(item.ID)]; repo == "" || samePluginRepository(repo, item.RepositoryURL) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+func samePluginRepository(left, right string) bool {
+	normalize := func(value string) string { return strings.TrimSuffix(strings.TrimRight(value, "/"), ".git") }
+	return strings.EqualFold(normalize(left), normalize(right))
 }
 
 // Search 对齐 search

@@ -7,7 +7,6 @@ import (
 
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/qq_official"
-	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/platform_io/drivers/telegram"
 	"MaiGo/internal/platform_io/drivers/weixin_clawbot"
 )
@@ -16,8 +15,6 @@ func (h *Host) nativeConfigWidgets(ctx context.Context, pluginID, actionID strin
 	switch pluginID {
 	case telegram.PluginID:
 		return h.telegramConfigWidgets(ctx, actionID)
-	case snowluma.PluginID:
-		return h.snowlumaConfigWidgets(ctx, actionID)
 	case qq_official.PluginID:
 		return h.qqOfficialConfigWidgets(ctx, actionID)
 	case weixin_clawbot.PluginID:
@@ -107,46 +104,6 @@ func (h *Host) telegramConfigWidgets(ctx context.Context, actionID string) (map[
 		"states": map[string]any{
 			"connection": widgetState(text, tone, false, true, nil, nil),
 			"reconnect":  widgetState("", "neutral", !configured, true, nil, nil),
-		},
-	}, nil
-}
-
-func (h *Host) snowlumaConfigWidgets(ctx context.Context, actionID string) (map[string]any, error) {
-	widgets := []any{
-		widgetDef("connection", "status", "QQ 连接器状态", nil),
-		widgetDef("reconnect", "action", "重新连接", nil),
-	}
-	snapshot, err := h.inspectNativePluginConfig(snowluma.PluginID, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	enabled := snapshot.Enabled
-	if actionID == "reconnect" {
-		if !enabled {
-			return nil, fmt.Errorf("请先启用适配器")
-		}
-		if err := h.reconnectNativeAdapter(ctx, snowluma.PluginID); err != nil {
-			return nil, err
-		}
-	} else if actionID != "" {
-		return nil, fmt.Errorf("未知配置页操作: %s", actionID)
-	}
-	accountID := ""
-	if adapter, ok := platformio.DefaultNativeRuntime().StartedAdapter(snowluma.PluginID); ok {
-		if typed, ok := adapter.(*snowluma.Adapter); ok && typed.Runtime() != nil {
-			r := typed.Runtime()
-			accountID = r.AccountID()
-		}
-	}
-	text, tone := "未连接，请检查连接配置，并在 SnowLuma / NapCat 客户端完成登录", "neutral"
-	if accountID != "" {
-		text, tone = "已连接：QQ "+accountID, "success"
-	}
-	return map[string]any{
-		"widgets": widgets,
-		"states": map[string]any{
-			"connection": widgetState(text, tone, false, true, nil, nil),
-			"reconnect":  widgetState("", "neutral", !enabled, true, nil, nil),
 		},
 	}, nil
 }

@@ -15,6 +15,7 @@ const ContractVersion = "2.23.0"
 
 type Metadata struct {
 	WireVersion       int                `json:"wire_version"`
+	StreamFrames      bool               `json:"stream_frames,omitempty"`
 	ID                string             `json:"plugin_id"`
 	Version           string             `json:"plugin_version"`
 	Components        []Component        `json:"components"`
@@ -130,6 +131,7 @@ func Serve(plugin Plugin) error {
 		return fmt.Errorf("插件必须声明 ID 与版本")
 	}
 	plugin.WireVersion = WireVersion
+	plugin.StreamFrames = os.Getenv(StreamFramesEnv) == "1"
 	w := worker{plugin: plugin, components: make(map[string]Component)}
 	for _, component := range plugin.Components {
 		key := component.Type + ":" + component.Name
@@ -149,6 +151,9 @@ func Serve(plugin Plugin) error {
 		return w.dispatch(ctx, method, payload)
 	})
 	w.peer = peer
+	if plugin.StreamFrames {
+		peer.EnableStreamFrames()
+	}
 	close(ready)
 	<-peer.Done()
 	return nil

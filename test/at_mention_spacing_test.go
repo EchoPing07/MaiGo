@@ -10,7 +10,7 @@ import (
 	"MaiGo/internal/chat/replyer"
 	maisakactx "MaiGo/internal/maisaka/context"
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/plugins/snowluma_adapter/driver"
 )
 
 func TestAtMentionRenderAtTextAddsTrailingSpace(t *testing.T) {

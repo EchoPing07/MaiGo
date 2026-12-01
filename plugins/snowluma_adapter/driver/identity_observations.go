@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"MaiGo/internal/platform_io"
+	"MaiGo/internal/platform_io/drivers/onebot"
 )
 
 const (
@@ -19,15 +20,8 @@ const (
 
 // IdentityObservation 单条指纹观测
 type IdentityObservation struct {
-	Key         string  `json:"key"`
-	AccountID   string  `json:"account_id"`
-	GroupID     string  `json:"group_id"`
-	UserID      string  `json:"user_id"`
-	Timestamp   float64 `json:"timestamp"`
-	Fingerprint string  `json:"fingerprint"`
-	Nickname    string  `json:"nickname"`
-	Cardname    string  `json:"cardname"`
-	receivedAt  time.Time
+	onebot.IdentityObservation
+	receivedAt time.Time
 }
 
 // IdentityObservations 短期消息指纹缓存
@@ -93,15 +87,17 @@ func (o *IdentityObservations) Observe(message map[string]any) {
 		return
 	}
 	row := &IdentityObservation{
-		Key:         key,
-		AccountID:   account,
-		GroupID:     groupID,
-		UserID:      userID,
-		Timestamp:   timestamp,
-		Fingerprint: platformio.IdentityTextFingerprint(segmentList(message["raw_message"])),
-		Nickname:    truncateRunes(asString(user["user_nickname"]), 128),
-		Cardname:    truncateRunes(asString(user["user_cardname"]), 128),
-		receivedAt:  now,
+		IdentityObservation: onebot.IdentityObservation{
+			Key:         key,
+			AccountID:   account,
+			GroupID:     groupID,
+			UserID:      userID,
+			Timestamp:   timestamp,
+			Fingerprint: platformio.IdentityTextFingerprint(segmentList(message["raw_message"])),
+			Nickname:    truncateRunes(asString(user["user_nickname"]), 128),
+			Cardname:    truncateRunes(asString(user["user_cardname"]), 128),
+		},
+		receivedAt: now,
 	}
 	o.rows[key] = row
 	o.order = append(o.order, key)

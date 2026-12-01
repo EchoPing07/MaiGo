@@ -10,10 +10,10 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/internal/platform_io/drivers/onebot"
 )
 
-// IdentityBridge 调用 snowluma LocalAPI；未就绪则跳过，绝不落到 Runner
+// IdentityBridge 调用 OneBot 网关的身份查询 API。
 type IdentityBridge struct {
 	mu         sync.Mutex
 	invoker    LocalAPIInvoker
@@ -184,7 +184,7 @@ func (b *IdentityBridge) callLease(ctx context.Context, accountID, owner string,
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return b.invoker.InvokeAPI(callCtx, snowluma.PluginID, "identity_only_lease", map[string]any{
+	return b.invoker.InvokeAPI(callCtx, onebot.SnowLumaPluginID, "identity_only_lease", map[string]any{
 		"account_id": accountID,
 		"owner":      owner,
 		"enabled":    enabled,
@@ -201,7 +201,7 @@ func (b *IdentityBridge) callObservations(ctx context.Context, accountID string,
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return b.invoker.InvokeAPI(callCtx, snowluma.PluginID, "identity_observations", map[string]any{
+	return b.invoker.InvokeAPI(callCtx, onebot.SnowLumaPluginID, "identity_observations", map[string]any{
 		"account_id": accountID,
 		"group_ids":  groupIDs,
 		"version":    "1",

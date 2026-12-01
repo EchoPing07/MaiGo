@@ -11,7 +11,6 @@ import (
 
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/qq_official"
-	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/platform_io/drivers/telegram"
 	"MaiGo/internal/platform_io/drivers/weixin_clawbot"
 	"MaiGo/internal/plugin_runtime/protocol"
@@ -274,12 +273,6 @@ func validateNativePluginConfig(pluginID string, configData map[string]any) (map
 		configData = map[string]any{}
 	}
 	switch pluginID {
-	case snowluma.PluginID:
-		settings, err := snowluma.ParseSettings(configData)
-		if err != nil {
-			return nil, err
-		}
-		return snowluma.SettingsToMap(settings), nil
 	case telegram.PluginID:
 		settings, err := telegram.ParseSettings(configData)
 		if err != nil {

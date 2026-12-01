@@ -16,7 +16,7 @@ MaiBot 拥有丰富的功能模块，支持 QQ 群聊/私聊智能对话、多�
 以下两份文档分别作为 MaiGo 与 MaiBot 上游差异最大的两个模块的唯一专属介绍文档（基于当前 Go 原生架构编写）：
 
 - [插件系统（PLUGINS.md）](./PLUGINS.md)：进程内原生插件、`go_native`（`MaiGo/plugins/sdk`）与独立 gRPC `python_bridge` 双模式、`Host` 生命周期与 105 项宿主能力。
-- [适配器与 Platform I/O 系统（ADAPTERS.md）](./ADAPTERS.md)：`Platform I/O` 路由与策略中枢、四大进程内 Go 原生适配器（SnowLuma/OneBot、QQ 官方、Telegram、微信 ClawBot）、`maim_bridge` 与入/出站全链路。
+- [适配器与 Platform I/O 系统（ADAPTERS.md）](./ADAPTERS.md)：`Platform I/O` 路由与策略中枢、独立 Go OneBot 插件及三类进程内适配器（QQ 官方、Telegram、微信 ClawBot）、`maim_bridge` 与入/出站全链路。
 
 
 ## 部署

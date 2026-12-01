@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -68,6 +69,11 @@ func TestNativeGoPluginGatewayCallbacks(t *testing.T) {
 	}
 	if inbound[0]["content"] != "hello" || inbound[0]["platform"] != "fixture" || inbound[0]["account_id"] != "bot-1" {
 		t.Fatalf("unexpected inbound message: %+v", inbound[0])
+	}
+	large := strings.Repeat("x", 17<<20)
+	echo, err := host.InvokeAPI(t.Context(), gatewayPluginID, "echo", map[string]any{"value": large}, 15000)
+	if err != nil || echo.Error != nil || echo.Payload["result"] != large {
+		t.Fatalf("large frame round trip failed: transport=%v response=%v", err, echo.Error)
 	}
 }
 
@@ -175,6 +181,7 @@ func main() {
 		Metadata: sdk.Metadata{
 			ID: "test.gateway-go", Version: "1.0.0",
 			Components: []sdk.Component{
+				{Type: "API", Name: "echo", Invoke: func(_ *sdk.Context, args map[string]any) (any, error) { return args["value"], nil }},
 				{Type: "MESSAGE_GATEWAY", Name: "fixture", Metadata: map[string]any{"route_type": "duplex"},
 					Invoke: func(*sdk.Context, map[string]any) (any, error) { return map[string]any{"success": true}, nil }},
 				{Type: "API", Name: "configure", Invoke: func(ctx *sdk.Context, _ map[string]any) (any, error) {

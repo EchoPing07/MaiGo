@@ -203,6 +203,9 @@ func (s *Service) updateNonGitPlugin(ctx context.Context, pluginID, pluginPath, 
 	}
 	managed := artifact.PackageMode(candidatePath) != ""
 	wasManaged := artifact.PackageMode(pluginPath) != ""
+	if artifact.PackageMode(pluginPath) == artifact.ModeNative && artifact.PackageMode(candidatePath) != artifact.ModeNative {
+		return nil, conflictError("此插件需要当前平台的 Go 产物，请使用 Go 插件发布包更新")
+	}
 	if wasManaged && !managed {
 		return nil, badRequestError("新版本缺少插件入口")
 	}
@@ -462,6 +465,9 @@ func (s *Service) prepareGitPlugin(ctx context.Context, repositoryPath, commit s
 	}()
 	if artifact.PackageMode(candidate) == "" {
 		return badRequestError("新版本缺少插件入口")
+	}
+	if artifact.PackageMode(repositoryPath) == artifact.ModeNative && artifact.PackageMode(candidate) != artifact.ModeNative {
+		return conflictError("此插件需要当前平台的 Go 产物，请使用 Go 插件发布包更新")
 	}
 	if err := checkTree(candidate); err != nil {
 		return err

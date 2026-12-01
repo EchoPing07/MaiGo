@@ -15,6 +15,10 @@ import (
 
 const WireVersion = 1
 const maxMessageSize = 16 << 20
+const maxStreamMessageSize = 384 << 20
+const streamChunkSize = 4 << 20
+
+const StreamFramesEnv = "MAIGO_GO_PLUGIN_STREAM_FRAMES"
 
 type Message struct {
 	ID       uint64         `json:"id"`
@@ -32,6 +36,7 @@ type Peer struct {
 	close   context.CancelFunc
 	out     chan []byte
 	next    atomic.Uint64
+	stream  atomic.Bool
 	mu      sync.Mutex
 	pending map[uint64]chan Message
 	active  map[uint64]context.CancelFunc
@@ -47,6 +52,7 @@ func NewPeer(reader io.Reader, writer io.Writer, handler Handler) *Peer {
 
 func (p *Peer) Done() <-chan struct{} { return p.ctx.Done() }
 func (p *Peer) Close()                { p.close() }
+func (p *Peer) EnableStreamFrames()   { p.stream.Store(true) }
 
 func (p *Peer) Call(ctx context.Context, method string, body map[string]any) (map[string]any, error) {
 	id := p.next.Add(1)
@@ -85,8 +91,12 @@ func (p *Peer) send(ctx context.Context, message Message) error {
 	if err != nil {
 		return err
 	}
-	if len(frame) >= maxMessageSize {
-		return fmt.Errorf("插件请求超过 %d 字节", maxMessageSize)
+	limit := maxMessageSize
+	if p.stream.Load() {
+		limit = maxStreamMessageSize
+	}
+	if len(frame) >= limit {
+		return fmt.Errorf("插件请求超过 %d 字节", limit)
 	}
 	select {
 	case p.out <- append(frame, '\n'):
@@ -105,20 +115,58 @@ func (p *Peer) write(writer io.Writer) {
 		case <-p.Done():
 			return
 		case frame := <-p.out:
-			if _, err := writer.Write(frame); err != nil {
+			if err := writeFrame(writer, frame); err != nil {
 				return
 			}
 		}
 	}
 }
 
+func writeFrame(writer io.Writer, frame []byte) error {
+	if len(frame) <= maxMessageSize {
+		_, err := writer.Write(frame)
+		return err
+	}
+	for len(frame) > streamChunkSize {
+		if _, err := io.WriteString(writer, "+"); err != nil {
+			return err
+		}
+		if _, err := writer.Write(frame[:streamChunkSize]); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(writer, "\n"); err != nil {
+			return err
+		}
+		frame = frame[streamChunkSize:]
+	}
+	if _, err := io.WriteString(writer, "="); err != nil {
+		return err
+	}
+	_, err := writer.Write(frame)
+	return err
+}
+
 func (p *Peer) read(reader io.Reader, handle Handler) {
 	defer p.Close()
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), maxMessageSize)
+	var continued []byte
 	for scanner.Scan() {
+		frame := scanner.Bytes()
+		if len(frame) != 0 && (frame[0] == '+' || frame[0] == '=') {
+			if !p.stream.Load() || len(continued)+len(frame)-1 >= maxStreamMessageSize {
+				return
+			}
+			continued = append(continued, frame[1:]...)
+			if frame[0] == '+' {
+				continue
+			}
+			frame, continued = continued, nil
+		} else if len(continued) != 0 {
+			return
+		}
 		var message Message
-		if err := decodeJSON(scanner.Bytes(), &message); err != nil || message.ID == 0 {
+		if err := decodeJSON(frame, &message); err != nil || message.ID == 0 {
 			return
 		}
 		normalizeNumbers(message.Body)

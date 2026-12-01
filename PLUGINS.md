@@ -11,13 +11,13 @@
 | 形态 | 载体 | 通信 | 代码入口 |
 | --- | --- | --- | --- |
 | 进程内原生 | 随主程序编译 | 直接 Go 调用 | `plugins/built_in/`、`internal/platform_io/drivers/` |
-| `go_native` | `bin/<GOOS>-<GOARCH>/plugin(.exe)` 子进程 | `stdin`/`stdout` 行分隔 JSON-RPC（16 MiB 帧上限） | `plugins/sdk` + `internal/plugin_runtime/host/go_plugins.go` |
+| `go_native` | `bin/<GOOS>-<GOARCH>/plugin(.exe)` 子进程 | `stdin`/`stdout` 行分隔 JSON-RPC（单帧 16 MiB，支持分帧） | `plugins/sdk` + `internal/plugin_runtime/host/go_plugins.go` |
 | `python_bridge` | 独立 Python 进程或容器 | gRPC 双向流，JSON 负载保真大整数 | `python_bridge/maigo_bridge/` |
 
 - **进程内原生**：
   - `builtin.chinese-typo`（`plugins/built_in/chinese_typo/`）：注册 `maisaka.reply.after_split` 与 `maisaka.replyer.before_request` Hook。
   - `builtin.plugin-management`：在 `NewHost()` 注册 `/pm`（`/插件管理`）命令兜底。
-  - 四类原生适配器：`snowluma`、`qq_official`、`telegram`、`weixin_clawbot`，详见 [ADAPTERS.md](./ADAPTERS.md)。
+  - 三类进程内适配器：`qq_official`、`telegram`、`weixin_clawbot`，详见 [ADAPTERS.md](./ADAPTERS.md)。
 - **`go_native`**：遵循 `MaiGo/plugins/sdk` 的 `ContractVersion = "2.23.0"` 与 `WireVersion = 1`；宿主通过 `artifact.Prepare` 校验目标平台并缓存可执行文件，再由 `artifact.Process` 拉起。
 - **`python_bridge`**：直接运行遵循 `maibot-plugin-sdk 2.23.0` 契约的 `plugin.py` 及其 PyPI 依赖；宿主不再解析或转译 Python 源码，也不再调用宿主侧 `pip`/`uv`。
 
@@ -28,6 +28,7 @@
 ```text
 plugins/
 ├── sdk/                     # Go 原生插件 SDK（plugin.go / peer.go）
+├── snowluma_adapter/        # 独立 OneBot 消息网关
 └── built_in/
     └── chinese_typo/        # 进程内错字插件
 

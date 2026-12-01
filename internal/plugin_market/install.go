@@ -158,6 +158,9 @@ func (s *Service) installRelease(ctx context.Context, pluginID string, entry *Pl
 	}
 	managed := artifact.PackageMode(candidate) != ""
 	wasManaged := existing != "" && artifact.PackageMode(target) != ""
+	if existing != "" && artifact.PackageMode(target) == artifact.ModeNative && artifact.PackageMode(candidate) != artifact.ModeNative {
+		return InstallResult{}, conflictError("此插件需要当前平台的 Go 产物，请使用 Go 插件发布包更新")
+	}
 	if wasManaged && !managed {
 		return InstallResult{}, badRequestError("新版本缺少插件入口")
 	}

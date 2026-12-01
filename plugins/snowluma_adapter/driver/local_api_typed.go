@@ -36,15 +36,15 @@ var typedNapcatHandlers = map[string]func(context.Context, string, string, map[s
 
 func init() {
 	typedNapcatHandlers = map[string]func(context.Context, string, string, map[string]any) (any, error){
-		"adapter.napcat.account.set_qq_profile":         handleSetQQProfileAPI,
-		"adapter.napcat.account.get_stranger_info":      handleGetStrangerInfoAPI,
-		"adapter.napcat.account.get_friend_list":        handleGetFriendListAPI,
-		"adapter.napcat.file.get_record":                handleGetRecordAPI,
-		"adapter.napcat.group.set_group_ban":            handleSetGroupBanAPI,
-		"adapter.napcat.group.set_group_whole_ban":      handleSetGroupWholeBanAPI,
-		"adapter.napcat.group.set_group_kick":           handleSetGroupKickAPI,
-		"adapter.napcat.group.set_group_kick_members":   handleSetGroupKickMembersAPI,
-		"adapter.napcat.group.set_group_name":           handleSetGroupNameAPI,
+		"adapter.napcat.account.set_qq_profile":        handleSetQQProfileAPI,
+		"adapter.napcat.account.get_stranger_info":     handleGetStrangerInfoAPI,
+		"adapter.napcat.account.get_friend_list":       handleGetFriendListAPI,
+		"adapter.napcat.file.get_record":               handleGetRecordAPI,
+		"adapter.napcat.group.set_group_ban":           handleSetGroupBanAPI,
+		"adapter.napcat.group.set_group_whole_ban":     handleSetGroupWholeBanAPI,
+		"adapter.napcat.group.set_group_kick":          handleSetGroupKickAPI,
+		"adapter.napcat.group.set_group_kick_members":  handleSetGroupKickMembersAPI,
+		"adapter.napcat.group.set_group_name":          handleSetGroupNameAPI,
 		"adapter.napcat.group.get_group_info":          handleGetGroupInfoAPI,
 		"adapter.napcat.group.get_group_detail_info":   handleGetGroupDetailInfoAPI,
 		"adapter.napcat.group.get_group_list":          handleGetGroupListAPI,
@@ -56,22 +56,22 @@ func init() {
 		"adapter.napcat.message.send_group_ai_record":  handleSendGroupAIRecordAPI,
 		"adapter.napcat.message.set_msg_emoji_like":    handleSetMsgEmojiLikeAPI,
 		"adapter.napcat.message.get_msg":               handleGetMsgAPI,
-		"adapter.napcat.message.get_forward_msg":        handleGetForwardMsgAPI,
+		"adapter.napcat.message.get_forward_msg":       handleGetForwardMsgAPI,
 		"adapter.napcat.system.get_login_info":         handleGetLoginInfoAPI,
 	}
 }
 
 func registerTypedLocalAPIs(registerNamed func(name, description string, public bool, handler func(context.Context, string, string, map[string]any) (any, error))) {
 	descriptions := map[string]string{
-		"adapter.napcat.account.set_qq_profile":         "设置 QQ 账号资料",
-		"adapter.napcat.account.get_stranger_info":      "获取陌生人信息",
-		"adapter.napcat.account.get_friend_list":        "获取好友列表",
-		"adapter.napcat.file.get_record":                "获取语音文件详情",
-		"adapter.napcat.group.set_group_ban":            "设置群成员禁言",
-		"adapter.napcat.group.set_group_whole_ban":      "设置群全体禁言",
-		"adapter.napcat.group.set_group_kick":           "踢出单个群成员",
-		"adapter.napcat.group.set_group_kick_members":   "批量踢出群成员",
-		"adapter.napcat.group.set_group_name":           "设置群名称",
+		"adapter.napcat.account.set_qq_profile":        "设置 QQ 账号资料",
+		"adapter.napcat.account.get_stranger_info":     "获取陌生人信息",
+		"adapter.napcat.account.get_friend_list":       "获取好友列表",
+		"adapter.napcat.file.get_record":               "获取语音文件详情",
+		"adapter.napcat.group.set_group_ban":           "设置群成员禁言",
+		"adapter.napcat.group.set_group_whole_ban":     "设置群全体禁言",
+		"adapter.napcat.group.set_group_kick":          "踢出单个群成员",
+		"adapter.napcat.group.set_group_kick_members":  "批量踢出群成员",
+		"adapter.napcat.group.set_group_name":          "设置群名称",
 		"adapter.napcat.group.get_group_info":          "获取群信息",
 		"adapter.napcat.group.get_group_detail_info":   "获取群详细信息",
 		"adapter.napcat.group.get_group_list":          "获取群列表",
@@ -83,7 +83,7 @@ func registerTypedLocalAPIs(registerNamed func(name, description string, public 
 		"adapter.napcat.message.send_group_ai_record":  "发送群 AI 语音",
 		"adapter.napcat.message.set_msg_emoji_like":    "给消息贴表情",
 		"adapter.napcat.message.get_msg":               "获取消息详情",
-		"adapter.napcat.message.get_forward_msg":        "获取合并转发消息",
+		"adapter.napcat.message.get_forward_msg":       "获取合并转发消息",
 		"adapter.napcat.system.get_login_info":         "获取登录号信息",
 	}
 	for _, name := range typedNapcatAPINames {

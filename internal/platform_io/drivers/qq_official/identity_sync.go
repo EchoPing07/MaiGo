@@ -20,7 +20,7 @@ import (
 	"go.uber.org/zap"
 
 	"MaiGo/internal/platform_io"
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/internal/platform_io/drivers/onebot"
 )
 
 const (
@@ -158,20 +158,20 @@ func (s *identitySync) groups(app, account string, binding idMapping) []string {
 	return slices.Sorted(maps.Keys(seen))
 }
 
-func (s *identitySync) reconcile(app, account string, incoming []snowluma.IdentityObservation) {
+func (s *identitySync) reconcile(app, account string, incoming []onebot.IdentityObservation) {
 	now := time.Now()
 	wall := identitySeconds(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prune(now)
-	remote := make(map[string]snowluma.IdentityObservation)
+	remote := make(map[string]onebot.IdentityObservation)
 	for _, row := range incoming[:min(maxIdentityRows, len(incoming))] {
 		if row.Key != "" && row.AccountID == account && nearbyIdentityTime(row.Timestamp, wall, identityObservationTTL.Seconds()) {
 			remote[row.Key] = row
 		}
 	}
-	remoteBuckets := make(map[[2]string][]snowluma.IdentityObservation)
-	latest := make(map[[2]string]snowluma.IdentityObservation)
+	remoteBuckets := make(map[[2]string][]onebot.IdentityObservation)
+	latest := make(map[[2]string]onebot.IdentityObservation)
 	for _, row := range remote {
 		if row.Fingerprint != "" {
 			key := [2]string{row.GroupID, row.Fingerprint}
@@ -199,7 +199,7 @@ func (s *identitySync) reconcile(app, account string, incoming []snowluma.Identi
 			continue
 		}
 		key := [2]string{row.scope[3], row.print}
-		var matched *snowluma.IdentityObservation
+		var matched *onebot.IdentityObservation
 		for _, candidate := range remoteBuckets[key] {
 			if !nearbyIdentityTime(candidate.Timestamp, row.stamp, 2) {
 				continue
@@ -248,7 +248,7 @@ func (s *identitySync) reconcile(app, account string, incoming []snowluma.Identi
 	}
 }
 
-func (s *identitySync) recordEvidence(scope identityScope, print string, row snowluma.IdentityObservation, now time.Time) {
+func (s *identitySync) recordEvidence(scope identityScope, print string, row onebot.IdentityObservation, now time.Time) {
 	candidate, exists := s.candidates[scope]
 	if !exists {
 		candidate = identityCandidate{user: row.UserID, prints: make(map[string]bool), created: now}
@@ -293,7 +293,7 @@ func (s *identitySync) recordEvidence(scope identityScope, print string, row sno
 	}
 }
 
-func (s *identitySync) remember(scope identityScope, row snowluma.IdentityObservation, now float64) {
+func (s *identitySync) remember(scope identityScope, row onebot.IdentityObservation, now float64) {
 	updated := identityProfile{Scope: slices.Clone(scope[:]), UserID: row.UserID, Nickname: clampIdentityName(row.Nickname),
 		Cardname: clampIdentityName(row.Cardname), Timestamp: row.Timestamp, Updated: now}
 	existing, exists := s.profiles[scope]
@@ -387,7 +387,7 @@ func (a *Adapter) syncIdentities(ctx context.Context) error {
 			syncErr = fmt.Errorf("SnowLuma 未提供身份指纹协议 v1")
 			break
 		}
-		var observations []snowluma.IdentityObservation
+		var observations []onebot.IdentityObservation
 		raw, err := json.Marshal(response["observations"])
 		if err == nil {
 			err = json.Unmarshal(raw, &observations)

@@ -14,7 +14,7 @@ import (
 	memory "MaiGo/internal/common/database"
 	migrations "MaiGo/internal/common/database/migrations"
 	personinfo "MaiGo/internal/person_info"
-	"MaiGo/internal/platform_io/drivers/snowluma"
+	"MaiGo/plugins/snowluma_adapter/driver"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"

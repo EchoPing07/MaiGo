@@ -11,10 +11,11 @@ import (
 	"strings"
 
 	"MaiGo/internal/platform_io"
+	"MaiGo/internal/platform_io/drivers/onebot"
 )
 
 const (
-	PluginID               = "maibot-team.snowluma-adapter"
+	PluginID               = onebot.SnowLumaPluginID
 	GatewayName            = "snowluma_gateway"
 	DirectoryName          = "maibot-team_snowluma-adapter"
 	SupportedConfigVersion = "2.8.0"

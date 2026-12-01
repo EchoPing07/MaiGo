@@ -10,8 +10,8 @@ import (
 	"MaiGo/internal/common/database/migrations"
 	"MaiGo/internal/emoji_system"
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/plugin_runtime/hostports"
+	"MaiGo/plugins/snowluma_adapter/driver"
 )
 
 func TestSnowLumaStickerReachesLearningList(t *testing.T) {

@@ -10,8 +10,8 @@
 
 ## 三种执行形态
 
-1. **进程内原生插件**。随主程序编译，通过同一套 `Host` 组件、Hook、能力接口注册。内置插件与四类原生适配器的行为对齐原版 Python 实现。
-2. **Go 原生插件（`go_native`）**。提供与 MaiBot SDK 对应的 Go 编程接口（`MaiGo/plugins/sdk`）。对齐 `_manifest.json`、插件 ID 和版本、生命周期及配置热更新、组件声明、权限和能力调用的语义。入口为 `bin/<GOOS>-<GOARCH>/plugin`（Windows 为 `plugin.exe`），通过 `stdin`/`stdout` 行分隔 JSON-RPC 通信；`WireVersion = 1`、单帧上限 16 MiB。
+1. **进程内原生插件**。随主程序编译，通过同一套 `Host` 组件、Hook、能力接口注册。内置插件与三类进程内适配器的行为对齐原版 Python 实现。
+2. **Go 原生插件（`go_native`）**。提供与 MaiBot SDK 对应的 Go 编程接口（`MaiGo/plugins/sdk`）。对齐 `_manifest.json`、插件 ID 和版本、生命周期及配置热更新、组件声明、权限和能力调用的语义。入口为 `bin/<GOOS>-<GOARCH>/plugin`（Windows 为 `plugin.exe`），通过 `stdin`/`stdout` 行分隔 JSON-RPC 通信；`WireVersion = 1`、单帧上限 16 MiB。宿主与插件协商后可分帧传输大消息。
 3. **Python 插件（`python_bridge`）**。输入为遵循 `maibot-plugin-sdk 2.23.0` 契约的 `plugin.py` 与 `_manifest.json`。宿主不解析或转译 Python 源码，也不在宿主侧安装依赖；插件由独立 `python_bridge` 进程通过 gRPC 双向流加载并注册。支持本地按需托管（`managed`）与独立进程/容器主动拨号（`remote`）两种模式。
 
 同一插件目录同时存在当前平台 Go 产物与 `plugin.py` 时，宿主选用 `go_native`。`bash`/Python 依赖由 `python_bridge` 管理，宿主只做 Manifest 声明与冲突校验。

@@ -19,7 +19,6 @@ import (
 
 // KnownNativeAdapterIDs 进程内 Go 化适配器 ID 集合（脚手架期固定）
 var KnownNativeAdapterIDs = map[string]struct{}{
-	"maibot-team.snowluma-adapter":       {},
 	"maibot-team.telegram-adapter":       {},
 	"maibot-team.weixin-clawbot-adapter": {},
 	"Mai-with-u.qq-adapter":              {},
@@ -40,6 +39,11 @@ func IsNativeAdapter(pluginID string) bool {
 
 func platformioNativeGet(pluginID string) (platformio.NativeRegistration, bool) {
 	return platformio.DefaultNativeRuntime().Get(pluginID)
+}
+
+func asMetadataString(metadata map[string]any, key string) string {
+	value, _ := metadata[key].(string)
+	return value
 }
 
 func stopNativeAdapter(ctx context.Context, pluginID string) error {
@@ -174,12 +178,6 @@ func (h *Host) resolveNativePluginConfigPath(pluginID string) (string, error) {
 		return path, nil
 	}
 	switch pluginID {
-	case "maibot-team.snowluma-adapter":
-		third := DefaultThirdPartyPluginDir(ResolveInstanceRoot())
-		if third == "" {
-			third = filepath.Join(ResolveInstanceRoot(), "plugins")
-		}
-		return ResolvePluginConfigPath(filepath.Join(third, "maibot-team_snowluma-adapter")), nil
 	case "maibot-team.telegram-adapter":
 		return filepath.Join(ResolveInstanceRoot(), "config", "builtin_plugins", "telegram_adapter", "config.toml"), nil
 	case "maibot-team.weixin-clawbot-adapter":
@@ -227,7 +225,7 @@ func readNativePluginEnabledValue(raw string) (bool, error) {
 }
 
 // StartNativeRuntimeIfEnabled 按本地配置决定是否 StartRuntime
-// enabled=false：不 Construct、不拨号；snowluma/telegram enabled=true：注入 HostHooks 后 Construct+Start
+
 func (h *Host) StartNativeRuntimeIfEnabled(ctx context.Context, pluginID string) error {
 	if h == nil {
 		return nil
@@ -248,9 +246,6 @@ func (h *Host) StartNativeRuntimeIfEnabled(ctx context.Context, pluginID string)
 		return err
 	}
 	if !enabled {
-		if pluginID == "maibot-team.snowluma-adapter" {
-			h.EnsureSnowlumaLocalAPIs()
-		}
 		return nil
 	}
 	if platformio.DefaultNativeRuntime().IsStarted(pluginID) {
@@ -264,8 +259,6 @@ func (h *Host) StartNativeRuntimeIfEnabled(ctx context.Context, pluginID string)
 		return fmt.Errorf("插件配置无效: %s", snapshot.ConfigError)
 	}
 	switch pluginID {
-	case "maibot-team.snowluma-adapter":
-		return h.startSnowlumaIfEnabled(ctx, snapshot.NormalizedConfig)
 	case telegram.PluginID:
 		return h.startTelegramIfEnabled(ctx, snapshot.NormalizedConfig)
 	case weixin_clawbot.PluginID:

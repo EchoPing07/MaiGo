@@ -1,28 +1,19 @@
-package host
+package main
 
 import (
-	"context"
-	"encoding/base64"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 
-	"MaiGo/internal/common/database"
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/platform_io/drivers/snowluma"
 	"MaiGo/internal/plugin_runtime/capabilities"
-
-	"github.com/vmihailenco/msgpack/v5"
+	"MaiGo/plugins/sdk"
+	"MaiGo/plugins/snowluma_adapter/driver"
 )
 
-func (h *Host) registerSnowlumaTools(adapter *snowluma.Adapter) {
-	if h.components == nil {
-		return
-	}
-	abilities := adapter.Settings().ChatAbilities
-	extensions := adapter.ClientProfile().ClientType != snowluma.OneBotV11Profile.ClientType
+func (r *adapterRuntime) toolComponents() []sdk.Component {
+	tools := make([]sdk.Component, 0, 8)
 	text := func(description string) map[string]any {
 		return map[string]any{"type": "string", "description": description}
 	}
@@ -32,26 +23,25 @@ func (h *Host) registerSnowlumaTools(adapter *snowluma.Adapter) {
 	message := text("目标消息 ID")
 	type tool struct {
 		name, description, scope string
-		enabled                  bool
 		properties               map[string]any
 		required                 []string
 	}
 	for _, definition := range []tool{
-		{"open_private_chat", "主动向指定 QQ 用户发送第一条私聊消息。", ComponentChatScopeAll, abilities.EnablePrivateChatTool,
+		{"open_private_chat", "主动向指定 QQ 用户发送第一条私聊消息。", "all",
 			map[string]any{"user_id": text("QQ 号"), "message": text("私聊正文")}, []string{"user_id", "message"}},
-		{"get_qq_by_msg_id", "根据当前聊天中的消息 ID 查询发送者的 QQ 号。", ComponentChatScopeAll, abilities.EnablePrivateChatTool,
+		{"get_qq_by_msg_id", "根据当前聊天中的消息 ID 查询发送者的 QQ 号。", "all",
 			map[string]any{"msg_id": message}, []string{"msg_id"}},
-		{"send_poke", "对指定消息的发送者发送戳一戳。", ComponentChatScopeAll, abilities.EnablePokeTool && extensions,
+		{"send_poke", "对指定消息的发送者发送戳一戳。", "all",
 			map[string]any{"msg_id": message}, []string{"msg_id"}},
-		{"recall_message", "撤回指定 QQ 消息。撤回他人消息需要群管理权限。", ComponentChatScopeAll, abilities.EnableRecallTool,
+		{"recall_message", "撤回指定 QQ 消息。撤回他人消息需要群管理权限。", "all",
 			map[string]any{"message_id": message}, []string{"message_id"}},
-		{"mute", "禁言当前群聊中指定消息的发送者。群主、管理员和保护名单中的用户不会被禁言。", ComponentChatScopeGroup, abilities.EnableMuteTool,
+		{"mute", "禁言当前群聊中指定消息的发送者。群主、管理员和保护名单中的用户不会被禁言。", "group",
 			map[string]any{"msg_id": message, "duration": number("禁言秒数"), "reason": text("禁言原因")}, []string{"msg_id", "duration"}},
-		{"react_emoji", "给指定群消息贴 QQ 表情，例如 76 表示赞。", ComponentChatScopeGroup, abilities.EnableEmojiLikeTool && extensions,
+		{"react_emoji", "给指定群消息贴 QQ 表情，例如 76 表示赞。", "group",
 			map[string]any{"message_id": message, "emoji_id": number("QQ 表情 ID")}, []string{"message_id", "emoji_id"}},
-		{"list_chat_streams", "列出活跃的 QQ 群聊和私聊，用于选择转发目标。", ComponentChatScopeAll, abilities.EnableForwardTool && extensions,
+		{"list_chat_streams", "列出活跃的 QQ 群聊和私聊，用于选择转发目标。", "all",
 			map[string]any{}, nil},
-		{"forward_messages", "按顺序打包消息和选定图片，合并转发到指定 QQ 群或私聊。", ComponentChatScopeAll, abilities.EnableForwardTool && extensions,
+		{"forward_messages", "按顺序打包消息和选定图片，合并转发到指定 QQ 群或私聊。", "all",
 			map[string]any{
 				"message_ids": map[string]any{"type": "array", "items": message},
 				"attach_pic": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{
@@ -60,14 +50,18 @@ func (h *Host) registerSnowlumaTools(adapter *snowluma.Adapter) {
 				"target_group_id": text("目标群号"), "target_user_id": text("目标私聊 QQ 号"),
 			}, nil},
 	} {
-		h.components.RegisterLocalComponent(&ComponentEntry{
-			Name: definition.name, FullName: snowluma.PluginID + "." + definition.name,
-			PluginID: snowluma.PluginID, ComponentType: ComponentTypeTool, ChatScope: definition.scope, Enabled: definition.enabled,
-			Platforms: []string{snowluma.PlatformQQ}, InvokeMethod: "plugin.invoke_tool", Description: definition.description,
-			TimeoutMS:     30000,
-			ParametersRaw: map[string]any{"type": "object", "properties": definition.properties, "required": definition.required},
-			localTool: func(ctx context.Context, args map[string]any, execution ToolExecutionContext) (any, error) {
-				result, err := h.runSnowlumaTool(ctx, adapter, definition.name, args, execution)
+		tools = append(tools, sdk.Component{
+			Type: "TOOL", Name: definition.name, ChatScope: definition.scope, Platforms: []string{snowluma.PlatformQQ},
+			Metadata: map[string]any{
+				"enabled": false, "description": definition.description, "timeout_ms": 30000,
+				"parameters_raw": map[string]any{"type": "object", "properties": definition.properties, "required": definition.required},
+			},
+			Invoke: func(ctx *sdk.Context, args map[string]any) (any, error) {
+				adapter := r.current()
+				if adapter == nil {
+					return nil, fmt.Errorf("OneBot 适配器未启动")
+				}
+				result, err := runSnowlumaTool(ctx, adapter, definition.name, args)
 				if err != nil {
 					return map[string]any{"success": false, "error": err.Error()}, nil
 				}
@@ -76,29 +70,51 @@ func (h *Host) registerSnowlumaTools(adapter *snowluma.Adapter) {
 			},
 		})
 	}
+	return tools
 }
 
-func (h *Host) runSnowlumaTool(ctx context.Context, adapter *snowluma.Adapter, name string, args map[string]any, execution ToolExecutionContext) (map[string]any, error) {
-	if execution.Platform != "" && execution.Platform != snowluma.PlatformQQ {
+func (r *adapterRuntime) updateTools(ctx *sdk.Context, adapter *snowluma.Adapter) {
+	abilities := adapter.Settings().ChatAbilities
+	extensions := adapter.ClientProfile().ClientType != snowluma.OneBotV11Profile.ClientType
+	for name, enabled := range map[string]bool{
+		"open_private_chat": abilities.EnablePrivateChatTool,
+		"get_qq_by_msg_id":  abilities.EnablePrivateChatTool,
+		"send_poke":         abilities.EnablePokeTool && extensions,
+		"recall_message":    abilities.EnableRecallTool,
+		"mute":              abilities.EnableMuteTool,
+		"react_emoji":       abilities.EnableEmojiLikeTool && extensions,
+		"list_chat_streams": abilities.EnableForwardTool && extensions,
+		"forward_messages":  abilities.EnableForwardTool && extensions,
+	} {
+		capability := capabilities.CapComponentDisable
+		if enabled {
+			capability = capabilities.CapComponentEnable
+		}
+		_, _ = hostCall(ctx, capability, map[string]any{"name": snowluma.PluginID + "." + name, "component_type": "TOOL"})
+	}
+}
+
+func runSnowlumaTool(ctx *sdk.Context, adapter *snowluma.Adapter, name string, args map[string]any) (map[string]any, error) {
+	if valueString(args["platform"]) != "" && valueString(args["platform"]) != snowluma.PlatformQQ {
 		return nil, fmt.Errorf("此工具仅支持 QQ")
 	}
-	session := firstNonEmptyText(execution.SessionID, execution.StreamID)
+	session := valueString(args["stream_id"])
 	switch name {
 	case "list_chat_streams":
-		return h.snowlumaStreams(ctx)
+		return snowlumaStreams(ctx)
 	case "forward_messages":
-		return h.snowlumaForward(ctx, adapter, session, args)
+		return snowlumaForward(ctx, adapter, session, args)
 	case "open_private_chat":
 		id, err := positiveSnowlumaID(args["user_id"], "user_id")
 		if err != nil {
 			return nil, err
 		}
-		content := coerceToolStringArg(args["message"])
+		content := valueString(args["message"])
 		if content == "" {
 			return nil, fmt.Errorf("私聊消息不能为空")
 		}
 		userID := strconv.FormatInt(id, 10)
-		target, err := h.snowlumaOpenSession(ctx, adapter, "", userID)
+		target, err := snowlumaOpenSession(ctx, adapter, "", userID)
 		if err != nil {
 			return nil, err
 		}
@@ -110,9 +126,9 @@ func (h *Host) runSnowlumaTool(ctx context.Context, adapter *snowluma.Adapter, n
 		response, err := adapter.CallToolAction(ctx, action, params)
 		data, _ := response["data"].(map[string]any)
 		return map[string]any{"content": "已向用户 " + userID + " 发送私聊消息。请确认宿主适配器策略允许该私聊的入站消息。",
-			"user_id": userID, "stream_id": target["stream_id"], "session": target["stream"], "message_id": coerceToolStringArg(data["message_id"])}, err
+			"user_id": userID, "stream_id": target["stream_id"], "session": target["stream"], "message_id": valueString(data["message_id"])}, err
 	case "recall_message", "react_emoji":
-		id, err := strconv.ParseInt(coerceToolStringArg(args["message_id"]), 10, 64)
+		id, err := strconv.ParseInt(valueString(args["message_id"]), 10, 64)
 		if err != nil || id == 0 {
 			return nil, fmt.Errorf("message_id 必须是非零整数")
 		}
@@ -121,7 +137,7 @@ func (h *Host) runSnowlumaTool(ctx context.Context, adapter *snowluma.Adapter, n
 			_, err := adapter.CallToolAction(ctx, "delete_msg", map[string]any{"message_id": id})
 			return map[string]any{"content": "已撤回消息 " + idText + "。", "message_id": idText}, err
 		}
-		if execution.GroupID == "" && (execution.IsGroupChat == nil || !*execution.IsGroupChat) {
+		if valueString(args["group_id"]) == "" {
 			return nil, fmt.Errorf("表情表态仅支持群聊")
 		}
 		emoji, err := positiveSnowlumaID(args["emoji_id"], "emoji_id")
@@ -130,17 +146,17 @@ func (h *Host) runSnowlumaTool(ctx context.Context, adapter *snowluma.Adapter, n
 		}
 		_, err = adapter.CallToolAction(ctx, "set_msg_emoji_like", map[string]any{"message_id": id, "emoji_id": emoji, "set": true})
 		emojiName := onebot.QQFaceName(int(emoji))
-		label := firstNonEmptyText(emojiName, "表情"+strconv.FormatInt(emoji, 10))
+		label := firstText(emojiName, "表情"+strconv.FormatInt(emoji, 10))
 		return map[string]any{"content": fmt.Sprintf("已对消息 %s 贴上[%s]表情。", idText, label),
 			"message_id": idText, "emoji_id": emoji, "emoji_name": emojiName}, err
 	}
-	id := coerceToolStringArg(args["msg_id"])
-	row, err := h.snowlumaLookup(ctx, session, id)
+	id := valueString(args["msg_id"])
+	row, err := snowlumaLookup(ctx, session, id, false)
 	if err != nil {
 		return nil, err
 	}
-	userID := snowlumaMessageUser(row)
-	display := firstNonEmptyText(row.UserCardname, row.UserNickname, userID)
+	userID := row.UserID
+	display := firstText(row.UserCardname, row.UserNickname, userID)
 	if name == "get_qq_by_msg_id" {
 		return map[string]any{"content": fmt.Sprintf("消息 %s 的发送者是 %s，QQ 号为 %s。", id, display, userID),
 			"msg_id": id, "user_id": userID, "qq": userID, "display_name": display,
@@ -186,7 +202,7 @@ func (h *Host) runSnowlumaTool(ctx context.Context, adapter *snowluma.Adapter, n
 	params["duration"] = duration
 	_, err = adapter.CallToolAction(ctx, "set_group_ban", params)
 	return map[string]any{"content": fmt.Sprintf("已禁言 %s，时长 %d 秒。", display, duration),
-		"group_id": row.GroupID, "user_id": userID, "duration": duration, "reason": coerceToolStringArg(args["reason"])}, err
+		"group_id": row.GroupID, "user_id": userID, "duration": duration, "reason": valueString(args["reason"])}, err
 }
 
 func snowlumaConfiguredID(ids []string, target string) bool {
@@ -202,56 +218,54 @@ func positiveSnowlumaID(value any, field string) (int64, error) {
 	if f, ok := value.(float64); ok && (f != math.Trunc(f) || f >= math.MaxInt64 || f <= math.MinInt64) {
 		return 0, fmt.Errorf("%s 必须是正整数", field)
 	}
-	id, err := strconv.ParseInt(coerceToolStringArg(value), 10, 64)
+	id, err := strconv.ParseInt(valueString(value), 10, 64)
 	if err != nil || id <= 0 {
 		return 0, fmt.Errorf("%s 必须是正整数", field)
 	}
 	return id, nil
 }
 
-func (h *Host) snowlumaLookup(ctx context.Context, session, id string) (*memory.MessageLog, error) {
-	h.mu.RLock()
-	lookup := h.nativeMessageLookup
-	h.mu.RUnlock()
-	if lookup == nil {
-		return nil, fmt.Errorf("消息存储未就绪")
-	}
+type sourceMessage struct {
+	UserID, UserNickname, UserCardname, Platform, SessionID, GroupID, GroupName string
+	RawMessage                                                                  []map[string]any
+}
+
+func snowlumaLookup(ctx *sdk.Context, session, id string, includeRaw bool) (sourceMessage, error) {
 	if id == "" || session == "" {
-		return nil, fmt.Errorf("缺少目标消息 ID 或当前聊天流")
+		return sourceMessage{}, fmt.Errorf("缺少目标消息 ID 或当前聊天流")
 	}
-	row, err := lookup(ctx, session, id)
+	response, err := hostCall(ctx, capabilities.CapMessageGetByID, map[string]any{
+		"stream_id": session, "message_id": id, "resolve_external_id": true, "include_raw_message": includeRaw,
+	})
 	if err != nil {
-		return nil, err
+		return sourceMessage{}, err
 	}
-	if row == nil || row.SessionID != session {
-		return nil, fmt.Errorf("未找到当前聊天流中的消息 %s", id)
+	row, _ := response["message"].(map[string]any)
+	if row == nil || valueString(row["session_id"]) != session {
+		return sourceMessage{}, fmt.Errorf("未找到当前聊天流中的消息 %s", id)
 	}
-	return row, nil
+	return sourceMessage{
+		UserID:       firstText(valueString(row["external_user_id"]), valueString(row["user_id"])),
+		UserNickname: valueString(row["user_nickname"]), UserCardname: valueString(row["user_cardname"]),
+		Platform: valueString(row["platform"]), SessionID: valueString(row["session_id"]),
+		GroupID: valueString(row["group_id"]), GroupName: valueString(row["group_name"]),
+		RawMessage: objectList(row["raw_message"]),
+	}, nil
 }
 
-func snowlumaMessageUser(row *memory.MessageLog) string {
-	if row.ExternalUserID != "" {
-		return row.ExternalUserID
-	}
-	if row.UserID == 0 {
-		return ""
-	}
-	return strconv.FormatInt(row.UserID, 10)
-}
-
-func (h *Host) snowlumaCapability(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
-	result, err := h.InvokeCapability(ctx, snowluma.PluginID, name, args)
+func hostCall(ctx *sdk.Context, name string, args map[string]any) (map[string]any, error) {
+	result, err := ctx.Call(name, args)
 	if err != nil {
 		return nil, err
 	}
 	data, _ := result.(map[string]any)
 	if data["success"] != true {
-		return nil, fmt.Errorf("%s", firstNonEmptyText(coerceToolStringArg(data["error"]), "QQ 适配器操作失败"))
+		return nil, fmt.Errorf("%s", firstText(valueString(data["error"]), "QQ 适配器操作失败"))
 	}
 	return data, nil
 }
 
-func (h *Host) snowlumaOpenSession(ctx context.Context, adapter *snowluma.Adapter, group, user string) (map[string]any, error) {
+func snowlumaOpenSession(ctx *sdk.Context, adapter *snowluma.Adapter, group, user string) (map[string]any, error) {
 	if !adapter.Runtime().Connected() || !adapter.Runtime().RoutingEnabled() {
 		return nil, fmt.Errorf("无法确认当前连接的机器人身份")
 	}
@@ -259,34 +273,34 @@ func (h *Host) snowlumaOpenSession(ctx context.Context, adapter *snowluma.Adapte
 	if group != "" {
 		kind = "group"
 	}
-	return h.snowlumaCapability(ctx, capabilities.CapChatOpenSession, map[string]any{
+	return hostCall(ctx, capabilities.CapChatOpenSession, map[string]any{
 		"chat_type": kind, "group_id": group, "user_id": user, "platform": snowluma.PlatformQQ,
 		"account_id": adapter.Runtime().AccountID(), "scope": adapter.Runtime().Scope(),
 	})
 }
 
-func (h *Host) snowlumaStreams(ctx context.Context) (map[string]any, error) {
-	data, err := h.snowlumaCapability(ctx, capabilities.CapChatGetAllStreams, map[string]any{"platform": snowluma.PlatformQQ})
+func snowlumaStreams(ctx *sdk.Context) (map[string]any, error) {
+	data, err := hostCall(ctx, capabilities.CapChatGetAllStreams, map[string]any{"platform": snowluma.PlatformQQ})
 	if err != nil {
 		return nil, err
 	}
-	streams, _ := data["streams"].([]map[string]any)
+	streams := objectList(data["streams"])
 	entries := make([]map[string]any, 0, len(streams))
 	lines := make([]string, 0, len(streams))
 	for _, stream := range streams {
-		group, user := coerceToolStringArg(stream["group_id"]), coerceToolStringArg(stream["user_id"])
+		group, user := valueString(stream["group_id"]), valueString(stream["user_id"])
 		if group == "" && user == "" {
 			continue
 		}
 		kind, label := "private", "私聊"
-		display := firstNonEmptyText(coerceToolStringArg(stream["user_cardname"]), coerceToolStringArg(stream["user_nickname"]), "QQ "+user) + "的私聊"
+		display := firstText(valueString(stream["user_cardname"]), valueString(stream["user_nickname"]), "QQ "+user) + "的私聊"
 		detail := "QQ " + user
 		if stream["is_group_session"] == true {
 			kind, label, detail = "group", "群聊", "群号 "+group
-			display = firstNonEmptyText(coerceToolStringArg(stream["group_name"]), "群 "+group)
+			display = firstText(valueString(stream["group_name"]), "群 "+group)
 		}
 		entries = append(entries, map[string]any{"display_name": display, "chat_type": kind, "group_id": group,
-			"user_id": user, "stream_id": firstNonEmptyText(coerceToolStringArg(stream["stream_id"]), coerceToolStringArg(stream["session_id"]))})
+			"user_id": user, "stream_id": firstText(valueString(stream["stream_id"]), valueString(stream["session_id"]))})
 		lines = append(lines, fmt.Sprintf("%d. [%s] %s（%s）", len(entries), label, display, detail))
 	}
 	content := "当前没有活跃的聊天流。"
@@ -296,20 +310,20 @@ func (h *Host) snowlumaStreams(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"content": content, "streams": entries, "count": len(entries)}, nil
 }
 
-func (h *Host) snowlumaForward(ctx context.Context, adapter *snowluma.Adapter, session string, args map[string]any) (map[string]any, error) {
+func snowlumaForward(ctx *sdk.Context, adapter *snowluma.Adapter, session string, args map[string]any) (map[string]any, error) {
 	ids, idsOK := args["message_ids"].([]any)
 	pictures, picturesOK := args["attach_pic"].([]any)
 	if (!idsOK && args["message_ids"] != nil) || (!picturesOK && args["attach_pic"] != nil) {
 		return nil, fmt.Errorf("message_ids 和 attach_pic 必须是数组")
 	}
-	group, user := coerceToolStringArg(args["target_group_id"]), coerceToolStringArg(args["target_user_id"])
+	group, user := valueString(args["target_group_id"]), valueString(args["target_user_id"])
 	if (group == "") == (user == "") {
 		return nil, fmt.Errorf("target_group_id 与 target_user_id 必须二选一")
 	}
 	unique := make(map[string]bool)
 	messageIDs := make([]string, 0, len(ids))
 	for _, raw := range ids {
-		if id := coerceToolStringArg(raw); id != "" && !unique[id] {
+		if id := valueString(raw); id != "" && !unique[id] {
 			messageIDs = append(messageIDs, id)
 			unique[id] = true
 		}
@@ -320,39 +334,36 @@ func (h *Host) snowlumaForward(ctx context.Context, adapter *snowluma.Adapter, s
 	}
 	nodes := make([]any, 0, count)
 	for _, id := range messageIDs {
-		row, err := h.snowlumaLookup(ctx, session, id)
+		row, err := snowlumaLookup(ctx, session, id, true)
 		if err != nil {
 			return nil, err
 		}
-		content, err := snowlumaForwardContent(row)
-		if err != nil {
-			return nil, err
+		content := row.RawMessage
+		if len(content) == 0 {
+			return nil, fmt.Errorf("消息 %s 缺少转发内容", id)
 		}
-		if snowlumaMessageUser(row) == "" {
+		if row.UserID == "" {
 			return nil, fmt.Errorf("消息 %s 缺少发送者信息", id)
 		}
-		nodes = append(nodes, map[string]any{"message_id": id, "user_id": snowlumaMessageUser(row),
+		nodes = append(nodes, map[string]any{"message_id": id, "user_id": row.UserID,
 			"user_nickname": row.UserNickname, "user_cardname": row.UserCardname, "content": content})
 	}
 	if len(pictures) > 0 {
 		login, err := adapter.CallToolAction(ctx, "get_login_info", nil)
 		info, _ := login["data"].(map[string]any)
-		botID, botName := coerceToolStringArg(info["user_id"]), coerceToolStringArg(info["nickname"])
+		botID, botName := valueString(info["user_id"]), valueString(info["nickname"])
 		if err != nil || botID == "" || botID != adapter.Runtime().AccountID() || botName == "" {
 			return nil, fmt.Errorf("无法确认当前连接的机器人身份与昵称")
 		}
 		for _, item := range pictures {
 			picture, ok := item.(map[string]any)
-			id, mediaIndex := coerceToolStringArg(picture["msg_id"]), coerceToolStringArg(picture["media_index"])
-			index, valid := strictInt(picture["index"], 0)
-			if asFloat, ok := picture["index"].(float64); ok && asFloat == math.Trunc(asFloat) && asFloat >= 0 && asFloat < math.MaxInt {
-				index, valid = int(asFloat), true
-			}
-			if !ok || (id == "") == (mediaIndex == "") || !valid || index < 0 {
+			id, mediaIndex := valueString(picture["msg_id"]), valueString(picture["media_index"])
+			index, parseErr := strconv.Atoi(valueString(picture["index"]))
+			if !ok || (id == "") == (mediaIndex == "") || parseErr != nil || index < 0 {
 				return nil, fmt.Errorf("图片引用必须包含 msg_id 或 media_index，以及非负整数 index")
 			}
-			source := firstNonEmptyText(id, mediaIndex)
-			data, err := h.snowlumaCapability(ctx, capabilities.CapMaisakaContextResolveImage, map[string]any{"stream_id": session, "source_id": source, "index": index})
+			source := firstText(id, mediaIndex)
+			data, err := hostCall(ctx, capabilities.CapMaisakaContextResolveImage, map[string]any{"stream_id": session, "source_id": source, "index": index})
 			image, _ := data["image"].(map[string]any)
 			binary, _ := image["binary_data_base64"].(string)
 			if err != nil || binary == "" {
@@ -363,11 +374,11 @@ func (h *Host) snowlumaForward(ctx context.Context, adapter *snowluma.Adapter, s
 			}})
 		}
 	}
-	target, err := h.snowlumaOpenSession(ctx, adapter, group, user)
+	target, err := snowlumaOpenSession(ctx, adapter, group, user)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := h.snowlumaCapability(ctx, capabilities.CapSendForward, map[string]any{
+	if _, err := hostCall(ctx, capabilities.CapSendForward, map[string]any{
 		"stream_id": target["stream_id"], "messages": nodes, "storage_message": true, "sync_to_maisaka_history": true,
 	}); err != nil {
 		return nil, err
@@ -378,36 +389,4 @@ func (h *Host) snowlumaForward(ctx context.Context, adapter *snowluma.Adapter, s
 	}
 	return map[string]any{"content": fmt.Sprintf("已把 %d 条消息打包成合并转发发送到%s。", count, label),
 		"target_group_id": group, "target_user_id": user, "count": count}, nil
-}
-
-func snowlumaForwardContent(row *memory.MessageLog) ([]map[string]any, error) {
-	var content []map[string]any
-	if len(row.RawContent) == 0 || msgpack.Unmarshal(row.RawContent, &content) != nil || len(content) == 0 {
-		return nil, fmt.Errorf("消息 %d 缺少转发内容", row.MessageID)
-	}
-	for _, segment := range content {
-		if segment["type"] != "image" && segment["type"] != "emoji" {
-			continue
-		}
-		if coerceToolStringArg(segment["binary_data_base64"]) != "" {
-			continue
-		}
-		hash := coerceToolStringArg(segment["hash"])
-		for _, ref := range row.MediaRefs {
-			if hash == "" || ref.Hash != hash {
-				continue
-			}
-			info, err := os.Stat(ref.Path)
-			if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<20 {
-				return nil, fmt.Errorf("无法读取消息 %d 的转发图片", row.MessageID)
-			}
-			raw, err := os.ReadFile(ref.Path)
-			if err != nil {
-				return nil, err
-			}
-			segment["binary_data_base64"] = base64.StdEncoding.EncodeToString(raw)
-			break
-		}
-	}
-	return content, nil
 }

@@ -1,7 +1,7 @@
 # sync_bundled_plugins.sh
 # 将发布包内 bundled-plugins 同步到实例 plugins/，保留已有 config.toml 与 data/
 # 由 deploy.sh 在切换 current 后调用。
-set -euo pipefail
+set -eu
 
 ROOT="${MAIGO_ROOT:-/opt/maigo}"
 RELEASE_DIR="${1:-}"
@@ -20,7 +20,7 @@ if [ ! -d "$BUNDLE" ]; then
     exit 0
 fi
 
-PLUGINS_ROOT="$ROOT/app/plugins"
+PLUGINS_ROOT="${MAIBOT_INSTANCE_DIR:-$ROOT/app}/plugins"
 mkdir -p "$PLUGINS_ROOT"
 
 sync_one() {
@@ -40,8 +40,22 @@ PY
         log "跳过 $(basename "$src"): 无插件 ID"
         return 0
     }
-    local dest_name="${plugin_id//./_}"
+    case "$plugin_id" in
+        *[!a-zA-Z0-9_.-]*|.|..) return 1 ;;
+    esac
+    local dest_name
+    dest_name="$(printf '%s' "$plugin_id" | tr '.' '_')"
     local dest="$PLUGINS_ROOT/$dest_name"
+    local seed=""
+    if [ -d "$src/bin" ]; then
+        seed="$PLUGINS_ROOT/.bundled/$dest_name"
+        [ ! -f "$seed" ] || return 0
+        mkdir -p "$(dirname "$seed")"
+        if [ -d "$dest/bin" ]; then
+            touch "$seed"
+            return 0
+        fi
+    fi
     local staging
     staging="$(mktemp -d "$PLUGINS_ROOT/.bundled-sync-XXXXXX")"
     # 先完整复制到临时目录，再保留现网配置与数据后原子替换
@@ -56,14 +70,32 @@ PY
             rm -rf "$staging/data"
             cp -a "$dest/data" "$staging/data"
         fi
+        if [ -d "$dest/config_back" ]; then
+            cp -a "$dest/config_back" "$staging/config_back"
+        fi
     fi
-    rm -rf "$dest"
-    mv "$staging" "$dest"
-    chown -R "$SERVICE_USER:$SERVICE_USER" "$dest"
+    chown -R "$SERVICE_USER:$SERVICE_USER" "$staging"
+    local previous=""
+    if [ -d "$dest" ]; then
+        previous="$(mktemp -d "$PLUGINS_ROOT/.bundled-previous-XXXXXX")"
+        mv "$dest" "$previous/plugin"
+    fi
+    if ! mv "$staging" "$dest"; then
+        if [ -n "$previous" ]; then
+            mv "$previous/plugin" "$dest"
+        fi
+        rm -rf "$staging"
+        return 1
+    fi
+    if [ -n "$previous" ]; then
+        rm -rf "$previous"
+    fi
+    if [ -n "$seed" ]; then
+        touch "$seed"
+    fi
     log "已同步 $plugin_id -> plugins/$dest_name"
 }
 
-shopt -s nullglob
 for src in "$BUNDLE"/*; do
     [ -d "$src" ] || continue
     sync_one "$src"

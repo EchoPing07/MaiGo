@@ -1537,9 +1537,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 			zap.L().Error("登记原生适配器失败", zap.Error(err))
 		} else {
 			pluginHost.EnsureNativeMessageGateways()
-			pluginHost.EnsureSnowlumaLocalAPIs()
 			for _, pluginID := range []string{
-				"maibot-team.snowluma-adapter",
 				"maibot-team.telegram-adapter",
 				"maibot-team.weixin-clawbot-adapter",
 				"Mai-with-u.qq-adapter",
@@ -1562,37 +1560,6 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 			zap.L().Info("原生适配器配置已按默认配置重建", zap.Strings("plugin_ids", repairedNative))
 		}
 	}
-	pluginHost.StartGoPlugins(context.Background())
-	bridgeConfig := grpcbridge.ConfigFromEnv(pluginruntime.ResolveInstanceRoot())
-	if bridgeConfig.Enabled() {
-		bridgeSettings := pluginRuntimeSettings()
-		bridgeConfig.MaxRestartAttempts = bridgeSettings.MaxRestartAttempts
-		bridgeConfig.SpawnTimeout = bridgeSettings.RunnerSpawnTimeout
-		bridge, bridgeErr := grpcbridge.New(pluginHost, bridgeConfig)
-		if bridgeErr != nil {
-			zap.L().Error("gRPC 插件 Bridge 初始化失败", zap.Error(bridgeErr))
-		} else if address, startErr := bridge.Start(startup.Context()); startErr != nil {
-			zap.L().Error("gRPC 插件 Bridge 启动失败", zap.Error(startErr))
-		} else {
-			zap.L().Info("gRPC 插件 Bridge 已就绪",
-				zap.String("mode", string(bridgeConfig.Mode)),
-				zap.String("address", address))
-		}
-	}
-	zap.L().Info("插件宿主已就绪", zap.Strings("host_capabilities", registeredCaps))
-	pluginruntime.StartPluginConfigWatcher(nativeWatchCtx, pluginruntime.PluginConfigWatcherOptions{
-		PluginDirs: func() []string {
-			return append(pluginHost.InstalledPluginDirs(), pluginHost.NativePluginConfigRoots()...)
-		},
-		OnConfigChanged: func(ctx context.Context, pluginID string) {
-			if pluginID == chinesetypo.PluginID || platformio.DefaultNativeRuntime().IsRegistered(pluginID) {
-				return
-			}
-			if _, err := pluginHost.ApplyPluginConfig(ctx, pluginID); err != nil {
-				zap.L().Warn("插件配置变更同步失败", zap.String("plugin_id", pluginID), zap.Error(err))
-			}
-		},
-	})
 	platformIOMgr.SetPluginGatewayInvoker(func(ctx context.Context, pluginID, componentName string, args map[string]any, timeoutMS int64) (map[string]any, error) {
 		envelope, err := pluginHost.InvokeMessageGateway(ctx, pluginID, componentName, args, timeoutMS)
 		if err != nil {
@@ -1626,6 +1593,37 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 			return "", fmt.Errorf("适配器没有返回有效下载地址")
 		}
 		return urlText, nil
+	})
+	pluginHost.StartGoPlugins(context.Background())
+	bridgeConfig := grpcbridge.ConfigFromEnv(pluginruntime.ResolveInstanceRoot())
+	if bridgeConfig.Enabled() {
+		bridgeSettings := pluginRuntimeSettings()
+		bridgeConfig.MaxRestartAttempts = bridgeSettings.MaxRestartAttempts
+		bridgeConfig.SpawnTimeout = bridgeSettings.RunnerSpawnTimeout
+		bridge, bridgeErr := grpcbridge.New(pluginHost, bridgeConfig)
+		if bridgeErr != nil {
+			zap.L().Error("gRPC 插件 Bridge 初始化失败", zap.Error(bridgeErr))
+		} else if address, startErr := bridge.Start(startup.Context()); startErr != nil {
+			zap.L().Error("gRPC 插件 Bridge 启动失败", zap.Error(startErr))
+		} else {
+			zap.L().Info("gRPC 插件 Bridge 已就绪",
+				zap.String("mode", string(bridgeConfig.Mode)),
+				zap.String("address", address))
+		}
+	}
+	zap.L().Info("插件宿主已就绪", zap.Strings("host_capabilities", registeredCaps))
+	pluginruntime.StartPluginConfigWatcher(nativeWatchCtx, pluginruntime.PluginConfigWatcherOptions{
+		PluginDirs: func() []string {
+			return append(pluginHost.InstalledPluginDirs(), pluginHost.NativePluginConfigRoots()...)
+		},
+		OnConfigChanged: func(ctx context.Context, pluginID string) {
+			if pluginID == chinesetypo.PluginID || platformio.DefaultNativeRuntime().IsRegistered(pluginID) {
+				return
+			}
+			if _, err := pluginHost.ApplyPluginConfig(ctx, pluginID); err != nil {
+				zap.L().Warn("插件配置变更同步失败", zap.String("plugin_id", pluginID), zap.Error(err))
+			}
+		},
 	})
 	platformIOMgr.SetInboundDispatcher(func(ctx context.Context, envelope platformio.InboundMessageEnvelope) error {
 		if envelope.DriverID == maimbridge.DriverIDMaimMsg {

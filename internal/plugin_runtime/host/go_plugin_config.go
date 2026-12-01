@@ -146,11 +146,21 @@ func (h *Host) inspectGoPluginWidgets(ctx context.Context, id string, payload ma
 	if source == "" {
 		return nil, fmt.Errorf("未找到 Go 插件 %s", id)
 	}
-	p, err := h.openGoPlugin(ctx, source, false)
-	if err != nil {
-		return nil, err
+	p := h.goPluginInstance(id)
+	if p == nil {
+		var err error
+		p, err = h.openGoPlugin(ctx, source, false)
+		if err != nil {
+			return nil, err
+		}
+		defer p.process.Close()
+	} else {
+		release, err := p.lease()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
-	defer p.process.Close()
 	snapshot, err := p.inspect(ctx, source, nil, false)
 	if err != nil {
 		return nil, err
