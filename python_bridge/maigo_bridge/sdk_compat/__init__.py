@@ -163,27 +163,38 @@ def EventHandler(
 
 
 def HookHandler(
-    name: str,
-    *,
     hook: str,
+    *,
+    name: str = "",
     description: str = "",
     mode: HookMode | str = HookMode.BLOCKING,
     order: HookOrder | str = HookOrder.NORMAL,
+    timeout_ms: int = 0,
     error_policy: ErrorPolicy | str = ErrorPolicy.SKIP,
-    timeout_ms: int | None = None,
     **extra: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    metadata: dict[str, Any] = {
-        "description": description,
-        "hook": hook,
-        "mode": str(_value(mode)),
-        "order": str(_value(order)),
-        "error_policy": str(_value(error_policy)),
-    }
-    if timeout_ms is not None:
-        metadata["timeout_ms"] = int(timeout_ms)
-    metadata.update(extra)
-    return _attach(ComponentInfo(kind="HOOK_HANDLER", name=name, metadata=metadata))
+    normalized_hook = str(hook or "").strip()
+    if not normalized_hook:
+        raise ValueError("HookHandler 的 hook 名称不能为空")
+
+    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+        component_name = str(name or func.__name__).strip()
+        if not component_name:
+            raise ValueError("HookHandler 的组件名称不能为空")
+        metadata: dict[str, Any] = dict(extra)
+        metadata.update(
+            {
+                "description": description,
+                "hook": normalized_hook,
+                "mode": str(_value(mode)),
+                "order": str(_value(order)),
+                "error_policy": str(_value(error_policy)),
+                "timeout_ms": int(timeout_ms),
+            }
+        )
+        return _attach(ComponentInfo(kind="HOOK_HANDLER", name=component_name, metadata=metadata))(func)
+
+    return decorator
 
 
 def API(
