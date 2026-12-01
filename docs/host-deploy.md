@@ -26,6 +26,9 @@
 
 ## 首次安装
 
+托管 Python 插件需要 Python 3.11 或更新版本及 `uv`。将 `uv` 安装到 `maigo.service` 可执行的路径（如 `/usr/local/bin`）。安装脚本创建 `/opt/maigo/.cache/uv`，各次发布共用此缓存。
+可以在 `maigo.env` 中设置 `UV_PROJECT_ENVIRONMENT=/opt/maigo/bridge-venv`，让托管 Bridge 在各次发布间复用 Python 环境。该目录需由 `maibot` 用户写入。
+
 ```bash
 sudo bash deploy/host/install.sh /opt/maigo
 sudo vi /opt/maigo/maigo.env          # 填 MAIBOT_SECRET_KEY

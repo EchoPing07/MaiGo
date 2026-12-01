@@ -274,7 +274,7 @@ func resolveManagedCommand(cfg Config) []string {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "pyproject.toml")); err == nil {
 		if uv, err := exec.LookPath("uv"); err == nil {
-			return []string{uv, "run", "--project", dir, "python", "-m", "maigo_bridge"}
+			return []string{uv, "run", "--locked", "--no-dev", "--project", dir, "python", "-m", "maigo_bridge"}
 		}
 	}
 	return nil

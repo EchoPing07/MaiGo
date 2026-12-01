@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+CONFIG_RELOAD_SCOPE_SELF = "self"
+
 
 class _StrEnum(str, Enum):
     def __str__(self) -> str:

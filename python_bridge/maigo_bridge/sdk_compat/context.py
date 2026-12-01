@@ -161,6 +161,14 @@ class CapabilityDomain:
         return invoke
 
 
+class APIProxy(CapabilityDomain):
+    async def call(self, api_name: str, *, version: str = "", **kwargs: Any) -> Any:
+        result = await self._ctx.call_capability("api.call", {"api_name": api_name, "version": version, "args": kwargs})
+        if isinstance(result, dict) and "success" in result and "result" in result:
+            return result["result"]
+        return result
+
+
 class PluginContext:
     def __init__(
         self,
@@ -186,7 +194,7 @@ class PluginContext:
         self.person = CapabilityDomain(self, "person")
         self.emoji = CapabilityDomain(self, "emoji")
         self.files = CapabilityDomain(self, "files")
-        self.api = CapabilityDomain(self, "api")
+        self.api = APIProxy(self, "api")
         self.runtime = CapabilityDomain(self, "runtime")
         self.knowledge = CapabilityDomain(self, "knowledge")
         self.web = CapabilityDomain(self, "web")

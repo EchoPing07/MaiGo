@@ -10,6 +10,7 @@ from pydantic import Field
 
 from .config_schema import PluginConfigBase, default_config, deep_merge, parse_config, resolve_enabled
 from .types import (
+    CONFIG_RELOAD_SCOPE_SELF,
     ComponentInfo,
     ErrorPolicy,
     EventType,
@@ -22,6 +23,7 @@ from .types import (
 __all__ = [
     "API",
     "Action",
+    "CONFIG_RELOAD_SCOPE_SELF",
     "Command",
     "ErrorPolicy",
     "EventHandler",
