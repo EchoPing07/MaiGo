@@ -264,17 +264,17 @@ func resolveManagedCommand(cfg Config) []string {
 	if dir == "" {
 		return nil
 	}
+	if _, err := os.Stat(filepath.Join(dir, "pyproject.toml")); err == nil {
+		if uv, err := exec.LookPath("uv"); err == nil {
+			return []string{uv, "run", "--locked", "--no-dev", "--project", dir, "python", "-m", "maigo_bridge"}
+		}
+	}
 	for _, candidate := range []string{
 		filepath.Join(dir, ".venv", "Scripts", "python.exe"),
 		filepath.Join(dir, ".venv", "bin", "python"),
 	} {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return []string{candidate, "-m", "maigo_bridge"}
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, "pyproject.toml")); err == nil {
-		if uv, err := exec.LookPath("uv"); err == nil {
-			return []string{uv, "run", "--locked", "--no-dev", "--project", dir, "python", "-m", "maigo_bridge"}
 		}
 	}
 	return nil

@@ -224,7 +224,10 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			if err != nil {
 				return nil, err
 			}
-			items = g.invokeBeforeModelRequestHook(factoryCtx, items, sessionID, activeTaskName, activeModelName, info, retryCount, attemptRequest, activeToolArgs)
+			items, err = g.invokeBeforeModelRequestHook(factoryCtx, items, sessionID, activeTaskName, activeModelName, info, retryCount, attemptRequest, activeToolArgs)
+			if err != nil {
+				return nil, err
+			}
 			requestItems = items
 			return items, nil
 		}

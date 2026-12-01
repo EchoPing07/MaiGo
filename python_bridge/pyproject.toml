@@ -8,6 +8,7 @@ license = { text = "AGPL-3.0" }
 dependencies = [
     "grpcio>=1.71",
     "grpcio-tools>=1.71",
+    "maibot-plugin-sdk==2.23.0",
     "protobuf>=5.29",
     "pydantic>=2.7",
     "packaging>=23",

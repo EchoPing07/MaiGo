@@ -11,12 +11,16 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-import maigo_bridge.sdk_compat as _sdk
+import maibot_sdk as sdk
+from maibot_sdk import components, config, plugin, types as sdk_types
 
+from ..config import SDK_CONTRACT_VERSION
 from . import config_schema as _config_schema
-from . import context as _context
-from . import types as _types
-from . import collect_components, collect_llm_providers
+from . import (
+    Action, Command, HomeCard, LLMProvider, MaiBotPlugin, MessageGateway,
+    ReplyExtension, collect_components, collect_llm_providers,
+)
+from .types import ToolParameterInfo
 
 PACKAGE_PREFIX = "maigo_bridge_plugins"
 
@@ -25,14 +29,26 @@ _task_factory_loop: asyncio.AbstractEventLoop | None = None
 
 
 def install_sdk_modules() -> None:
-    """把兼容层挂到 `maibot_sdk` 导入路径，供插件源码直接导入。"""
-    sdk = _sdk
-    sys.modules.setdefault("maibot_sdk", sdk)
-    sys.modules.setdefault("maibot_sdk.types", _types)
-    sys.modules.setdefault("maibot_sdk.context", _context)
+    """在固定版本的 SDK 中绑定 bridge 实现，并统一根模块和子模块导出。"""
+    if sdk.__version__ != SDK_CONTRACT_VERSION:
+        raise RuntimeError(f"python_bridge 需要 maibot-plugin-sdk=={SDK_CONTRACT_VERSION}，实际为 {sdk.__version__}")
+    sdk.Command = components.Command = Command
+    sdk.Action = components.Action = Action
+    sdk.HomeCard = components.HomeCard = HomeCard
+    sdk.MessageGateway = components.MessageGateway = MessageGateway
+    sdk.ReplyExtension = components.ReplyExtension = ReplyExtension
+    sdk.LLMProvider = components.LLMProvider = LLMProvider
+    sdk.MaiBotPlugin = plugin.MaiBotPlugin = MaiBotPlugin
+    sdk.PluginConfigBase = config.PluginConfigBase = plugin.PluginConfigBase = _config_schema.PluginConfigBase
+    sdk.ToolParameterInfo = sdk_types.ToolParameterInfo = components.ToolParameterInfo = ToolParameterInfo
+    sdk.ToolParamType = sdk_types.ToolParamType
+    sdk.ErrorPolicy = sdk_types.ErrorPolicy
+    sdk.EventType = sdk_types.EventType
+    sdk.HookMode = sdk_types.HookMode
+    sdk.HookOrder = sdk_types.HookOrder
+    sdk.collect_components = collect_components
+    sdk.collect_llm_providers = collect_llm_providers
     sys.modules.setdefault("maibot_sdk.config_schema", _config_schema)
-    sdk.types = _types  # type: ignore[attr-defined]
-    sdk.context = _context  # type: ignore[attr-defined]
     sdk.config_schema = _config_schema  # type: ignore[attr-defined]
 
 

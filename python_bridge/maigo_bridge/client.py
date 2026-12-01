@@ -15,6 +15,7 @@ from .config import BridgeConfig
 from .pb import bridge_pb2, bridge_pb2_grpc
 
 LOGGER = logging.getLogger("maigo_bridge.client")
+MAX_HOST_TIMEOUT_MS = (2**63 - 1) // 1_000_000  # Go time.Duration stores nanoseconds in an int64.
 
 
 class BridgeRPCError(RuntimeError):
@@ -269,8 +270,9 @@ class BridgeClient:
         future: asyncio.Future[bridge_pb2.HostResponse] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._write(call, frame)
-            return await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                await self._write(call, frame)
+                return await future
         finally:
             self._pending.pop(request_id, None)
 
@@ -300,13 +302,29 @@ class BridgeClient:
         payload = _decode(response.json_payload)
         return payload if isinstance(payload, dict) else {"result": payload}
 
-    async def cap_call(self, plugin_id: str, capability: str, args: dict[str, Any]) -> Any:
-        payload = await self._request(
+    async def _plugin_request(
+        self, frame: bridge_pb2.BridgeToHostFrame, timeout_ms: int | None,
+    ) -> dict[str, Any]:
+        if timeout_ms is None:
+            timeout_ms = int(self.config.request_timeout * 1000)
+        try:
+            timeout_ms = int(timeout_ms)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"RPC timeout_ms 无效: {timeout_ms}") from exc
+        if not 0 < timeout_ms <= MAX_HOST_TIMEOUT_MS:
+            raise ValueError(f"RPC timeout_ms 超出有效范围: {timeout_ms}")
+        frame.timeout_ms = timeout_ms
+        return await self._request(frame, timeout_ms / 1000)
+
+    async def cap_call(
+        self, plugin_id: str, capability: str, args: dict[str, Any], *, timeout_ms: int | None = None,
+    ) -> Any:
+        payload = await self._plugin_request(
             bridge_pb2.BridgeToHostFrame(
                 plugin_id=plugin_id,
                 cap_call=bridge_pb2.CapCallRequest(capability=capability, args_json=_encode(args)),
             ),
-            self.config.request_timeout,
+            timeout_ms,
         )
         return payload.get("result")
 
@@ -340,20 +358,26 @@ class BridgeClient:
             )
         )
 
-    async def route_message(self, plugin_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._request(
+    async def route_message(
+        self, plugin_id: str, payload: dict[str, Any], *, timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return await self._plugin_request(
             bridge_pb2.BridgeToHostFrame(
                 plugin_id=plugin_id,
                 route_message=bridge_pb2.RouteMessageRequest(payload_json=_encode(payload)),
-            )
+            ),
+            timeout_ms,
         )
 
-    async def update_gateway_state(self, plugin_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._request(
+    async def update_gateway_state(
+        self, plugin_id: str, payload: dict[str, Any], *, timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return await self._plugin_request(
             bridge_pb2.BridgeToHostFrame(
                 plugin_id=plugin_id,
                 gateway_state_update=bridge_pb2.GatewayStateUpdateRequest(payload_json=_encode(payload)),
-            )
+            ),
+            timeout_ms,
         )
 
     async def report_status(self, plugin_id: str, status: str, reason: str = "") -> None:

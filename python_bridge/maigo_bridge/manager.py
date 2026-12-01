@@ -18,7 +18,7 @@ from .env_manager import DependencyError, DependencyManager
 from .log_bridge import BridgeLogHandler
 from .manifest import Manifest, ManifestError, go_native_binary, load_manifest
 from .sdk_compat import config_schema, loader
-from .sdk_compat.context import PluginContext, ensure_paths
+from .sdk_compat.context import FileScope, PluginContext, current_file_scope, ensure_paths
 
 LOGGER = logging.getLogger("maigo_bridge.manager")
 
@@ -80,11 +80,38 @@ class _PluginCaller:
         self._manager = manager
         self._plugin_id = plugin_id
 
-    async def cap_call(self, capability: str, args: dict[str, Any]) -> Any:
+    async def __call__(
+        self, method: str, _plugin_id: str, payload: dict[str, Any] | None, timeout_ms: int | None = None,
+    ) -> Any:
         client = self._manager.client
         if client is None:
             raise BridgeDisconnected("Bridge 尚未连接主核")
-        return await client.cap_call(self._plugin_id, capability, args)
+        request = payload or {}
+        if method == "host.route_message":
+            return await client.route_message(self._plugin_id, request, timeout_ms=timeout_ms)
+        if method == "host.update_message_gateway_state":
+            return await client.update_gateway_state(self._plugin_id, request, timeout_ms=timeout_ms)
+        if method != "cap.call":
+            raise PermissionError(f"插件不允许直接调用 Host 原始 RPC 方法: {method}")
+
+        capability = str(request.get("capability") or "").strip()
+        args = dict(request.get("args") or {})
+        if timeout_ms is None:
+            aliases = ("rpc_timeout_ms", "_timeout_ms")
+            if capability != "render.html2png":
+                aliases += ("timeout_ms",)
+            for key in aliases:
+                if key in args:
+                    timeout_ms = args.pop(key)
+                    break
+        file_call = capability.startswith("files.")
+        if file_call:
+            scope = current_file_scope.get()
+            args["file_scope"] = scope.token if scope and scope.plugin_id == self._plugin_id else ""
+        result = await client.cap_call(self._plugin_id, capability, args, timeout_ms=timeout_ms)
+        if file_call and isinstance(result, dict) and result.get("success") is True:
+            return result["result"]
+        return result
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -702,13 +729,26 @@ class PluginManager:
         args = self._loads(request.args_json)
         expected_kind = COMPONENT_KIND_BY_METHOD.get(method)
         entry = loaded.handlers.get(name)
+        if entry is None and method == "plugin.invoke_api":
+            handler = loaded.plugin._dynamic_apis.get(name)
+            # The Host resolves a dynamic API's handler name from its owner-scoped registry.
+            if handler is None and "__maibot_api_full_name__" in args:
+                handler = getattr(loaded.plugin, name, None)
+            if callable(handler):
+                entry = ("API", handler)
         if entry is None:
             raise sdk_compat_error("E_COMPONENT_NOT_FOUND", f"插件组件不存在: {name}")
         kind, handler = entry
         if expected_kind and kind != expected_kind:
             raise sdk_compat_error("E_COMPONENT_MISMATCH", f"组件 {name} 类型为 {kind}，请求方法为 {method}")
+        scope_token = args.pop("_file_scope", None)
+        scope = FileScope(
+            plugin_id,
+            scope_token if method in {"plugin.invoke_tool", "plugin.invoke_action"} and isinstance(scope_token, str) else "",
+        )
         kwargs = _filter_kwargs(handler, args)
         token = loader.set_current_plugin(loaded.plugin)
+        file_scope_token = current_file_scope.set(scope)
         try:
             result = handler(**kwargs)
             if inspect.isawaitable(result):
@@ -716,6 +756,8 @@ class PluginManager:
         except Exception as exc:  # noqa: BLE001 - 原样回传 Host
             raise sdk_compat_error("E_PLUGIN_ERROR", str(exc)) from exc
         finally:
+            scope.token = ""
+            current_file_scope.reset(file_scope_token)
             loader.reset_current_plugin(token)
         return self._wrap_result(method, result)
 

@@ -70,9 +70,9 @@ func keywordReactionMatchText(builder *PromptBuilder, history []ChatMessage, tar
 
 // invokeBeforeModelRequestHook 发射 maisaka.replyer.before_model_request
 // 允许插件按 ContextItem 改写请求；反序列化或关系校验失败时保留原请求
-func (g *ReplyGenerator) invokeBeforeModelRequestHook(ctx context.Context, items []llm.ContextItem, sessionID, taskName, modelName string, info *ModelInfo, retryCount int, req ReplyRequest, toolArgs map[string]any) []llm.ContextItem {
+func (g *ReplyGenerator) invokeBeforeModelRequestHook(ctx context.Context, items []llm.ContextItem, sessionID, taskName, modelName string, info *ModelInfo, retryCount int, req ReplyRequest, toolArgs map[string]any) ([]llm.ContextItem, error) {
 	if g.Hooks == nil {
-		return items
+		return items, nil
 	}
 	replyMessageID := ""
 	if req.Target != nil {
@@ -104,22 +104,25 @@ func (g *ReplyGenerator) invokeBeforeModelRequestHook(ctx context.Context, items
 	result, err := g.Hooks.InvokeHook(ctx, "maisaka.replyer.before_model_request", kwargs)
 	if err != nil {
 		zap.L().Warn("Maisaka 回复器 before_model_request Hook 调用失败，将继续使用当前请求消息", zap.Error(err))
-		return items
+		return items, nil
+	}
+	if result.Aborted {
+		return nil, result.AbortError()
 	}
 	raw, ok := result.Kwargs["items"]
 	if !ok {
-		return items
+		return items, nil
 	}
 	overridden, err := llm.DeserializeContextItemsSnapshot(raw)
 	if err != nil {
 		zap.L().Warn("Hook maisaka.replyer.before_model_request 返回的 items 无法反序列化，已忽略", zap.Error(err))
-		return items
+		return items, nil
 	}
 	if err := llm.ValidateContextItems(overridden, llm.ContextProtocolRequestContext, nil); err != nil {
 		zap.L().Warn("Hook maisaka.replyer.before_model_request 返回的 items 不符合请求上下文协议，已忽略", zap.Error(err))
-		return items
+		return items, nil
 	}
-	return overridden
+	return overridden, nil
 }
 
 // invokeAfterResponseHook 发射 maisaka.replyer.after_response

@@ -84,7 +84,6 @@ func maisakaHookSpecs() []HookSpec {
 				},
 			}, "session_id", "request_type", "task_name", "model_name", "extra_prompt", "match_text", "attempt", "retry_count", "max_retries", "reply_message_id", "reply_reason", "selected_expression_ids", "reply_tool_args"),
 			DefaultTimeoutMS: 6000,
-			DenyAbort:        true,
 		},
 		{
 			Name:        "maisaka.replyer.before_model_request",
@@ -128,7 +127,6 @@ func maisakaHookSpecs() []HookSpec {
 				},
 			}, "items", "item_schema_version", "session_id", "request_type", "task_name", "requested_model_name", "selected_model_name", "selected_model_visual", "attempt", "retry_count", "max_retries", "reply_message_id", "reply_reason", "selected_expression_ids", "reply_tool_args"),
 			DefaultTimeoutMS: 6000,
-			DenyAbort:        true,
 		},
 		{
 			Name:        "maisaka.replyer.after_response",
@@ -181,7 +179,6 @@ func maisakaHookSpecs() []HookSpec {
 				"matched_regex_description": map[string]any{"type": "string", "description": "触发重新生成的规则说明。"},
 			}, "response", "output_items", "item_schema_version", "session_id", "request_type", "task_name", "requested_model_name", "attempt", "retry_count", "max_retries", "reply_message_id", "selected_expression_ids", "reply_tool_args", "prompt_tokens", "completion_tokens", "total_tokens"),
 			DefaultTimeoutMS: 6000,
-			DenyAbort:        true,
 		},
 		{
 			Name:        "maisaka.reply.after_split",
@@ -216,7 +213,6 @@ func maisakaHookSpecs() []HookSpec {
 				"enable_chinese_typo": map[string]any{"type": "boolean", "description": "本次回复是否允许内置错别字插件注入错字。"},
 			}, "response", "session_id", "reply_message_id", "reply_tool_args", "skip_post_process", "enable_splitter", "enable_chinese_typo"),
 			DefaultTimeoutMS: 6000,
-			DenyAbort:        true,
 		},
 	}
 }

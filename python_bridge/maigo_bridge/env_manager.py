@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.version import InvalidVersion, Version
 
+from .config import SDK_CONTRACT_VERSION
 from .manifest import Manifest
 
 
@@ -67,17 +68,19 @@ class DependencyManager:
     async def _install(self, manifest: Manifest, requirements: list[str]) -> None:
         if not self.uv_bin:
             raise DependencyError("未找到 uv，可设置 MAIGO_UV_BIN 或预先安装插件依赖")
-        command = [self.uv_bin, "pip", "install", "--python", sys.executable, *requirements]
+        command = [self.uv_bin, "pip", "install", "--python", sys.executable, "--constraints", "-", *requirements]
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
         except OSError as exc:
             raise DependencyError(f"启动 uv 失败: {exc}") from exc
         try:
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=self.timeout)
+            constraint = f"maibot-plugin-sdk=={SDK_CONTRACT_VERSION}\n".encode()
+            output, _ = await asyncio.wait_for(process.communicate(constraint), timeout=self.timeout)
         except asyncio.TimeoutError as exc:
             process.kill()
             await process.wait()

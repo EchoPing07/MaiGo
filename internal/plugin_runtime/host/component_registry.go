@@ -646,6 +646,9 @@ func (r *ComponentRegistry) ToolsForLLM(enabledOnly bool, sessionID string) []LL
 
 // BuildParametersSchema 归一化参数声明为对象级 JSON Schema
 func (e *ComponentEntry) BuildParametersSchema() map[string]any {
+	if e.ComponentType == ComponentTypeReplyExtension {
+		return cloneAnyMap(e.ParametersSchema)
+	}
 	if raw, ok := e.ParametersRaw.(map[string]any); ok && len(raw) > 0 {
 		_, hasProperties := raw["properties"]
 		if raw["type"] == "object" || hasProperties {
@@ -1158,19 +1161,27 @@ func checkSchemaDefaults(node any) error {
 
 // validateSchemaValue 用节点自身作为 schema 校验一个值
 func validateSchemaValue(schema map[string]any, value any) error {
-	raw, err := json.Marshal(schema)
-	if err != nil {
-		return err
-	}
-	compiler := jsonschema.NewCompiler()
-	if err := compiler.AddResource("inline://schema-default.json", strings.NewReader(string(raw))); err != nil {
-		return err
-	}
-	compiled, err := compiler.Compile("inline://schema-default.json")
+	compiled, err := compileReplySchema(schema, "inline://schema-default.json")
 	if err != nil {
 		return err
 	}
 	return compiled.Validate(value)
+}
+
+func compileReplySchema(schema map[string]any, resource string) (*jsonschema.Schema, error) {
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return nil, err
+	}
+	document, err := jsonschema.UnmarshalJSON(strings.NewReader(string(raw)))
+	if err != nil {
+		return nil, err
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource(resource, document); err != nil {
+		return nil, err
+	}
+	return compiler.Compile(resource)
 }
 
 // fillSchemaDefaults 按 properties 递归补齐缺失的 default，对齐 Python _fill_defaults

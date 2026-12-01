@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	"github.com/bytedance/sonic"
-	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // ReplyExtensions 返回当前会话启用的回复扩展组件，按 priority 降序
@@ -45,15 +42,7 @@ func ValidateReplyExtensionArguments(entry *ComponentEntry, args map[string]any)
 		return prepared, nil
 	}
 	fillSchemaDefaults(prepared, schema)
-	rawSchema, err := sonic.Marshal(schema)
-	if err != nil {
-		return nil, fmt.Errorf("回复扩展参数模型非法: %w", err)
-	}
-	compiler := jsonschema.NewCompiler()
-	if err := compiler.AddResource("inline://reply-extension.json", strings.NewReader(string(rawSchema))); err != nil {
-		return nil, fmt.Errorf("回复扩展参数模型非法: %w", err)
-	}
-	compiled, err := compiler.Compile("inline://reply-extension.json")
+	compiled, err := compileReplySchema(schema, "inline://reply-extension.json")
 	if err != nil {
 		return nil, fmt.Errorf("回复扩展参数模型非法: %w", err)
 	}
