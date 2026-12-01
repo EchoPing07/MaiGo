@@ -30,7 +30,7 @@
 
 - `internal/plugin_runtime` 独立负责插件的发现、安装、构建、注册、执行、配置和生命周期。模块内部架构与实现由 MaiGo 维护。
 - 完整复用 MaiBot WebUI，并对齐插件管理的 HTTP 和 WebSocket 契约、权限校验、操作进度及可观察行为。两种模式使用相同的管理入口。
-- 插件系统采用两种执行模式：按 MaiBot SDK 设计的 Go 原生插件，以及将 Python 插件静态解析并转译为 Go 的插件。两种模式均由 MaiGo 宿主执行和管理。详见 [插件模块规则](docs/plugin-runtime-agents.md)。
+- 第三方插件采用两种执行模式：按 MaiBot SDK 设计的 Go 原生插件（`go_native`），以及由独立 `python_bridge` 进程执行并通过 gRPC 接入宿主的 Python 插件。两种模式均由 MaiGo 宿主管理。内置插件随主程序编译并在进程内注册。详见 [插件模块规则](docs/plugin-runtime-agents.md)。
 
 ### 注释要求
 - 不要将注释当作notebook使用，注释也不是用来写史记的
