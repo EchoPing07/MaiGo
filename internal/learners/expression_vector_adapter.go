@@ -69,15 +69,7 @@ func selectExpressionsByVector(
 	}
 	records := make([]expressionvector.Record, 0, len(valid))
 	for _, item := range valid {
-		modifiedBy := ""
-		if item.ModifiedBy != nil {
-			modifiedBy = string(*item.ModifiedBy)
-		}
-		records = append(records, expressionvector.Record{
-			ID: item.ID, Situation: item.Situation, Style: item.Style,
-			Count: item.Count, Checked: item.Checked, SessionID: item.SessionID,
-			ModifiedBy: modifiedBy,
-		})
+		records = append(records, expressionVectorRecord(item))
 	}
 	picked := expressionvector.SelectExpressionsByVector(ctx, reg, records, query, filter, candidatePoolSize...)
 	out := make([]ExpressionRecord, 0, len(picked))
@@ -93,22 +85,28 @@ func selectExpressionsByVector(
 	return out
 }
 
-// IndexExpressionRecord 写入单条表达方式的向量
-//
-// 把 learners 的表达式记录转成向量包的 Record 后调用。
-func IndexExpressionRecord(ctx context.Context, reg *Registry, rec ExpressionRecord) {
+// indexExpressionRecords 把学习记录转换成向量索引记录。
+func indexExpressionRecords(ctx context.Context, reg *Registry, records []ExpressionRecord) {
 	if reg == nil {
 		return
 	}
+	items := make([]expressionvector.Record, 0, len(records))
+	for _, rec := range records {
+		items = append(items, expressionVectorRecord(rec))
+	}
+	expressionvector.IndexExpressionRecords(ctx, reg, items)
+}
+
+func expressionVectorRecord(rec ExpressionRecord) expressionvector.Record {
 	modifiedBy := ""
 	if rec.ModifiedBy != nil {
 		modifiedBy = string(*rec.ModifiedBy)
 	}
-	expressionvector.IndexExpressionRecord(ctx, reg, expressionvector.Record{
+	return expressionvector.Record{
 		ID: rec.ID, Situation: rec.Situation, Style: rec.Style,
 		Count: rec.Count, Checked: rec.Checked, SessionID: rec.SessionID,
 		ModifiedBy: modifiedBy,
-	})
+	}
 }
 
 // RemoveExpressionVector 从索引删除表达方式

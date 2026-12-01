@@ -135,7 +135,7 @@ func compactExpressionVectorClusterLabels(labels []int) []int {
 }
 
 // buildExpressionVectorClusterCenters 按标签计算归一化簇中心，空簇与零向量报错
-func buildExpressionVectorClusterCenters(vectors [][]float32, labels []int, clusterCount int) ([][]float32, error) {
+func buildExpressionVectorClusterCenters(vectors [][]float32, labels []int, clusterCount int, normalizeRows bool) ([][]float32, error) {
 	centers := make([][]float32, clusterCount)
 	members := make([]int, clusterCount)
 	for index, label := range labels {
@@ -146,7 +146,18 @@ func buildExpressionVectorClusterCenters(vectors [][]float32, labels []int, clus
 			centers[label] = make([]float32, len(vectors[index]))
 		}
 		members[label]++
-		for dimension, value := range vectors[index] {
+		vector := vectors[index]
+		var norm float32
+		if normalizeRows {
+			norm = pythonRowL2Norm(vector)
+		}
+		if norm != 0 {
+			for dimension, value := range vector {
+				centers[label][dimension] += value / norm
+			}
+			continue
+		}
+		for dimension, value := range vector {
 			centers[label][dimension] += value
 		}
 	}
@@ -169,12 +180,12 @@ func buildExpressionVectorClusterCenters(vectors [][]float32, labels []int, clus
 }
 
 func expressionVectorCentersFromArray(array expressionVectorArray) ([][]float32, bool) {
-	if array.rows <= 0 || array.cols <= 0 || len(array.data) != array.rows*array.cols {
+	if array.rows <= 0 || array.cols <= 0 || len(array.data) != array.rows {
 		return nil, false
 	}
 	centers := make([][]float32, array.rows)
 	for row := 0; row < array.rows; row++ {
-		centers[row] = append([]float32(nil), array.data[row*array.cols:(row+1)*array.cols]...)
+		centers[row] = append([]float32(nil), array.row(row)...)
 	}
 	return centers, true
 }
@@ -206,7 +217,7 @@ func rebuildExpressionVectorClusters(entries []expressionVectorClusterSample, pr
 	var centers [][]float32
 	if clusterCount == 1 {
 		var err error
-		centers, err = buildExpressionVectorClusterCenters(vectors, assigned, clusterCount)
+		centers, err = buildExpressionVectorClusterCenters(vectors, assigned, clusterCount, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -230,7 +241,7 @@ func rebuildExpressionVectorClusters(entries []expressionVectorClusterSample, pr
 			assigned = assignClusterLabels(vectors, centers)
 			repairEmptyClusterLabels(assigned, vectors, centers)
 			var err error
-			centers, err = buildExpressionVectorClusterCenters(vectors, assigned, clusterCount)
+			centers, err = buildExpressionVectorClusterCenters(vectors, assigned, clusterCount, false)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -279,8 +290,11 @@ func incrementalExpressionVectorClusters(entries []expressionVectorClusterSample
 			clusterCount = label + 1
 		}
 	}
-	vectors := expressionVectorClusterVectors(entries)
-	centers, err := buildExpressionVectorClusterCenters(vectors, assigned, clusterCount)
+	vectors := make([][]float32, len(entries))
+	for index, entry := range entries {
+		vectors[index] = entry.vector
+	}
+	centers, err := buildExpressionVectorClusterCenters(vectors, assigned, clusterCount, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -339,7 +353,7 @@ func (s *PersistentExpressionVectorStore) rebuildExpressionVectorProfileLocked(m
 		if len(vector) != dimension {
 			return fmt.Errorf("表达向量 profile %s 维度不匹配: id=%d dimension=%d expected=%d", marker, item.ID, len(vector), dimension)
 		}
-		vectors[index] = append([]float32(nil), vector...)
+		vectors[index] = vector
 	}
 	if len(expressions) == 0 {
 		profile.vectors = expressionVectorArray{cols: dimension}
@@ -360,17 +374,13 @@ func (s *PersistentExpressionVectorStore) rebuildExpressionVectorProfileLocked(m
 		return err
 	}
 	normalized := expressionVectorClusterVectors(samples)
-	profile.vectors = expressionVectorArray{rows: len(vectors), cols: dimension}
-	for _, vector := range normalized {
-		profile.vectors.data = append(profile.vectors.data, vector...)
-	}
-	profile.clusterCenters = expressionVectorArray{rows: len(centers), cols: dimension}
+	profile.vectors = expressionVectorArray{rows: len(vectors), cols: dimension, data: normalized}
 	for _, center := range centers {
 		if len(center) != dimension {
 			return fmt.Errorf("表达向量 profile %s 聚类中心维度不匹配: center=%d dimension=%d", marker, len(center), dimension)
 		}
-		profile.clusterCenters.data = append(profile.clusterCenters.data, center...)
 	}
+	profile.clusterCenters = expressionVectorArray{rows: len(centers), cols: dimension, data: centers}
 	model := normalizeExpressionVectorText(profile.metadata.EmbeddingModel)
 	if model == "" && len(expressions) > 0 {
 		model = normalizeExpressionVectorText(expressions[0].EmbeddingModel)

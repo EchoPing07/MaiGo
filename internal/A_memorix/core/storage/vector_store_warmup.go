@@ -42,66 +42,61 @@ func (s *VectorStore) trainAndReplayLocked() {
 		zap.L().Warn("No training data available.")
 		return
 	}
-	s.trained = true
-	s.reservoir = nil
-	if err := s.replayVectorsLocked(); err != nil {
+	if err := s.forceTrainSmallDataLocked(); err != nil {
 		zap.L().Error("Replay failed, keeping fallback index as backup", zap.Error(err))
 	}
 }
 
-// replayVectorsLocked 按磁盘内容重建内存索引，跳过 tombstone
-func (s *VectorStore) replayVectorsLocked() error {
-	rows, err := s.readPairRowsLocked(func(int64, []float32) bool { return true })
+// persistedIndexIDsLocked 校验向量文件与 ID 文件的行数，再读取索引 ID。
+func (s *VectorStore) persistedIndexIDsLocked() ([]int64, error) {
+	vectorBytes, idBytes, err := s.vectorPairSizesLocked()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	entries := make(map[int64][]float32, len(rows))
-	order := make([]int64, 0, len(rows))
-	for _, row := range rows {
-		if _, deleted := s.deletedIDs[row.id]; deleted {
-			continue
-		}
-		entries[row.id] = row.vector
-		order = append(order, row.id)
+	if vectorBytes == 0 && idBytes == 0 {
+		return nil, nil
 	}
-	s.entries = entries
-	s.entryOrder = order
-	return nil
+	return readVectorIDFile(s.idsBinPath())
 }
 
-// bootstrapFallbackLocked 从磁盘自举内存索引，对齐 _bootstrap_fallback_from_disk_unlocked
+func (s *VectorStore) indexPersistedIDsLocked(ids []int64) {
+	itemSize := s.vectorItemSizeLocked()
+	for index, id := range ids {
+		if _, deleted := s.deletedIDs[id]; deleted {
+			continue
+		}
+		if _, exists := s.entries[id]; exists {
+			continue
+		}
+		s.entries[id] = vectorIndexEntry{offset: int64(index) * itemSize, normalize: true}
+		s.entryOrder = append(s.entryOrder, id)
+	}
+}
+
+// bootstrapFallbackLocked 从磁盘自举回退索引，对齐 _bootstrap_fallback_from_disk_unlocked
 func (s *VectorStore) bootstrapFallbackLocked() error {
-	rows, err := s.readPairRowsLocked(func(int64, []float32) bool { return true })
+	ids, err := s.persistedIndexIDsLocked()
 	if err != nil {
 		return err
 	}
-	for _, row := range rows {
-		if _, deleted := s.deletedIDs[row.id]; deleted {
-			continue
-		}
-		if _, exists := s.entries[row.id]; exists {
-			continue
-		}
-		s.entries[row.id] = row.vector
-		s.entryOrder = append(s.entryOrder, row.id)
-	}
+	s.indexPersistedIDsLocked(ids)
 	return nil
 }
 
-// forceTrainSmallDataLocked 用小数据集强制训练，对齐 _force_train_small_data_unlocked
+// forceTrainSmallDataLocked 重放磁盘行位置，完成精确索引初始化。
 func (s *VectorStore) forceTrainSmallDataLocked() error {
-	s.reservoir = nil
-	rows, err := s.readPairRowsLocked(func(int64, []float32) bool { return true })
+	ids, err := s.persistedIndexIDsLocked()
 	if err != nil {
 		return err
 	}
-	for _, row := range rows {
-		if len(s.reservoir) >= VectorTrainSize {
-			break
-		}
-		s.reservoir = append(s.reservoir, row.vector)
+	s.reservoir = nil
+	if len(ids) == 0 {
+		return nil
 	}
-	s.trainAndReplayLocked()
+	s.entries = make(map[int64]vectorIndexEntry, len(ids))
+	s.entryOrder = make([]int64, 0, len(ids))
+	s.indexPersistedIDsLocked(ids)
+	s.trained = true
 	return nil
 }
 

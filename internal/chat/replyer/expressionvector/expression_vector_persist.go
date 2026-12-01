@@ -1,9 +1,5 @@
 package expressionvector
 
-// 存储策略与 Python 不同：Python 使用可变的 NPY 世代 + delta 增量并回收 mmap 引用
-// （expression_vector_storage.py）；Go 侧以原子 NPY/npz 快照写入并常驻内存索引，
-// 不存在 mmap 生命周期或增量合并问题，因此 4010e7fa 的代际/增量优化在 Go 无对应实现。
-
 import (
 	"context"
 	"crypto/sha256"
@@ -186,33 +182,36 @@ func (s *PersistentExpressionVectorStore) Save() error {
 
 // Upsert 写入向量并立即落盘
 func (s *PersistentExpressionVectorStore) Upsert(id uint, sessionID string, vector []float32) {
-	if s == nil {
-		return
-	}
-	s.mem.Upsert(id, sessionID, vector)
-	s.mu.Lock()
-	s.markClusterChangeLocked(id)
-	s.mu.Unlock()
-	s.persistNow()
+	s.UpsertExpression(ExpressionVectorMetadata{ID: id, SessionID: sessionID}, vector)
 }
 
 // UpsertExpression 写入带表达元数据的向量并立即落盘
 func (s *PersistentExpressionVectorStore) UpsertExpression(meta ExpressionVectorMetadata, vector []float32) {
-	if s == nil {
-		return
-	}
-	s.mem.UpsertExpression(meta, vector)
-	s.mu.Lock()
-	s.markClusterChangeLocked(meta.ID)
-	s.mu.Unlock()
-	s.persistNow()
+	s.upsertExpressions([]ExpressionBackfillSuccess{{Meta: meta, Vector: vector}}, nil)
 }
 
-func (s *PersistentExpressionVectorStore) persistNow() {
+func (s *PersistentExpressionVectorStore) upsertExpressions(batch []ExpressionBackfillSuccess, refresh func(*ExpressionVectorMetadata) bool) {
+	if s == nil || len(batch) == 0 {
+		return
+	}
 	s.mu.Lock()
-	err := s.saveLocked()
-	s.mu.Unlock()
-	if err != nil {
+	defer s.mu.Unlock()
+	changed := false
+	for _, item := range batch {
+		if item.Meta.ID == 0 || len(item.Vector) == 0 {
+			continue
+		}
+		if refresh != nil && !refresh(&item.Meta) {
+			continue
+		}
+		s.mem.UpsertExpression(item.Meta, item.Vector)
+		s.markClusterChangeLocked(item.Meta.ID)
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	if err := s.saveLocked(); err != nil {
 		zap.L().Warn("表达向量索引落盘失败",
 			zap.String("path", s.path),
 			zap.Error(err))
@@ -221,15 +220,7 @@ func (s *PersistentExpressionVectorStore) persistNow() {
 
 // Remove 删除向量并立即落盘
 func (s *PersistentExpressionVectorStore) Remove(id uint) {
-	if s == nil {
-		return
-	}
-	s.mem.Remove(id)
-	s.mu.Lock()
-	s.removeExpressionStateLocked(id)
-	s.markClusterChangeLocked(id)
-	s.mu.Unlock()
-	s.persistNow()
+	s.RemoveMany([]uint{id})
 }
 
 // RemoveMany 批量删除向量并只落盘一次
@@ -252,17 +243,14 @@ func (s *PersistentExpressionVectorStore) RemoveMany(ids []uint) {
 	if len(unique) == 0 {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, id := range unique {
 		s.mem.Remove(id)
-	}
-	s.mu.Lock()
-	for _, id := range unique {
 		s.removeExpressionStateLocked(id)
 		s.markClusterChangeLocked(id)
 	}
-	err := s.saveLocked()
-	s.mu.Unlock()
-	if err != nil {
+	if err := s.saveLocked(); err != nil {
 		zap.L().Warn("表达向量索引落盘失败",
 			zap.String("path", s.path),
 			zap.Error(err))

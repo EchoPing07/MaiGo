@@ -525,7 +525,7 @@ func (s *VectorStore) reconcileVectorMetadataV1Locked(
 		s.binCount = int(acceptedCount)
 		s.invalidateIDMap()
 		s.invalidateIDOffsets()
-		s.entries = map[int64][]float32{}
+		s.entries = map[int64]vectorIndexEntry{}
 		s.entryOrder = nil
 		s.trained = false
 		if acceptedCount > 0 {

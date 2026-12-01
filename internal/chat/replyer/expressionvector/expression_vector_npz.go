@@ -2,7 +2,6 @@ package expressionvector
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -19,25 +18,14 @@ import (
 type expressionVectorArray struct {
 	rows int
 	cols int
-	data []float32
-}
-
-func newExpressionVectorArray(rows, cols int, data []float32) (expressionVectorArray, error) {
-	if rows < 0 || cols < 0 {
-		return expressionVectorArray{}, fmt.Errorf("表达向量数组维度非法: rows=%d cols=%d", rows, cols)
-	}
-	if rows*cols != len(data) {
-		return expressionVectorArray{}, fmt.Errorf("表达向量数组长度不匹配: rows=%d cols=%d len=%d", rows, cols, len(data))
-	}
-	return expressionVectorArray{rows: rows, cols: cols, data: data}, nil
+	data [][]float32
 }
 
 func (a expressionVectorArray) row(index int) []float32 {
 	if index < 0 || index >= a.rows {
 		return nil
 	}
-	start := index * a.cols
-	return a.data[start : start+a.cols]
+	return a.data[index]
 }
 
 // writeExpressionVectorNPZ 按 numpy savez 的格式写 npz，键名会自动补 .npy 后缀
@@ -68,6 +56,7 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	buffer := make([]byte, 32*1024)
 	for _, key := range keys {
 		if strings.TrimSpace(key) == "" {
 			return fmt.Errorf("表达向量索引数组键为空")
@@ -76,7 +65,7 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 		if err != nil {
 			return err
 		}
-		if _, err := entry.Write(encodeExpressionVectorNPY(arrays[key])); err != nil {
+		if err := writeExpressionVectorNPY(entry, arrays[key], buffer); err != nil {
 			return err
 		}
 	}
@@ -141,20 +130,33 @@ var (
 
 const expressionVectorNPYMagic = "\x93NUMPY"
 
-func encodeExpressionVectorNPY(array expressionVectorArray) []byte {
+func writeExpressionVectorNPY(writer io.Writer, array expressionVectorArray, buffer []byte) error {
 	header := fmt.Sprintf("{'descr': '<f4', 'fortran_order': False, 'shape': (%d, %d), }", array.rows, array.cols)
 	padding := (64 - ((10 + len(header) + 1) % 64)) % 64
 	header += strings.Repeat(" ", padding) + "\n"
-	var out bytes.Buffer
-	out.WriteString(expressionVectorNPYMagic)
-	out.WriteByte(1)
-	out.WriteByte(0)
-	_ = binary.Write(&out, binary.LittleEndian, uint16(len(header)))
-	out.WriteString(header)
-	for _, value := range array.data {
-		_ = binary.Write(&out, binary.LittleEndian, math.Float32bits(value))
+	prefix := append([]byte(expressionVectorNPYMagic), 1, 0)
+	prefix = binary.LittleEndian.AppendUint16(prefix, uint16(len(header)))
+	if _, err := writer.Write(append(prefix, header...)); err != nil {
+		return err
 	}
-	return out.Bytes()
+	used := 0
+	for _, row := range array.data {
+		for _, value := range row {
+			binary.LittleEndian.PutUint32(buffer[used:], math.Float32bits(value))
+			used += 4
+			if used == len(buffer) {
+				if _, err := writer.Write(buffer); err != nil {
+					return err
+				}
+				used = 0
+			}
+		}
+	}
+	if used == 0 {
+		return nil
+	}
+	_, err := writer.Write(buffer[:used])
+	return err
 }
 
 func decodeExpressionVectorNPY(raw []byte) (expressionVectorArray, error) {
@@ -215,15 +217,18 @@ func decodeExpressionVectorNPY(raw []byte) (expressionVectorArray, error) {
 	if err != nil {
 		return expressionVectorArray{}, err
 	}
-	if rows > 0 && cols > 1<<30 || rows > 1<<30 {
-		return expressionVectorArray{}, fmt.Errorf("npy 数组过大: %dx%d", rows, cols)
-	}
-	if rows*cols*elementSize != len(raw)-dataOffset {
+	payloadSize := len(raw) - dataOffset
+	if (rows > 0 && (cols == 0 || cols > payloadSize/elementSize/rows)) || rows*cols*elementSize != payloadSize {
 		return expressionVectorArray{}, fmt.Errorf("npy 数据长度不匹配: shape=%dx%d data=%d", rows, cols, len(raw)-dataOffset)
 	}
-	data := make([]float32, rows*cols)
-	for index := 0; index < rows*cols; index++ {
-		data[index] = decode(raw[dataOffset+index*elementSize:])
+	data := make([][]float32, rows)
+	for index := range data {
+		row := make([]float32, cols)
+		for column := range row {
+			row[column] = decode(raw[dataOffset:])
+			dataOffset += elementSize
+		}
+		data[index] = row
 	}
 	return expressionVectorArray{rows: rows, cols: cols, data: data}, nil
 }

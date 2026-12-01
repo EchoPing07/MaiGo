@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"go.uber.org/zap"
 )
 
 // ExpressionVectorFilter TopK 检索时的会话范围，语义对齐 MatchExpressions 的 related + global
@@ -190,7 +192,7 @@ func (s *InMemoryExpressionVectorStore) Replace(items []persistentExpressionVect
 			count:      item.Count,
 			checked:    item.Checked,
 			modifiedBy: strings.TrimSpace(item.ModifiedBy),
-			vector:     append([]float32(nil), item.Vector...),
+			vector:     item.Vector,
 		}
 	}
 	s.mu.Lock()
@@ -232,7 +234,7 @@ func (s *InMemoryExpressionVectorStore) ReplaceWithClusters(items []persistentEx
 	s.clusterMu.Unlock()
 }
 
-// snapshotItems 导出可落盘条目，按 id 升序保证文件稳定
+// snapshotItems 按 ID 导出落盘条目，向量在写入索引后只读。
 func (s *InMemoryExpressionVectorStore) snapshotItems() []persistentExpressionVector {
 	if s == nil {
 		return nil
@@ -248,7 +250,7 @@ func (s *InMemoryExpressionVectorStore) snapshotItems() []persistentExpressionVe
 			Count:      entry.count,
 			Checked:    entry.checked,
 			ModifiedBy: entry.modifiedBy,
-			Vector:     append([]float32(nil), entry.vector...),
+			Vector:     entry.vector,
 		})
 	}
 	s.mu.RUnlock()
@@ -364,45 +366,67 @@ func (noopExpressionVectorStore) Scored([]float32, ExpressionVectorFilter) []Exp
 	return nil
 }
 
-// IndexExpressionRecord 在嵌入客户端可用时为表达方式写入/更新向量；失败静默
-func IndexExpressionRecord(ctx context.Context, reg Port, rec Record) {
-	if reg == nil {
-		reg = nil
-	}
-	if rec.ID == 0 {
-		return
-	}
-	situation := strings.TrimSpace(rec.Situation)
-	style := normalizeExpressionStyle(rec.Style)
-	if situation == "" || style == "" {
-		return
-	}
-	if !reg.Settings().UseVectorExpression {
-		return
-	}
-
-	text := expressionEmbeddingText(situation, style)
-	if text == "" {
+// IndexExpressionRecords 为同一轮学习成功写入的表达批量更新向量索引。
+func IndexExpressionRecords(ctx context.Context, reg Port, records []Record) {
+	if reg == nil || len(records) == 0 || !reg.Settings().UseVectorExpression {
 		return
 	}
 	embedder := reg.Embedder()
 	if embedder == nil {
 		return
 	}
-	vec, err := embedder.EmbedText(ctx, text)
-	if err != nil || len(vec) == 0 {
+	store := reg.ExpressionVectors()
+	byID := make(map[uint]Record, len(records))
+	for _, rec := range records {
+		byID[rec.ID] = rec
+	}
+	batch := make([]ExpressionBackfillSuccess, 0, len(byID))
+	for _, rec := range records {
+		latest, ok := byID[rec.ID]
+		if !ok {
+			continue
+		}
+		delete(byID, rec.ID)
+		situation := strings.TrimSpace(latest.Situation)
+		style := normalizeExpressionStyle(latest.Style)
+		if latest.ID == 0 || situation == "" || style == "" {
+			continue
+		}
+		vector, err := embedder.EmbedText(ctx, expressionEmbeddingText(situation, style))
+		if err != nil || len(vector) == 0 {
+			continue
+		}
+		batch = append(batch, ExpressionBackfillSuccess{
+			Meta: ExpressionVectorMetadata{
+				ID: latest.ID, SessionID: latest.SessionID, Situation: situation, Style: style,
+				Count: latest.Count, Checked: latest.Checked, ModifiedBy: latest.ModifiedBy,
+			},
+			Vector: vector,
+		})
+	}
+	if persistent, ok := store.(*PersistentExpressionVectorStore); ok {
+		if reg.ExpressionVectors() == persistent {
+			persistent.upsertExpressions(batch, func(meta *ExpressionVectorMetadata) bool {
+				current, err := reg.GetExpression(ctx, meta.ID)
+				if err != nil {
+					zap.L().Warn("表达向量写入前读取表达失败", zap.Uint("expression_id", meta.ID), zap.Error(err))
+					return false
+				}
+				if current == nil || current.Checked != meta.Checked || strings.TrimSpace(current.Situation) != meta.Situation ||
+					normalizeExpressionStyle(current.Style) != meta.Style {
+					return false
+				}
+				meta.Count = current.Count
+				meta.ModifiedBy = current.ModifiedBy
+				meta.SessionID = current.SessionID
+				return true
+			})
+		}
 		return
 	}
-	modifiedBy := rec.ModifiedBy
-	UpsertExpressionVector(reg.ExpressionVectors(), ExpressionVectorMetadata{
-		ID:         rec.ID,
-		SessionID:  rec.SessionID,
-		Situation:  situation,
-		Style:      style,
-		Count:      rec.Count,
-		Checked:    rec.Checked,
-		ModifiedBy: modifiedBy,
-	}, vec)
+	for _, item := range batch {
+		UpsertExpressionVector(reg.ExpressionVectors(), item.Meta, item.Vector)
+	}
 }
 
 // RemoveExpressionVector 从内存索引删除表达方式

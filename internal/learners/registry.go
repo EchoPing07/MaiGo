@@ -217,17 +217,18 @@ func (r *Registry) ListExpressions(ctx context.Context, offset, limit int) ([]ex
 	}
 	out := make([]expressionvector.Record, 0, len(rows))
 	for _, item := range rows {
-		modifiedBy := ""
-		if item.ModifiedBy != nil {
-			modifiedBy = string(*item.ModifiedBy)
-		}
-		out = append(out, expressionvector.Record{
-			ID: item.ID, Situation: item.Situation, Style: item.Style,
-			Count: item.Count, Checked: item.Checked, SessionID: item.SessionID,
-			ModifiedBy: modifiedBy,
-		})
+		out = append(out, expressionVectorRecord(item))
 	}
 	return out, total, nil
+}
+
+func (r *Registry) GetExpression(ctx context.Context, id uint) (*expressionvector.Record, error) {
+	row, err := r.Store().GetExpression(ctx, id)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	item := expressionVectorRecord(*row)
+	return &item, nil
 }
 
 // BeginExpressionVectorSync 标记同步开始

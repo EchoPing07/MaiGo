@@ -101,7 +101,7 @@ func (s *VectorStore) rebuildIndexLocked() error {
 
 	s.binCount = int(newCount)
 	s.invalidateIDOffsets()
-	s.entries = map[int64][]float32{}
+	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
 	s.trained = false
 

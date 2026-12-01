@@ -6,6 +6,7 @@ package storage
 // vector_dtype=float32，缺少该字段的历史元数据按 Python 的 float16 读取，因此
 // 可直接接管 Python 目录；不生成 FAISS 的 vectors.index，检索用精确内积暴力扫描。
 // vectors_ids.bin（大端 int64）与日志、元数据格式与 Python 一致。
+// 检索索引只保留磁盘行位置，按块读出向量以降低 Go 堆常驻内存。
 //
 // 所有向量写入前做 L2 归一化，索引度量固定为内积，等价余弦相似度。
 
@@ -337,11 +338,18 @@ type VectorStore struct {
 	cleanupCompactionDeferred bool
 	checkpointLockHeld        bool
 
-	entries     map[int64][]float32
+	entries     map[int64]vectorIndexEntry
 	entryOrder  []int64
 	vectorDtype string
 
 	lock *reentrantMutex
+}
+
+type vectorIndexEntry struct {
+	offset    int64
+	normalize bool
+	// float16 文件不能无损保存新写入的 float32 向量，重放前保留其原始索引精度。
+	unquantized []float32
 }
 
 // NewVectorStore 创建向量存储，对齐 VectorStore.__init__ 的校验与默认值
@@ -387,7 +395,7 @@ func NewVectorStore(cfg VectorStoreConfig) (*VectorStore, error) {
 		cachedMapRevision: -1,
 		idOffsets:         map[int64]int64{},
 		idOffsetsCount:    -1,
-		entries:           map[int64][]float32{},
+		entries:           map[int64]vectorIndexEntry{},
 		vectorDtype:       VectorDtypeFloat32,
 		lock:              vectorStoreLock(),
 	}, nil

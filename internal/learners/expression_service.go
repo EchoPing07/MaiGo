@@ -18,19 +18,22 @@ func NewExpressionService(reg *Registry) *ExpressionService {
 
 // RecordCandidate 写入或合并学习候选（situation+style 完全一致时累加 count）
 func (s *ExpressionService) RecordCandidate(ctx context.Context, sessionID, situation, style string, checked bool, modifiedBy *ModifiedBy) (*ExpressionRecord, error) {
-	rec := ExpressionRecord{
-		SessionID:  sessionID,
-		Situation:  situation,
-		Style:      style,
-		Checked:    checked,
-		ModifiedBy: modifiedBy,
-	}
-	saved, err := s.reg.Store().UpsertExpression(ctx, rec)
+	saved, err := s.recordCandidate(ctx, sessionID, situation, style, checked, modifiedBy)
 	if err != nil {
 		return nil, err
 	}
 	s.scheduleExpressionVectorIndex(*saved)
 	return saved, nil
+}
+
+func (s *ExpressionService) recordCandidate(ctx context.Context, sessionID, situation, style string, checked bool, modifiedBy *ModifiedBy) (*ExpressionRecord, error) {
+	return s.reg.Store().UpsertExpression(ctx, ExpressionRecord{
+		SessionID:  sessionID,
+		Situation:  situation,
+		Style:      style,
+		Checked:    checked,
+		ModifiedBy: modifiedBy,
+	})
 }
 
 func (s *ExpressionService) List(ctx context.Context, filter ExpressionFilter) ([]ExpressionRecord, int, error) {
@@ -66,13 +69,11 @@ func (s *ExpressionService) Delete(ctx context.Context, id uint) error {
 }
 
 // scheduleExpressionVectorIndex 异步写入内存向量索引，嵌入失败不影响主路径
-func (s *ExpressionService) scheduleExpressionVectorIndex(rec ExpressionRecord) {
-	if s == nil || s.reg == nil || rec.ID == 0 {
+func (s *ExpressionService) scheduleExpressionVectorIndex(records ...ExpressionRecord) {
+	if s == nil || s.reg == nil || len(records) == 0 {
 		return
 	}
-	go func(snapshot ExpressionRecord) {
-		IndexExpressionRecord(context.Background(), s.reg, snapshot)
-	}(rec)
+	go indexExpressionRecords(context.Background(), s.reg, records)
 }
 
 // SetChatLearningEnabled 启用/禁用某聊天流的表达学习

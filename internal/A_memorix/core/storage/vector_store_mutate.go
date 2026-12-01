@@ -47,13 +47,6 @@ func (s *VectorStore) removeEntryLocked(intID int64) {
 	}
 }
 
-// appendEntryLocked 写回单个向量并记录插入顺序，重复 ID 先移除
-func (s *VectorStore) appendEntryLocked(intID int64, vector []float32) {
-	s.removeEntryLocked(intID)
-	s.entries[intID] = vector
-	s.entryOrder = append(s.entryOrder, intID)
-}
-
 // checkRebuildNeededLocked 判断是否需要触发压缩，对齐 _check_rebuild_needed
 func (s *VectorStore) checkRebuildNeededLocked() error {
 	if s.binCount == 0 {
@@ -143,8 +136,9 @@ func (s *VectorStore) Restore(ids []string) (int, error) {
 				return 0, fmt.Errorf("向量数据包含非有限值: int_id=%d", intID)
 			}
 		}
-		normalizeVector(vector)
-		s.appendEntryLocked(intID, vector)
+		s.removeEntryLocked(intID)
+		s.entries[intID] = vectorIndexEntry{offset: s.idOffsets[intID] * s.vectorItemSizeLocked(), normalize: true}
+		s.entryOrder = append(s.entryOrder, intID)
 		added = append(added, intID)
 	}
 	for _, intID := range added {

@@ -4,9 +4,8 @@ package storage
 // 对齐 Python 的 add / _flush_write_buffer / search / get_vectors / iter_vectors_by_ids / warmup_index
 
 import (
-	"errors"
+	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"sort"
@@ -137,79 +136,6 @@ func validateVectorBatch(vectors [][]float32, ids []string, dimension int) error
 	return nil
 }
 
-// pairRow 描述从成对文件读出的一行
-type pairRow struct {
-	id     int64
-	vector []float32
-}
-
-// readPairRowsLocked 流式读取成对文件，keep 返回 false 时跳过该行
-// 读出的向量已做 L2 归一化
-func (s *VectorStore) readPairRowsLocked(keep func(intID int64, vector []float32) bool) ([]pairRow, error) {
-	binExists := true
-	if _, exists, err := statSize(s.binPath()); err != nil {
-		return nil, err
-	} else if !exists {
-		binExists = false
-	}
-	idsExists := true
-	if _, exists, err := statSize(s.idsBinPath()); err != nil {
-		return nil, err
-	} else if !exists {
-		idsExists = false
-	}
-	if !binExists || !idsExists {
-		return nil, nil
-	}
-
-	vectorFile, err := os.Open(s.binPath())
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = vectorFile.Close() }()
-	idsFile, err := os.Open(s.idsBinPath())
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = idsFile.Close() }()
-
-	itemSize := s.vectorItemSizeLocked()
-	const chunkRows = 10000
-	vectorBuffer := make([]byte, int64(chunkRows)*itemSize)
-	idBuffer := make([]byte, chunkRows*8)
-	rows := make([]pairRow, 0, 1024)
-	for {
-		vectorRead, vectorErr := vectorFile.Read(vectorBuffer)
-		if vectorRead == 0 {
-			if vectorErr != nil && !errors.Is(vectorErr, io.EOF) {
-				return nil, vectorErr
-			}
-			break
-		}
-		idRead, idErr := idsFile.Read(idBuffer)
-		if idRead == 0 && idErr != nil {
-			return nil, idErr
-		}
-		count := vectorRead / int(itemSize)
-		if idRead/8 < count {
-			count = idRead / 8
-		}
-		for index := 0; index < count; index++ {
-			intID := int64(decodeBigEndianInt64(idBuffer[index*8:]))
-			vector := decodeVectorRow(vectorBuffer[index*int(itemSize):], s.dimension, s.vectorDtype)
-			normalizeVector(vector)
-			if keep != nil && !keep(intID, vector) {
-				continue
-			}
-			rows = append(rows, pairRow{id: intID, vector: vector})
-		}
-		if vectorRead < len(vectorBuffer) {
-			break
-		}
-	}
-	return rows, nil
-}
-
 // decodeBigEndianInt64 把大端 8 字节解释为 int64
 func decodeBigEndianInt64(raw []byte) int64 {
 	var value uint64
@@ -261,6 +187,21 @@ func (s *VectorStore) Search(query []float32, k int, filterDeleted bool, allowed
 	}
 	requestedK := max(1, k)
 	idToStr := s.intToStrMapLocked()
+	file, err := os.Open(s.binPath())
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+
+	rowSize := int(s.vectorItemSizeLocked())
+	rowsPerRead := max(1, (256*1024)/rowSize)
+	if allowed != nil && len(allowed) < len(s.entryOrder)/16 {
+		rowsPerRead = 1
+	}
+	readBuffer := make([]byte, rowsPerRead*rowSize)
+	vectorBuffer := make([]float32, s.dimension)
+	var readStart, readEnd int64
+	binSize := int64(s.binCount) * int64(rowSize)
 
 	type candidate struct {
 		hashValue string
@@ -272,7 +213,7 @@ func (s *VectorStore) Search(query []float32, k int, filterDeleted bool, allowed
 		if _, duplicate := seen[intID]; duplicate {
 			continue
 		}
-		vector, ok := s.entries[intID]
+		entry, ok := s.entries[intID]
 		if !ok {
 			continue
 		}
@@ -290,6 +231,34 @@ func (s *VectorStore) Search(query []float32, k int, filterDeleted bool, allowed
 			if _, ok := allowed[hashValue]; !ok {
 				continue
 			}
+		}
+		vector := entry.unquantized
+		if vector == nil {
+			offset := entry.offset
+			if offset < readStart || offset+int64(rowSize) > readEnd {
+				count := min(int64(len(readBuffer)), binSize-offset)
+				if count < int64(rowSize) {
+					return nil, nil, fmt.Errorf("向量数据读取不完整: int_id=%d", intID)
+				}
+				if _, err := file.ReadAt(readBuffer[:count], offset); err != nil {
+					return nil, nil, fmt.Errorf("读取向量失败: int_id=%d: %w", intID, err)
+				}
+				readStart, readEnd = offset, offset+count
+			}
+			raw := readBuffer[offset-readStart:]
+			if s.vectorDtype == VectorDtypeFloat16 {
+				for column := range vectorBuffer {
+					vectorBuffer[column] = float16ToFloat32(binary.LittleEndian.Uint16(raw[column*2:]))
+				}
+			} else {
+				for column := range vectorBuffer {
+					vectorBuffer[column] = math.Float32frombits(binary.LittleEndian.Uint32(raw[column*4:]))
+				}
+			}
+			if entry.normalize {
+				normalizeVector(vectorBuffer)
+			}
+			vector = vectorBuffer
 		}
 		candidates = append(candidates, candidate{hashValue: hashValue, score: float64(dotProduct(queryLocal, vector))})
 	}

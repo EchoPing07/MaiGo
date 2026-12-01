@@ -411,7 +411,11 @@ func (s *VectorStore) appendPairLocked(vectorBytes []byte, idsBytes []byte, vect
 		return err
 	}
 	for index, intID := range ids {
-		s.entries[intID] = append([]float32(nil), vectors[index]...)
+		entry := vectorIndexEntry{offset: baseVectorBytes + int64(index)*s.vectorItemSizeLocked()}
+		if s.vectorDtype == VectorDtypeFloat16 {
+			entry.unquantized = vectors[index]
+		}
+		s.entries[intID] = entry
 		s.entryOrder = append(s.entryOrder, intID)
 	}
 	return nil

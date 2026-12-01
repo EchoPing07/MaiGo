@@ -229,7 +229,7 @@ func (s *VectorStore) rollbackCleanupCheckpointLocked(token string) error {
 		return err
 	}
 
-	s.entries = map[int64][]float32{}
+	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
 	s.knownHashes = map[string]struct{}{}
 	s.deletedIDs = map[int64]struct{}{}

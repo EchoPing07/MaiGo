@@ -65,7 +65,7 @@ func (s *VectorStore) MigrateLegacyNpy(dataDir string) (map[string]any, error) {
 	s.invalidateIDOffsets()
 	s.writeBufferVecs = nil
 	s.writeBufferIDs = nil
-	s.entries = map[int64][]float32{}
+	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
 	s.trained = false
 	s.binCount = 0

@@ -120,16 +120,13 @@ func (s *PersistentExpressionVectorStore) SetActiveEmbeddingProfile(profile Expr
 		return fmt.Errorf("表达向量 embedding profile marker 为空")
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	oldMarker := s.activeMarker
-	oldCount := s.mem.Len()
-	s.mu.Unlock()
-	if oldMarker != "" && oldMarker != profile.Marker && oldCount > 0 {
-		if err := s.Save(); err != nil {
+	if oldMarker != "" && oldMarker != profile.Marker && s.mem.Len() > 0 {
+		if err := s.saveLocked(); err != nil {
 			return err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	state := s.profiles[profile.Marker]
 	if state == nil {
 		state = newEmptyExpressionVectorProfile(profile.Marker)
@@ -144,6 +141,11 @@ func (s *PersistentExpressionVectorStore) SetActiveEmbeddingProfile(profile Expr
 	}
 	if oldMarker != profile.Marker {
 		items := append([]persistentExpressionVector(nil), state.expressions...)
+		for index := range items {
+			if len(items[index].Vector) == 0 {
+				items[index].Vector = state.vectors.row(items[index].VectorIndex)
+			}
+		}
 		var centers [][]float32
 		for index := 0; index < state.clusterCenters.rows; index++ {
 			centers = append(centers, state.clusterCenters.row(index))
@@ -207,7 +209,7 @@ func pruneExpressionVectorProfile(profile *expressionVectorProfileState, keep fu
 	}
 	cols := profile.vectors.cols
 	kept := make([]persistentExpressionVector, 0, len(profile.expressions))
-	vectors := make([]float32, 0, len(profile.vectors.data))
+	vectors := make([][]float32, 0, len(profile.vectors.data))
 	for _, item := range profile.expressions {
 		if !keep(item) {
 			removed[item.ID] = struct{}{}
@@ -224,7 +226,7 @@ func pruneExpressionVectorProfile(profile *expressionVectorProfileState, keep fu
 			continue
 		}
 		if cols > 0 {
-			vectors = append(vectors, vector...)
+			vectors = append(vectors, vector)
 			item.VectorIndex = len(kept)
 		}
 		kept = append(kept, item)

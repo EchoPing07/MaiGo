@@ -330,7 +330,7 @@ func (s *VectorStore) loadLocked(dataDir string, expectedEmbeddingFingerprint ma
 
 // rebuildLoadedIndexLocked 从成对文件重建内存索引，对齐 _rebuild_loaded_index_unlocked
 func (s *VectorStore) rebuildLoadedIndexLocked() error {
-	s.entries = map[int64][]float32{}
+	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
 	if s.binCount > 0 {
 		if err := s.forceTrainSmallDataLocked(); err != nil {
@@ -358,7 +358,7 @@ func (s *VectorStore) rebuildLoadedIndexLocked() error {
 
 // resetEmptyRuntimeLocked 清空运行时状态，对齐 _reset_empty_runtime_unlocked
 func (s *VectorStore) resetEmptyRuntimeLocked() {
-	s.entries = map[int64][]float32{}
+	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
 	s.knownHashes = map[string]struct{}{}
 	s.deletedIDs = map[int64]struct{}{}

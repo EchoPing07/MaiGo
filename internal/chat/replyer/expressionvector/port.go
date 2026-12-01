@@ -55,6 +55,8 @@ type Port interface {
 	Settings() Settings
 	// ListExpressions 分页读取表达方式，供历史回填使用
 	ListExpressions(ctx context.Context, offset, limit int) ([]Record, int, error)
+	// GetExpression 复核异步嵌入完成后数据库里的表达。
+	GetExpression(ctx context.Context, id uint) (*Record, error)
 
 	// EnablePersistentExpressionVectors 切换到持久化索引并载入已有文件
 	EnablePersistentExpressionVectors(path string) (*PersistentExpressionVectorStore, error)

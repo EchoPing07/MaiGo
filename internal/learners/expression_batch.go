@@ -130,7 +130,7 @@ func (r *BatchRunner) applyExtractedWithSession(ctx context.Context, learner *Ex
 	// 失败路径并写审核日志，不能因为依赖未配置而静默放行
 	selfReflect := settings.ExpressionSelfReflect
 	reviewStore := DefaultExpressionReviewStore()
-	written := 0
+	written := make([]ExpressionRecord, 0, len(filtered))
 	for _, item := range filtered {
 		situation, style, skip := emitExpressionBeforeUpsert(ctx, sessionID, item.Situation, item.Style)
 		if skip {
@@ -167,7 +167,7 @@ func (r *BatchRunner) applyExtractedWithSession(ctx context.Context, learner *Ex
 			ai := ModifiedByAI
 			modifiedBy = &ai
 		}
-		_, err := svc.RecordCandidate(ctx, sessionID, situation, style, false, modifiedBy)
+		saved, err := svc.recordCandidate(ctx, sessionID, situation, style, false, modifiedBy)
 		if err != nil {
 			zap.L().Debug("表达候选写入失败（已忽略）",
 				zap.String("session_id", sessionID),
@@ -175,10 +175,11 @@ func (r *BatchRunner) applyExtractedWithSession(ctx context.Context, learner *Ex
 				zap.Error(err))
 			continue
 		}
-		written++
+		written = append(written, *saved)
 		learner.appendLearningContent(situation + " → " + style)
 	}
-	return written, nil
+	svc.scheduleExpressionVectorIndex(written...)
+	return len(written), nil
 }
 
 func (r *BatchRunner) buildSystemPrompt() (string, error) {

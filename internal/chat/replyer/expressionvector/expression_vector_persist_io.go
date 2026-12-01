@@ -183,7 +183,7 @@ func decodeInlineExpressionVectorProfile(payload persistentExpressionVectorFile,
 	marker := firstNonEmptyExpressionVectorText(payload.EmbeddingProfileMarker, expressionVectorLegacyMarker)
 	profile := newEmptyExpressionVectorProfile(marker)
 	dimension := 0
-	vectors := make([]float32, 0, len(expressions))
+	vectors := make([][]float32, 0, len(expressions))
 	for index := range expressions {
 		item := expressions[index]
 		if item.ID == 0 {
@@ -198,13 +198,9 @@ func decodeInlineExpressionVectorProfile(payload persistentExpressionVectorFile,
 		if len(item.Vector) != dimension {
 			return fmt.Errorf("表达向量索引维度不一致: id=%d dimension=%d expected=%d", item.ID, len(item.Vector), dimension)
 		}
-		vectors = append(vectors, item.Vector...)
+		vectors = append(vectors, item.Vector)
 	}
-	rows := 0
-	if dimension > 0 {
-		rows = len(vectors) / dimension
-	}
-	profile.vectors = expressionVectorArray{rows: rows, cols: dimension, data: vectors}
+	profile.vectors = expressionVectorArray{rows: len(vectors), cols: dimension, data: vectors}
 	profile.clusterCenters = expressionVectorArray{cols: dimension}
 	profiles[marker] = profile
 	return nil
@@ -340,7 +336,7 @@ func decodeExpressionVectorItems(payload persistentExpressionVectorFile, express
 		}
 		item.Situation = situation
 		item.Style = style
-		item.Vector = append([]float32(nil), vector...)
+		item.Vector = vector
 		item.VectorIndex = vectorIndex
 		item.EmbeddingProfileMarker = marker
 		item.EmbeddingDimension = dimension
@@ -406,20 +402,22 @@ func firstNonEmptyExpressionVectorText(values ...string) string {
 }
 
 func normalizeExpressionVectorArray(array expressionVectorArray, label string) (expressionVectorArray, error) {
-	out := expressionVectorArray{rows: array.rows, cols: array.cols, data: append([]float32(nil), array.data...)}
+	out := expressionVectorArray{rows: array.rows, cols: array.cols, data: make([][]float32, array.rows)}
 	for row := 0; row < array.rows; row++ {
-		start := row * array.cols
+		vector := array.row(row)
 		norm := float64(0)
-		for _, value := range out.data[start : start+array.cols] {
+		for _, value := range vector {
 			norm += float64(value) * float64(value)
 		}
 		norm = math.Sqrt(norm)
 		if norm <= 0 {
 			return expressionVectorArray{}, fmt.Errorf("表达向量索引 %s 包含零向量，无法用于余弦检索", label)
 		}
-		for column := 0; column < array.cols; column++ {
-			out.data[start+column] = float32(float64(out.data[start+column]) / norm)
+		normalized := make([]float32, array.cols)
+		for column, value := range vector {
+			normalized[column] = float32(float64(value) / norm)
 		}
+		out.data[row] = normalized
 	}
 	return out, nil
 }
@@ -469,7 +467,7 @@ func (s *PersistentExpressionVectorStore) saveLocked() error {
 	activeModel := expressionVectorActiveEmbeddingModel(activeProfile, items)
 	itemVectors := make([][]float32, len(items))
 	for index := range items {
-		itemVectors[index] = append([]float32(nil), items[index].Vector...)
+		itemVectors[index] = items[index].Vector
 		items[index].EmbeddingProfileMarker = activeMarker
 		items[index].EmbeddingModel = activeModel
 		items[index].EmbeddingDimension = dimension
@@ -497,17 +495,13 @@ func (s *PersistentExpressionVectorStore) saveLocked() error {
 	if activeProfile.metadata.ClusterCentersKey == "" {
 		activeProfile.metadata.ClusterCentersKey = "cluster_centers_0"
 	}
-	activeProfile.vectors = expressionVectorArray{rows: len(items), cols: dimension}
-	for _, vector := range itemVectors {
-		activeProfile.vectors.data = append(activeProfile.vectors.data, vector...)
-	}
-	activeProfile.clusterCenters = expressionVectorArray{rows: len(centers), cols: dimension}
+	activeProfile.vectors = expressionVectorArray{rows: len(items), cols: dimension, data: itemVectors}
 	for _, center := range centers {
 		if len(center) != dimension {
 			return fmt.Errorf("表达向量索引聚类中心维度不匹配: center=%d dimension=%d", len(center), dimension)
 		}
-		activeProfile.clusterCenters.data = append(activeProfile.clusterCenters.data, center...)
 	}
+	activeProfile.clusterCenters = expressionVectorArray{rows: len(centers), cols: dimension, data: centers}
 	activeProfile.expressions = items
 	if err := s.writeExpressionVectorIndexLocked(activeMarker, now); err != nil {
 		return err
