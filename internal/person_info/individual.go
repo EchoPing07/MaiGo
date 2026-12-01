@@ -447,12 +447,11 @@ func (r *Registry) ListIndividualDirectory(ctx context.Context, filter Individua
 }
 
 type individualDirectoryGroupRow struct {
-	IndividualID       string     `gorm:"column:individual_id"`
-	DisplayName        string     `gorm:"column:display_name"`
-	IsKnown            bool       `gorm:"column:is_known"`
-	ProfileSourcesJSON string     `gorm:"column:profile_sources_json"`
-	MemberCount        int        `gorm:"column:member_count"`
-	LastActive         *time.Time `gorm:"column:last_active"`
+	IndividualID       string `gorm:"column:individual_id"`
+	DisplayName        string `gorm:"column:display_name"`
+	IsKnown            bool   `gorm:"column:is_known"`
+	ProfileSourcesJSON string `gorm:"column:profile_sources_json"`
+	MemberCount        int    `gorm:"column:member_count"`
 }
 
 func decodeIndividualSources(raw string) ([]map[string]any, error) {
