@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -593,7 +594,11 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		for expressionIndex := range profile.expressions {
 			profile.expressions[expressionIndex].Vector = nil
 		}
-		allExpressions = append(allExpressions, profile.expressions...)
+		if len(allExpressions) == 0 && len(profile.expressions) != 0 {
+			allExpressions = slices.Clip(profile.expressions)
+		} else {
+			allExpressions = append(allExpressions, profile.expressions...)
+		}
 	}
 	if len(profiles) == 0 {
 		return fmt.Errorf("表达向量索引没有可写入的 embedding profile")

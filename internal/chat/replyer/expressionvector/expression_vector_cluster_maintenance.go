@@ -83,30 +83,19 @@ func chooseExpressionVectorClusterCount(sampleCount, previousClusterCount int) i
 	return sampleCount
 }
 
-// selectNearestExpressionVectorClusters 对齐 Python _select_nearest_clusters
-func selectNearestExpressionVectorClusters(vectors, centers [][]float32) []int {
-	labels := make([]int, len(vectors))
-	if len(centers) == 0 {
-		return labels
-	}
-	normalizedCenters := make([][]float32, len(centers))
-	for index, center := range centers {
-		normalizedCenters[index] = normalizeVectorForClustering(center)
-	}
-	for index, vector := range vectors {
-		normalized := normalizeVectorForClustering(vector)
-		bestCluster := 0
-		bestScore := float32(-1 << 30)
-		for clusterID, center := range normalizedCenters {
-			score := dotProduct(normalized, center)
-			if score > bestScore {
-				bestScore = score
-				bestCluster = clusterID
-			}
+// selectNearestExpressionVectorCluster 对齐 Python _select_nearest_clusters
+func selectNearestExpressionVectorCluster(vector []float32, normalizedCenters [][]float32) int {
+	normalized := normalizeVectorForClustering(vector)
+	bestCluster := 0
+	bestScore := float32(-1 << 30)
+	for clusterID, center := range normalizedCenters {
+		score := dotProduct(normalized, center)
+		if score > bestScore {
+			bestScore = score
+			bestCluster = clusterID
 		}
-		labels[index] = bestCluster
 	}
-	return labels
+	return bestCluster
 }
 
 // compactExpressionVectorClusterLabels 对齐 numpy unique return_inverse，按原标签升序重排为连续标签
@@ -269,6 +258,7 @@ func incrementalExpressionVectorClusters(entries []expressionVectorClusterSample
 	}
 	rows := len(previousCenters)
 	assigned := make([]int, len(entries))
+	var normalizedCenters [][]float32
 	for index, entry := range entries {
 		label, ok := previousLabels[entry.id]
 		reassign := !ok || label < 0 || label >= rows
@@ -276,10 +266,13 @@ func incrementalExpressionVectorClusters(entries []expressionVectorClusterSample
 			reassign = true
 		}
 		if reassign {
-			nearest := selectNearestExpressionVectorClusters([][]float32{entry.vector}, previousCenters)
-			if len(nearest) > 0 {
-				label = nearest[0]
+			if normalizedCenters == nil {
+				normalizedCenters = make([][]float32, rows)
+				for i, center := range previousCenters {
+					normalizedCenters[i] = normalizeVectorForClustering(center)
+				}
 			}
+			label = selectNearestExpressionVectorCluster(entry.vector, normalizedCenters)
 		}
 		assigned[index] = label
 	}

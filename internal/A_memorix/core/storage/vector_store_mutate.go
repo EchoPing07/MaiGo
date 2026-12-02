@@ -26,6 +26,7 @@ func (s *VectorStore) Delete(ids []string) (int, error) {
 			continue
 		}
 		s.deletedIDs[intID] = struct{}{}
+		s.savedMetadata = nil
 		s.removeEntryLocked(intID)
 		count++
 	}
@@ -143,6 +144,7 @@ func (s *VectorStore) Restore(ids []string) (int, error) {
 	}
 	for _, intID := range added {
 		delete(s.deletedIDs, intID)
+		s.savedMetadata = nil
 	}
 	return len(added), nil
 }

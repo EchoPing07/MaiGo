@@ -322,6 +322,7 @@ type VectorStore struct {
 	cachedMap           map[int64]string
 	idOffsets           map[int64]int64
 	idOffsetsCount      int
+	savedMetadata       *vectorMetadataCommit
 
 	reservoir             [][]float32
 	seenCountForReservoir int

@@ -7,13 +7,23 @@ package storage
 // Go 版本不写该文件，加载时直接从成对文件重建内存索引（结果等价）
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"go.uber.org/zap"
 )
+
+type vectorMetadataCommit struct {
+	file                os.FileInfo
+	knownHashesRevision int
+	trained             bool
+	vectorBytes         int64
+	idBytes             int64
+}
 
 // resolvePath 返回绝对路径，用于判断调用方是否指向同一数据目录
 func resolvePath(path string) string {
@@ -65,6 +75,11 @@ func (s *VectorStore) saveLocked(dataDir string, embeddingFingerprint map[string
 	if appendJournal != nil && compactionJournal != nil {
 		return fmt.Errorf("向量追加与压缩事务不能同时存在")
 	}
+	noTransaction := appendJournal == nil && compactionJournal == nil
+	if noTransaction && embeddingFingerprint == nil && s.metadataUnchangedLocked(vectorBytes, idBytes) {
+		return nil
+	}
+	s.savedMetadata = nil
 	if appendJournal != nil {
 		targetVectorBytes, _ := jsonInteger(appendJournal["target_vector_bytes"])
 		targetIDBytes, _ := jsonInteger(appendJournal["target_id_bytes"])
@@ -92,13 +107,11 @@ func (s *VectorStore) saveLocked(dataDir string, embeddingFingerprint map[string
 		if _, exists, statErr := statSize(s.metadataPath()); statErr != nil {
 			return statErr
 		} else if exists {
-			previousMeta, readErr := readJSONObject(s.metadataPath())
+			fingerprint, readErr := readVectorMetadataFingerprint(s.metadataPath())
 			if readErr != nil {
 				zap.L().Warn("读取旧向量元数据失败，跳过 embedding 指纹继承", zap.Error(readErr))
 			} else {
-				if raw := asJSONObject(previousMeta["embedding_fingerprint"]); len(raw) != 0 {
-					previousFingerprint = raw
-				}
+				previousFingerprint = fingerprint
 			}
 		}
 	}
@@ -148,8 +161,46 @@ func (s *VectorStore) saveLocked(dataDir string, embeddingFingerprint map[string
 			return err
 		}
 	}
+	if noTransaction {
+		if info, err := os.Stat(s.metadataPath()); err == nil {
+			s.savedMetadata = &vectorMetadataCommit{
+				file: info, knownHashesRevision: s.knownHashesRevision, trained: s.trained,
+				vectorBytes: vectorBytes, idBytes: idBytes,
+			}
+		}
+	}
 	zap.L().Debug("VectorStore saved.")
 	return nil
+}
+
+func (s *VectorStore) metadataUnchangedLocked(vectorBytes, idBytes int64) bool {
+	saved := s.savedMetadata
+	if saved == nil || saved.knownHashesRevision != s.knownHashesRevision || saved.trained != s.trained ||
+		saved.vectorBytes != vectorBytes || saved.idBytes != idBytes {
+		return false
+	}
+	info, err := os.Stat(s.metadataPath())
+	return err == nil && info.Size() == saved.file.Size() && info.ModTime().Equal(saved.file.ModTime()) && os.SameFile(info, saved.file)
+}
+
+func readVectorMetadataFingerprint(path string) (map[string]any, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	decoder.UseNumber()
+	var metadata *struct {
+		Fingerprint any `json:"embedding_fingerprint"`
+	}
+	if err := decoder.Decode(&metadata); err != nil {
+		return nil, err
+	}
+	if metadata == nil {
+		return nil, fmt.Errorf("JSON 元数据必须是对象: %s", path)
+	}
+	return asJSONObject(metadata.Fingerprint), nil
 }
 
 // Load 从数据目录加载，对齐 VectorStore.load
@@ -171,6 +222,7 @@ func (s *VectorStore) loadLocked(dataDir string, expectedEmbeddingFingerprint ma
 	if s.dataDir == "" || resolvePath(target) != resolvePath(s.dataDir) {
 		return fmt.Errorf("VectorStore 只能从初始化时绑定的 data_dir 加载")
 	}
+	s.savedMetadata = nil
 
 	// 先按元数据确定行宽，否则 float16 / float32 成对文件无法正确判长
 	metaExists := false

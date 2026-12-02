@@ -1,10 +1,12 @@
 package learners
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -276,24 +278,97 @@ func (s *ExpressionReviewStore) resetCorruptedLog(path string, cause error) erro
 }
 
 func (s *ExpressionReviewStore) appendEntry(entry map[string]any) (map[string]any, error) {
+	encoded, err := marshalJSONIndentedNoHTMLEscape([]map[string]any{entry})
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := s.withReviewLogLock(false, func() error {
-		entries, readErr := s.readEntriesLocked()
-		if readErr != nil {
-			return readErr
+	err = s.withReviewLogLock(false, func() error {
+		err := writeFileAtomicWith(s.path, 0o644, func(temp *os.File) error {
+			source, err := os.Open(s.path)
+			if os.IsNotExist(err) {
+				_, err = temp.Write(encoded)
+				return err
+			}
+			if err != nil {
+				return err
+			}
+			defer source.Close()
+			return appendReviewLogJSON(temp, source, encoded)
+		})
+		var corrupt *corruptedReviewLogError
+		if !errors.As(err, &corrupt) {
+			return err
 		}
-		entries = append(entries, entry)
-		encoded, encodeErr := marshalJSONIndentedNoHTMLEscape(entries)
-		if encodeErr != nil {
-			return encodeErr
+		if err := writeFileAtomic(s.path, encoded, 0o644); err != nil {
+			return err
 		}
-		return writeFileAtomic(s.path, encoded, 0o644)
+		zap.L().Warn("表达方式审核日志损坏，已删除并重建",
+			zap.String("path", s.path),
+			zap.Error(corrupt))
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return entry, nil
+}
+
+// appendReviewLogJSON 逐条验证并复制原日志，完整的新数组由调用方原子替换。
+func appendReviewLogJSON(dst io.Writer, src io.Reader, entryArray []byte) error {
+	decoder := json.NewDecoder(src)
+	token, err := decoder.Token()
+	if err != nil {
+		return reviewLogDecodeError(err)
+	}
+	if token != json.Delim('[') {
+		return &corruptedReviewLogError{cause: fmt.Errorf("表达方式审核日志格式异常，应为 JSON 数组")}
+	}
+	writer := bufio.NewWriterSize(dst, 32*1024)
+	if err := writer.WriteByte('['); err != nil {
+		return err
+	}
+	var item json.RawMessage
+	for decoder.More() {
+		if err := decoder.Decode(&item); err != nil {
+			return reviewLogDecodeError(err)
+		}
+		if item[0] != '{' {
+			continue
+		}
+		if _, err := writer.WriteString("\n  "); err != nil {
+			return err
+		}
+		if _, err := writer.Write(item); err != nil {
+			return err
+		}
+		if err := writer.WriteByte(','); err != nil {
+			return err
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return reviewLogDecodeError(err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("表达方式审核日志数组后存在额外数据")
+			return &corruptedReviewLogError{cause: err}
+		}
+		return reviewLogDecodeError(err)
+	}
+	if _, err := writer.Write(entryArray[1:]); err != nil {
+		return err
+	}
+	return writer.Flush()
+}
+
+func reviewLogDecodeError(err error) error {
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &corruptedReviewLogError{cause: err}
+	}
+	return err
 }
 
 func (s *ExpressionReviewStore) readEntriesLocked() ([]map[string]any, error) {
@@ -363,6 +438,13 @@ func marshalJSONIndentedNoHTMLEscape(value any) ([]byte, error) {
 
 // writeFileAtomic 同目录临时文件写完并 fsync 后 rename，避免半写 JSON
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicWith(path, perm, func(temp *os.File) error {
+		_, err := temp.Write(data)
+		return err
+	})
+}
+
+func writeFileAtomicWith(path string, perm os.FileMode, write func(*os.File) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -376,7 +458,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = temp.Close()
 		_ = os.Remove(tempPath)
 	}
-	if _, err := temp.Write(data); err != nil {
+	if err := write(temp); err != nil {
 		cleanup()
 		return err
 	}

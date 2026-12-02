@@ -77,6 +77,9 @@ type Kernel struct {
 	activeVectorSpaceID       string
 	targetVectorSpaceID       string
 	vectorSpaceInputs         map[string]string
+	vectorSpaceInputsRevision uint64
+	vectorSpaceInputsSaveMu   sync.Mutex
+	savedVectorSpaceInputs    vectorSpaceInputsCommit
 	vectorSpaceSources        map[string]*storage.VectorStore
 	relationGraphProjectLock  sync.Mutex
 	runtimeWriterLock         *RuntimeWriterLock

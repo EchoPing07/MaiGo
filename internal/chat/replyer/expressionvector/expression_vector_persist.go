@@ -316,15 +316,26 @@ func persistentExpressionClusters(items []persistentExpressionVector) []persiste
 		marker  string
 		cluster int
 	}
-	membersByKey := map[clusterKey][]persistentExpressionClusterMember{}
-	keys := make([]clusterKey, 0)
+	positions := map[clusterKey]int{}
+	clusters := make([]persistentExpressionCluster, 0)
 	for _, item := range items {
 		marker := strings.TrimSpace(item.EmbeddingProfileMarker)
 		key := clusterKey{marker: marker, cluster: item.ClusterID}
-		if _, exists := membersByKey[key]; !exists {
-			keys = append(keys, key)
+		index, exists := positions[key]
+		if !exists {
+			index = len(clusters)
+			positions[key] = index
+			clusters = append(clusters, persistentExpressionCluster{
+				EmbeddingProfileMarker: marker,
+				ClusterID:              item.ClusterID,
+			})
 		}
-		membersByKey[key] = append(membersByKey[key], persistentExpressionClusterMember{
+		cluster := &clusters[index]
+		cluster.Size++
+		if len(cluster.Members) == 8 {
+			continue
+		}
+		cluster.Members = append(cluster.Members, persistentExpressionClusterMember{
 			ID:         item.ID,
 			Situation:  item.Situation,
 			Style:      item.Style,
@@ -334,26 +345,7 @@ func persistentExpressionClusters(items []persistentExpressionVector) []persiste
 			ModifiedBy: item.ModifiedBy,
 		})
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].marker != keys[j].marker {
-			return keys[i].marker < keys[j].marker
-		}
-		return keys[i].cluster < keys[j].cluster
-	})
-	clusters := make([]persistentExpressionCluster, 0, len(keys))
-	for _, key := range keys {
-		members := membersByKey[key]
-		if len(members) > 8 {
-			members = members[:8]
-		}
-		clusters = append(clusters, persistentExpressionCluster{
-			EmbeddingProfileMarker: key.marker,
-			ClusterID:              key.cluster,
-			Size:                   len(membersByKey[key]),
-			Members:                members,
-		})
-	}
-	sort.SliceStable(clusters, func(i, j int) bool {
+	sort.Slice(clusters, func(i, j int) bool {
 		if clusters[i].Size != clusters[j].Size {
 			return clusters[i].Size > clusters[j].Size
 		}
