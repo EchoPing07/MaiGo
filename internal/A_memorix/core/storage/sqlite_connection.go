@@ -86,7 +86,7 @@ func sqliteDSN(path string, timeout time.Duration) string {
 	for _, pragma := range []string{
 		"journal_mode(WAL)",
 		"synchronous(NORMAL)",
-		"cache_size(-64000)",
+		"cache_size(-16000)",
 		"temp_store(MEMORY)",
 		"foreign_keys(1)",
 		fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()),
