@@ -13,7 +13,7 @@ import (
 	"os"
 	"path/filepath"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 // EmbeddingConfigurationChangedError 构建期间嵌入配置变化，当前成果不得用于新模型
@@ -53,7 +53,7 @@ func NewVectorRebuildCheckpoint(path string, fingerprint string, dimension int) 
 	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlite.Open(path)
 	if err != nil {
 		return nil, err
 	}

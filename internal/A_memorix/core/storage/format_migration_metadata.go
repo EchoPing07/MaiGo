@@ -4,6 +4,7 @@ package storage
 // 对齐 Python format_migration.py 的 _connect_metadata_db/_metadata_to_json_text/_migrate_sqlite_metadata
 
 import (
+	"MaiGo/internal/common/database/sqlite"
 	"database/sql"
 	"fmt"
 	"unicode/utf8"
@@ -27,7 +28,7 @@ type MigrationDB struct {
 // ConnectMetadataDB 对齐 _connect_metadata_db
 // 不设置 journal_mode 等 PRAGMA，避免仅打开连接就改动库文件
 func ConnectMetadataDB(dbPath string) (*MigrationDB, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sqlite.Open(dbPath)
 	if err != nil {
 		return nil, err
 	}

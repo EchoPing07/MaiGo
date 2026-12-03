@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +16,7 @@ import (
 
 	"MaiGo/internal/person_info/identity"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 	"github.com/google/uuid"
 	"github.com/pelletier/go-toml/v2"
 )
@@ -256,11 +255,7 @@ func discoverPersonMigrationLayout(root string, extensions []string) (personMigr
 }
 
 func personMigrationURI(path, mode string) string {
-	slashed := filepath.ToSlash(path)
-	if filepath.VolumeName(path) != "" && !strings.HasPrefix(slashed, "/") {
-		slashed = "/" + slashed
-	}
-	return (&url.URL{Scheme: "file", Path: slashed, RawQuery: "mode=" + mode}).String()
+	return sqlite.FileURI(path, mode)
 }
 
 func (layout personMigrationLayout) transaction(ctx context.Context, write bool, run func(*sql.Conn) error) error {
@@ -268,7 +263,7 @@ func (layout personMigrationLayout) transaction(ctx context.Context, write bool,
 	if write {
 		mode, begin = "rw", "BEGIN IMMEDIATE"
 	}
-	db, err := sql.Open("sqlite", personMigrationURI(layout.participants[0].path, mode)+"&_pragma=busy_timeout(30000)&_pragma=foreign_keys(0)")
+	db, err := sqlite.Open(personMigrationURI(layout.participants[0].path, mode), "busy_timeout(30000)", "foreign_keys(0)")
 	if err != nil {
 		return err
 	}
@@ -682,7 +677,7 @@ func RecoverPersonMigration(ctx context.Context, root, job string) error {
 }
 
 func personMigrationMarked(ctx context.Context, path, jobID string) (bool, error) {
-	db, err := sql.Open("sqlite", personMigrationURI(path, "ro"))
+	db, err := sqlite.Open(personMigrationURI(path, "ro"))
 	if err != nil {
 		return false, err
 	}

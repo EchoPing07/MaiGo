@@ -3,6 +3,7 @@ package scripts
 // vNext 发布迁移的报告、校验与 SQLite 检查辅助，对齐 release_vnext_migrate.py 的 verify 部分
 
 import (
+	"MaiGo/internal/common/database/sqlite"
 	"context"
 	"database/sql"
 	"fmt"
@@ -279,7 +280,7 @@ func marshalReleaseJSONIndent(value any) (string, error) {
 
 // openReleaseSQLite 打开 SQLite 连接，仅用于只读检查
 func openReleaseSQLite(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", path)
+	return sqlite.Open(path)
 }
 
 // releaseTableExists 对齐 _sqlite_table_exists

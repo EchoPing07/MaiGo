@@ -2,7 +2,6 @@ package selfupdate
 
 import (
 	"context"
-	"database/sql"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -11,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 type packageEnvironment struct {
@@ -453,7 +452,7 @@ func backupSQLiteDatabase(ctx context.Context, source, target string) error {
 	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	db, err := sql.Open("sqlite", source)
+	db, err := sqlite.Open(source)
 	if err != nil {
 		return errorf("package_backup_failed", "打开 SQLite 失败: %s: %v", source, err)
 	}

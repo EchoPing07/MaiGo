@@ -3,12 +3,11 @@ package display
 // 推理轮次关联：上下文传递 trace id，磁盘索引由预览写入维护，对齐 maisaka/display/reasoning_steps.py
 
 import (
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 const reasoningStepsIndexName = ".reasoning-steps.sqlite3"
@@ -29,7 +28,7 @@ func RegisterReasoningStep(root, path, traceID string) error {
 	if !ok {
 		return nil
 	}
-	db, err := sql.Open("sqlite", filepath.Join(root, reasoningStepsIndexName))
+	db, err := sqlite.Open(filepath.Join(root, reasoningStepsIndexName))
 	if err != nil {
 		return err
 	}
@@ -63,7 +62,7 @@ func RemoveReasoningStep(root, path string) {
 	if !ok {
 		return
 	}
-	db, err := sql.Open("sqlite", index)
+	db, err := sqlite.Open(index)
 	if err != nil {
 		return
 	}
@@ -80,7 +79,7 @@ func FindReasoningSteps(root, traceID, session string) []ReasoningStep {
 	if _, err := os.Stat(index); err != nil {
 		return nil
 	}
-	db, err := sql.Open("sqlite", index)
+	db, err := sqlite.Open(index)
 	if err != nil {
 		return nil
 	}

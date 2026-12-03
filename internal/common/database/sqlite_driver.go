@@ -9,18 +9,11 @@ package memory
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"reflect"
-	"sync"
 	"time"
-
-	gosqlite "github.com/glebarez/go-sqlite"
 )
-
-// maibotSQLiteDriverName 包装驱动的注册名，与上游 "sqlite" 并存不冲突
-const maibotSQLiteDriverName = "maibot_sqlite"
 
 // sqliteTimeLayout Python SQLAlchemy 写 SQLite DATETIME 的格式
 //
@@ -28,15 +21,6 @@ const maibotSQLiteDriverName = "maibot_sqlite"
 // 有微秒时输出 6 位微秒，无微秒时输出到秒。Go 的 .999999 会自动去掉末尾零，
 // 与 Python 一致（Python 也是微秒为 0 时省略小数部分）。
 const sqliteTimeLayout = "2006-01-02 15:04:05.999999"
-
-var registerSQLiteDriverOnce sync.Once
-
-// registerSQLiteDriver 注册包装驱动，重复调用安全
-func registerSQLiteDriver() {
-	registerSQLiteDriverOnce.Do(func() {
-		sql.Register(maibotSQLiteDriverName, &pythonTimeDriver{inner: &gosqlite.Driver{}})
-	})
-}
 
 // pythonTimeDriver 把时间绑定格式改写为 Python 朴素格式
 type pythonTimeDriver struct {
@@ -133,13 +117,21 @@ func (s *pythonTimeStmt) Query(args []driver.Value) (driver.Rows, error) {
 	return &pythonTimeRows{Rows: rows}, nil
 }
 
-// ExecContext 上游 stmt 未实现 StmtExecContext，这里降级到 Value 语义
-func (s *pythonTimeStmt) ExecContext(_ context.Context, args []driver.NamedValue) (driver.Result, error) {
+func (s *pythonTimeStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if stmt, ok := s.Stmt.(driver.StmtExecContext); ok {
+		return stmt.ExecContext(ctx, pythonTimeArgs(args))
+	}
 	return s.Exec(namedToValues(args))
 }
 
-// QueryContext 上游 stmt 未实现 StmtQueryContext，这里降级到 Value 语义
-func (s *pythonTimeStmt) QueryContext(_ context.Context, args []driver.NamedValue) (driver.Rows, error) {
+func (s *pythonTimeStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if stmt, ok := s.Stmt.(driver.StmtQueryContext); ok {
+		rows, err := stmt.QueryContext(ctx, pythonTimeArgs(args))
+		if err != nil {
+			return nil, err
+		}
+		return &pythonTimeRows{Rows: rows}, nil
+	}
 	return s.Query(namedToValues(args))
 }
 

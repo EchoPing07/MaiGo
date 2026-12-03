@@ -3,6 +3,7 @@ package host
 // 持久登录会话，对齐 src/host/sessions.py。
 
 import (
+	"MaiGo/internal/common/database/sqlite"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -73,7 +74,7 @@ type invalidSessionSchema struct{ message string }
 func (e *invalidSessionSchema) Error() string { return e.message }
 
 func (s *Sessions) load() error {
-	db, err := sql.Open("sqlite", s.path)
+	db, err := sqlite.Open(s.path)
 	if err != nil {
 		return err
 	}
@@ -222,7 +223,7 @@ func (s *Sessions) CreateSession(origin string) (string, error) {
 	defer s.mu.Unlock()
 	session := randomURLSafe(32)
 	digest := s.digest(session)
-	db, err := sql.Open("sqlite", s.path)
+	db, err := sqlite.Open(s.path)
 	if err != nil {
 		return "", err
 	}
@@ -265,7 +266,7 @@ func (s *Sessions) SetCookie(w http.ResponseWriter, session string) {
 func (s *Sessions) ClearAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	db, err := sql.Open("sqlite", s.path)
+	db, err := sqlite.Open(s.path)
 	if err == nil {
 		_, _ = db.Exec("DELETE FROM sessions")
 		db.Close()
@@ -310,7 +311,7 @@ func (s *Sessions) Revoke(session string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	digest := s.digest(session)
-	db, err := sql.Open("sqlite", s.path)
+	db, err := sqlite.Open(s.path)
 	if err == nil {
 		_, _ = db.Exec("DELETE FROM sessions WHERE digest = ?", digest)
 		db.Close()

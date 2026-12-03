@@ -4,11 +4,10 @@ package storage
 
 import (
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 
-	sqlite "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 
 	"go.uber.org/zap"
 )
@@ -134,16 +133,7 @@ func canonicalizeName(name string) string {
 }
 
 // isIntegrityError 判断是否为 SQLite 完整性约束错误，对齐 Python sqlite3.IntegrityError
-func isIntegrityError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) {
-		return sqliteErr.Code()&0xff == 19
-	}
-	return false
-}
+func isIntegrityError(err error) bool { return sqlite.IsConstraint(err) }
 
 // optionalString 把空字符串转为 nil，用于写入可空 TEXT 列
 func optionalString(value string) any {

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +12,7 @@ import (
 
 	"MaiGo/internal/person_info/identity"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 type mappingMigrationCandidate struct {
@@ -135,11 +134,7 @@ func (a *Adapter) mappingMigrationCandidates(ctx context.Context) ([]mappingMigr
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.ToSlash(databasePath)
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	database, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}).String())
+	database, err := sqlite.Open(sqlite.FileURI(databasePath, "ro"))
 	if err != nil {
 		return nil, err
 	}

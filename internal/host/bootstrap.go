@@ -5,14 +5,11 @@ package host
 
 import (
 	"bufio"
-	"database/sql"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
-	_ "github.com/glebarez/go-sqlite"
-
+	"MaiGo/internal/common/database/sqlite"
 	maibotcfg "MaiGo/internal/config/maibot"
 )
 
@@ -72,7 +69,7 @@ func detectLegacy0XDatabase(path string) bool {
 	if _, err := os.Stat(path); err != nil {
 		return false
 	}
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	db, err := sqlite.Open(sqlite.FileURI(path, "ro"))
 	if err != nil {
 		return false
 	}

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 
 	"MaiGo/internal/A_memorix"
 	"MaiGo/internal/A_memorix/core/runtime/native"
@@ -45,7 +45,7 @@ func shutdownScriptKernel(ctx context.Context, runtime *native.Runtime, logger u
 
 // openMaiBotSQLite 打开 MaiBot SQLite，对齐 sqlite3.connect 的单连接读取
 func openMaiBotSQLite(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlite.Open(path)
 	if err != nil {
 		return nil, err
 	}

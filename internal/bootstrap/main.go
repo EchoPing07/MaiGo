@@ -23,6 +23,7 @@ import (
 	"MaiGo/internal/chat/wiring"
 	"MaiGo/internal/cli"
 	"MaiGo/internal/common/database"
+	sqlitedriver "MaiGo/internal/common/database/sqlite"
 	"MaiGo/internal/common/i18n"
 	"MaiGo/internal/common/logger"
 	"MaiGo/internal/common/media"
@@ -392,6 +393,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		zap.L().Error("打开数据库失败", zap.Error(err))
 		return 1
 	}
+	zap.L().Info("SQLite 数据库已连接", zap.String("driver", sqlitedriver.Backend))
 	startup.AddCleanup("关闭数据库", func(context.Context) error {
 		if memoryMgr != nil {
 			return memoryMgr.Close()

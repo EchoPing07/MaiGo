@@ -106,6 +106,7 @@ require (
 	github.com/jellydator/ttlcache/v3 v3.4.0
 	github.com/kolesa-team/go-webp v1.0.4
 	github.com/mark3labs/mcp-go v0.54.1
+	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/openai/openai-go/v3 v3.44.0
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2

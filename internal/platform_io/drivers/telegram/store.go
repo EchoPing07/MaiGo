@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 // Store 持久化游标 / 失败更新 / 贴纸 / 话题
@@ -28,7 +28,7 @@ func (s *Store) Initialize() error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", s.path)
+	db, err := sqlite.Open(s.path)
 	if err != nil {
 		return err
 	}

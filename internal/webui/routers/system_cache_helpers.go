@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 // 本文件对齐 ../MaiBot/src/webui/routers/system.py 中本地缓存相关的文件系统逻辑
@@ -21,11 +21,11 @@ import (
 const localCacheStatsCacheTTL = 120 * time.Second
 
 var (
-	localCacheStatsMu      sync.Mutex
-	localCacheStatsCache   *localCacheStatsResponse
-	localCacheStatsExpiry  time.Time
-	databaseStatsCache     *databaseStorageStats
-	databaseStatsExpiry    time.Time
+	localCacheStatsMu     sync.Mutex
+	localCacheStatsCache  *localCacheStatsResponse
+	localCacheStatsExpiry time.Time
+	databaseStatsCache    *databaseStorageStats
+	databaseStatsExpiry   time.Time
 )
 
 type localCacheStatsResponse struct {
@@ -589,8 +589,7 @@ func openSQLiteFile(path string) (*sql.DB, error) {
 		return nil, errors.New("数据库路径不是普通文件")
 	}
 	// mode=rwc 允许 VACUUM；只读统计也走同一打开方式，文件不存在时上层已判断
-	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(30000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sqlite.Open(sqlite.FileURI(path, "rw"), "busy_timeout(30000)")
 	if err != nil {
 		return nil, err
 	}

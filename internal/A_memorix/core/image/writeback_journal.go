@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 // WritebackJournal 对齐 Python ImageWritebackJournal，持久化聊天图片写回任务
@@ -22,7 +22,7 @@ func OpenWritebackJournal(path string) (*WritebackJournal, error) {
 			return nil, fmt.Errorf("创建图片写回任务目录失败: %w", err)
 		}
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlite.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("打开图片写回任务库失败: %w", err)
 	}

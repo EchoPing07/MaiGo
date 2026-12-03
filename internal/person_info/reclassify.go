@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 // ReclassifyHistoricalResult 一批历史事实重分类结果
@@ -39,8 +39,7 @@ func (r *Registry) ReclassifyHistoricalPersonFacts(ctx context.Context, cursor s
 	if _, err := os.Stat(dbPath); err != nil {
 		return ReclassifyHistoricalResult{}, fmt.Errorf("personinfo: metadata.db 不可读: %w", err)
 	}
-	dsn := "file:" + filepath.ToSlash(dbPath) + "?mode=ro"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sqlite.Open(sqlite.FileURI(dbPath, "ro"))
 	if err != nil {
 		return ReclassifyHistoricalResult{}, fmt.Errorf("personinfo: 打开 metadata.db 失败: %w", err)
 	}

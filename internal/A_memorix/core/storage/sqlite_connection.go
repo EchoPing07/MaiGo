@@ -8,12 +8,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 )
 
 // 与 Python 逐字一致的错误文案
@@ -31,9 +29,9 @@ const DefaultTimeout = 30 * time.Second
 
 const (
 	// maxOpenConns 每份连接句柄的物理连接上限；读写与后台任务可并行取用
-	maxOpenConns = 16
+	maxOpenConns = 8
 	// maxIdleConns 空闲物理连接保留数
-	maxIdleConns = 4
+	maxIdleConns = 2
 	// connMaxIdleTime 空闲物理连接回收时间
 	connMaxIdleTime = 5 * time.Minute
 )
@@ -63,7 +61,13 @@ type Conn struct {
 }
 
 func newConn(path string, timeout time.Duration) (*Conn, error) {
-	db, err := sql.Open("sqlite", sqliteDSN(path, timeout))
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	db, err := sqlite.Open(path,
+		fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()),
+		"journal_mode(WAL)", "synchronous(NORMAL)", "cache_size(-8192)",
+		"temp_store(MEMORY)", "foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
@@ -75,29 +79,6 @@ func newConn(path string, timeout time.Duration) (*Conn, error) {
 		return nil, err
 	}
 	return &Conn{db: db}, nil
-}
-
-// sqliteDSN 把 Python 建连时的 PRAGMA 落到每条物理连接上
-func sqliteDSN(path string, timeout time.Duration) string {
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-	query := url.Values{}
-	for _, pragma := range []string{
-		"journal_mode(WAL)",
-		"synchronous(NORMAL)",
-		"cache_size(-16000)",
-		"temp_store(MEMORY)",
-		"foreign_keys(1)",
-		fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()),
-	} {
-		query.Add("_pragma", pragma)
-	}
-	separator := "?"
-	if strings.Contains(path, "?") {
-		separator = "&"
-	}
-	return path + separator + query.Encode()
 }
 
 // Commit 受管事务中为空操作，对齐 Python 延迟提交

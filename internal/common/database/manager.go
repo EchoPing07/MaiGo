@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"gorm.io/gorm/clause"
 	gormlogger "gorm.io/gorm/logger"
 
+	sqliteconn "MaiGo/internal/common/database/sqlite"
 	"MaiGo/internal/common/logger"
 )
 
@@ -77,12 +79,21 @@ func OpenDB(dsn string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	filename, err := sqliteFilename(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
 		return nil, fmt.Errorf("创建数据库目录失败: %w", err)
 	}
-	// 用包装驱动把时间写成 Python 的朴素格式，保证库文件与 MaiBot 互通
-	registerSQLiteDriver()
-	db, err := gorm.Open(sqlite.Dialector{DriverName: maibotSQLiteDriverName, DSN: path}, &gorm.Config{
+	sqlDB, err := sqliteconn.OpenWithDriver(path, &pythonTimeDriver{inner: sqliteconn.NewDriver()},
+		"busy_timeout=5000", "journal_mode=WAL", "cache_size=-12288",
+		"foreign_keys=ON", "synchronous=NORMAL")
+	if err != nil {
+		return nil, err
+	}
+	sqlDB.SetMaxOpenConns(1)
+	db, err := gorm.Open(sqlite.Dialector{Conn: sqlDB}, &gorm.Config{
 		Logger: gormlogger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), gormlogger.Config{
 			SlowThreshold:             200 * time.Millisecond,
 			IgnoreRecordNotFoundError: true,
@@ -90,10 +101,8 @@ func OpenDB(dsn string) (*gorm.DB, error) {
 		}),
 	})
 	if err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("连接 SQLite 数据库失败: %w", err)
-	}
-	if err := applySQLitePragmas(db); err != nil {
-		return nil, err
 	}
 	return db, nil
 }
@@ -113,7 +122,7 @@ func sqliteDSNPath(dsn string) (string, error) {
 		// （Python 的 sqlite:///<path> 语义，斜杠本身属于路径）
 		rest := value[len("sqlite://"):]
 		if strings.HasPrefix(rest, "/") {
-			return rest, nil
+			return sqliteWindowsPath(rest), nil
 		}
 		return "/" + rest, nil
 	case strings.HasPrefix(lower, "sqlite://"):
@@ -121,40 +130,31 @@ func sqliteDSNPath(dsn string) (string, error) {
 	case strings.HasPrefix(lower, "sqlite:"):
 		return value[len("sqlite:"):], nil
 	case strings.HasPrefix(lower, "file:"):
-		return value[len("file:"):], nil
+		return "file:" + value[len("file:"):], nil
 	}
 	return value, nil
 }
 
-// sqlitePragmas 对齐 Python database.py:36-47 的连接级 PRAGMA
-//
-// journal_mode=WAL 让读写并行（SQLite 仍是单写者，但不会读写互斥）；
-// cache_size 负值表示 KB，-64000 即 64MB；
-// busy_timeout=1000 是 Python 的 1 秒，这里放宽到 5 秒以适配 Go 侧更高的协程并发。
-var sqlitePragmas = []string{
-	"PRAGMA journal_mode=WAL",
-	"PRAGMA cache_size=-64000",
-	"PRAGMA foreign_keys=ON",
-	"PRAGMA synchronous=NORMAL",
-	"PRAGMA busy_timeout=5000",
+func sqliteFilename(dsn string) (string, error) {
+	path, _, _ := strings.Cut(dsn, "?")
+	if !strings.HasPrefix(path, "file:") {
+		return path, nil
+	}
+	uri, err := url.Parse(path)
+	if err != nil {
+		return "", fmt.Errorf("SQLite 文件 URI: %w", err)
+	}
+	if uri.Opaque != "" {
+		return url.PathUnescape(uri.Opaque)
+	}
+	return sqliteWindowsPath(uri.Path), nil
 }
 
-// applySQLitePragmas 为新连接设置 PRAGMA，并限制写连接数避免 SQLITE_BUSY
-//
-// SQLite 是单写者模型：把连接池压到 1 个连接即可把并发写串行化，
-// 避免多协程同时写时频繁撞 busy_timeout。
-func applySQLitePragmas(db *gorm.DB) error {
-	sqlDB, err := db.DB()
-	if err != nil {
-		return fmt.Errorf("读取底层连接失败: %w", err)
+func sqliteWindowsPath(path string) string {
+	if strings.HasPrefix(path, "/") && filepath.VolumeName(path[1:]) != "" {
+		return path[1:]
 	}
-	sqlDB.SetMaxOpenConns(1)
-	for _, pragma := range sqlitePragmas {
-		if err := db.Exec(pragma).Error; err != nil {
-			return fmt.Errorf("设置 SQLite PRAGMA 失败(%s): %w", pragma, err)
-		}
-	}
-	return nil
+	return path
 }
 
 func NewManager(db *gorm.DB, mediaDir string) (*Manager, error) {

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/glebarez/go-sqlite"
+	"MaiGo/internal/common/database/sqlite"
 	"github.com/google/uuid"
 )
 
@@ -77,7 +77,7 @@ func (r *Registry) Create() error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", r.path())
+	db, err := sqlite.Open(r.path())
 	if err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func (r *Registry) open() (*sql.DB, error) {
 	if !r.Exists() {
 		return nil, fmt.Errorf("宿主工作区未初始化: %s", r.Root)
 	}
-	db, err := sql.Open("sqlite", r.path())
+	db, err := sqlite.Open(r.path())
 	if err != nil {
 		return nil, err
 	}
