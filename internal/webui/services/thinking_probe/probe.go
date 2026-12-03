@@ -16,8 +16,8 @@ import (
 
 	"github.com/bytedance/sonic"
 
-	maibotcfg "MaiGo/internal/config/maibot"
 	networksecurity "MaiGo/internal/common/network_security"
+	maibotcfg "MaiGo/internal/config/maibot"
 	"MaiGo/internal/llm_models/contract"
 	"MaiGo/internal/llm_models/model_client"
 )
@@ -57,10 +57,10 @@ var controlledKeys = map[string]struct{}{
 
 // Request 探测草稿模型思考参数
 type Request struct {
-	APIProvider       string         `json:"api_provider"`
-	ModelIdentifier   string         `json:"model_identifier"`
-	ExtraParams       map[string]any `json:"extra_params"`
-	ForceStreamMode   bool           `json:"force_stream_mode"`
+	APIProvider     string         `json:"api_provider"`
+	ModelIdentifier string         `json:"model_identifier"`
+	ExtraParams     map[string]any `json:"extra_params"`
+	ForceStreamMode bool           `json:"force_stream_mode"`
 }
 
 // Attempt 单个模式的探测结果
@@ -79,10 +79,10 @@ type Response struct {
 }
 
 type probeObservation struct {
-	text       string
-	reasoning  bool
-	complete   bool
-	refused    bool
+	text      string
+	reasoning bool
+	complete  bool
+	refused   bool
 }
 
 // Probe 对照开启/关闭思考参数，识别兼容格式
@@ -532,10 +532,10 @@ func readChatResponse(payload map[string]any) probeObservation {
 	finishReason, _ := choice["finish_reason"].(string)
 	refusal := message["refusal"] != nil && message["refusal"] != false && message["refusal"] != ""
 	return probeObservation{
-		text:       textContent(message["content"]),
-		reasoning:  hasReasoningText(message) || hasReasoningTokens(payload["usage"]),
-		complete:   finishReason == "stop" && !refusal,
-		refused:    refusal,
+		text:      textContent(message["content"]),
+		reasoning: hasReasoningText(message) || hasReasoningTokens(payload["usage"]),
+		complete:  finishReason == "stop" && !refusal,
+		refused:   refusal,
 	}
 }
 
@@ -648,18 +648,18 @@ func textContent(content any) string {
 
 func newProbeHTTPClient(provider maibotcfg.APIProvider, extraParams map[string]any) (*http.Client, string, error) {
 	cfg := model_client.ModelConfig{
-		BaseURL:         provider.BaseUrl,
-		APIKey:          provider.ApiKey,
-		ClientType:      provider.ClientType,
-		AuthType:        provider.AuthType,
-		AuthHeaderName:  provider.AuthHeaderName,
+		BaseURL:          provider.BaseUrl,
+		APIKey:           provider.ApiKey,
+		ClientType:       provider.ClientType,
+		AuthType:         provider.AuthType,
+		AuthHeaderName:   provider.AuthHeaderName,
 		AuthHeaderPrefix: provider.AuthHeaderPrefix,
-		AuthQueryName:   provider.AuthQueryName,
-		DefaultHeaders:  provider.DefaultHeaders,
-		DefaultQuery:    provider.DefaultQuery,
-		Organization:    fmt.Sprint(provider.Organization),
-		Project:         fmt.Sprint(provider.Project),
-		ExtraParams:     extraParams,
+		AuthQueryName:    provider.AuthQueryName,
+		DefaultHeaders:   provider.DefaultHeaders,
+		DefaultQuery:     provider.DefaultQuery,
+		Organization:     fmt.Sprint(provider.Organization),
+		Project:          fmt.Sprint(provider.Project),
+		ExtraParams:      extraParams,
 	}
 	if provider.AuthHeaderPrefixSet {
 		cfg.AuthHeaderPrefixSet = true

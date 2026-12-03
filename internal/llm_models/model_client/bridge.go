@@ -7,8 +7,12 @@ package model_client
 // 依赖方向始终是 model_client -> contract / payload_content，不会成环。
 
 import (
+	"context"
+
 	contract "MaiGo/internal/llm_models/contract"
 	payloadcontent "MaiGo/internal/llm_models/payload_content"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
 type (
@@ -144,9 +148,6 @@ var (
 	snapshotAttemptRecorderFromContext = contract.AttemptRecorderFromContext
 	// snapshotLogicalTurnID 本轮固定标识
 	snapshotLogicalTurnID = contract.SnapshotLogicalTurnID
-	// newRequestSnapshotSpec 构造失败快照描述
-	newRequestSnapshotSpec = contract.NewRequestSnapshotSpec
-
 	// 上下文项构造与校验
 	NewSystemMessageItem           = payloadcontent.NewSystemMessageItem
 	NewUserMessageItem             = payloadcontent.NewUserMessageItem
@@ -215,6 +216,10 @@ var (
 	snapshotImageExtension = contract.SnapshotImageExtension
 	abortErrorFromContext  = contract.AbortErrorFromContext
 )
+
+func newRequestSnapshotSpec(ctx context.Context, cfg ModelConfig, operation, requestKind string, input []*schema.AgenticMessage, options *model.Options, providerRequest, internalRequest map[string]any) RequestSnapshotSpec {
+	return contract.NewRequestSnapshotSpec(ctx, cfg, operation, requestKind, input, options, providerRequest, internalRequest)
+}
 
 var (
 	// WithResponseFormat 在请求上下文注入任务级 response_format

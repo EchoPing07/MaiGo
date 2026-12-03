@@ -112,11 +112,11 @@ func (c *openAIEmbeddingClient) embedImageWithTemplate(
 	raw, err := c.executeImageEmbeddingRequest(ctx, "/embeddings", body, overrides)
 	if err != nil {
 		wrapped := fmt.Errorf("OpenAI 兼容图片嵌入失败: %w", err)
-		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure("/embeddings", body, input, wrapped)
+		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure(ctx, "/embeddings", body, input, wrapped)
 	}
 	vector, model, usage, err := parseCompatibleImageEmbeddingResponse(raw)
 	if err != nil {
-		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure("/embeddings", body, input, err)
+		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure(ctx, "/embeddings", body, input, err)
 	}
 	return EmbeddingResult{
 		Embedding:       vector,
@@ -152,11 +152,11 @@ func (c *openAIEmbeddingClient) embedImageNative(ctx context.Context, protocol s
 	raw, err := c.executeImageEmbeddingRequest(ctx, nativeRequest.EndpointURL, nativeRequest.Payload, overrides)
 	if err != nil {
 		wrapped := fmt.Errorf("%s 图片嵌入失败: %w", protocol, err)
-		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure(nativeRequest.EndpointURL, nativeRequest.Payload, input, wrapped)
+		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure(ctx, nativeRequest.EndpointURL, nativeRequest.Payload, input, wrapped)
 	}
 	vector, usage, err := parseNativeImageEmbeddingResponse(protocol, raw)
 	if err != nil {
-		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure(nativeRequest.EndpointURL, nativeRequest.Payload, input, err)
+		return EmbeddingResult{}, c.snapshotImageEmbeddingFailure(ctx, nativeRequest.EndpointURL, nativeRequest.Payload, input, err)
 	}
 	protocolHash, err := buildNativeImageEmbeddingFingerprint(nativeRequest, c.cfg.Model)
 	if err != nil {
@@ -310,6 +310,7 @@ func stringOrEmpty(value string) string {
 
 // snapshotImageEmbeddingFailure 保存图片嵌入失败快照；请求体中的原始 base64 先替换为占位符
 func (c *openAIEmbeddingClient) snapshotImageEmbeddingFailure(
+	ctx context.Context,
 	target string,
 	body map[string]any,
 	input ImageEmbeddingInput,
@@ -333,7 +334,7 @@ func (c *openAIEmbeddingClient) snapshotImageEmbeddingFailure(
 		"request_type": input.RequestType,
 		"session_id":   input.SessionID,
 	}
-	spec := newRequestSnapshotSpec(c.cfg, "image_embedding", "image_embedding", nil, nil, sanitized, internal)
+	spec := newRequestSnapshotSpec(ctx, c.cfg, "image_embedding", "image_embedding", nil, nil, sanitized, internal)
 	spec.ContextItems = imageEmbeddingContextItems(input)
 	spec.Error = err
 	return captureRequestSnapshot(spec)

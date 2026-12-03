@@ -133,7 +133,7 @@ func (t *webSearchTool) Info(context.Context) (*schema.ToolInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return webToolInfo(webSearchToolName, webSearchDescription, map[string]any{
+	properties := map[string]any{
 		"query": map[string]any{
 			"type":      "string",
 			"minLength": 1,
@@ -145,7 +145,19 @@ func (t *webSearchTool) Info(context.Context) (*schema.ToolInfo, error) {
 			"maximum": maxResults,
 			"default": 5,
 		},
-	}, []string{"query"})
+	}
+	adapter := strings.ToLower(strings.TrimSpace(cfg.SearchAdapter))
+	if cfg.SearchService != "" {
+		if service, ok := cfg.Services[cfg.SearchService]; ok {
+			adapter = strings.ToLower(strings.TrimSpace(service.Adapter))
+		}
+	}
+	if adapter == "tavily" {
+		properties["time_range"] = map[string]any{"type": "string", "enum": []string{"day", "week", "month", "year"}}
+		properties["include_domains"] = map[string]any{"type": "array", "maxItems": 300, "items": map[string]any{"type": "string", "pattern": `\S`}}
+		properties["exclude_domains"] = map[string]any{"type": "array", "maxItems": 150, "items": map[string]any{"type": "string", "pattern": `\S`}}
+	}
+	return webToolInfo(webSearchToolName, webSearchDescription, properties, []string{"query"})
 }
 
 func (t *webFetchTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -156,9 +168,20 @@ func (t *webFetchTool) Info(context.Context) (*schema.ToolInfo, error) {
 	if !cfg.Enabled || strings.TrimSpace(cfg.FetchService) == "" && strings.TrimSpace(cfg.FetchAdapter) == "" {
 		return nil, fmt.Errorf("统一联网读取未启用")
 	}
-	return webToolInfo(webFetchToolName, webFetchDescription, map[string]any{
+	properties := map[string]any{
 		"url": map[string]any{"type": "string", "maxLength": 8192},
-	}, []string{"url"})
+	}
+	adapter := strings.ToLower(strings.TrimSpace(cfg.FetchAdapter))
+	if cfg.FetchService != "" {
+		if service, ok := cfg.Services[cfg.FetchService]; ok {
+			adapter = strings.ToLower(strings.TrimSpace(service.Adapter))
+		}
+	}
+	if adapter == "tavily" {
+		properties["query"] = map[string]any{"type": "string", "pattern": `\S`, "description": "只提取与此问题相关的网页片段。"}
+		properties["chunks_per_source"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "description": "需要同时提供 query。"}
+	}
+	return webToolInfo(webFetchToolName, webFetchDescription, properties, []string{"url"})
 }
 
 func (t *webSearchTool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...tool.Option) (string, error) {
@@ -211,9 +234,10 @@ func (t *webSearchTool) InvokeStructuredToolResult(ctx context.Context, argument
 			return webToolFailure("请求参数必须是对象")
 		}
 	}
-	for key := range args {
+	options := make(map[string]any)
+	for key, value := range args {
 		if key != "query" && key != "max_results" {
-			return webToolFailure("web_search 仅支持 query 和 max_results")
+			options[key] = value
 		}
 	}
 	query, _ := args["query"].(string)
@@ -228,7 +252,7 @@ func (t *webSearchTool) InvokeStructuredToolResult(ctx context.Context, argument
 		}
 		count = value
 	}
-	result, err := defaultWebService.Search(ctx, strings.TrimSpace(query), count)
+	result, err := defaultWebService.SearchWithOptions(ctx, strings.TrimSpace(query), count, options)
 	if err != nil {
 		return webToolError(err)
 	}
@@ -271,14 +295,17 @@ func (t *webFetchTool) InvokeStructuredToolResult(ctx context.Context, arguments
 			return webToolFailure("请求参数必须是对象")
 		}
 	}
-	if len(args) != 1 {
-		return webToolFailure("web_fetch 仅支持必填参数 url")
-	}
 	url, _ := args["url"].(string)
 	if strings.TrimSpace(url) == "" {
 		return webToolFailure("url 必须是非空字符串且不超过 8192 个字符")
 	}
-	page, err := defaultWebService.Fetch(ctx, url)
+	options := make(map[string]any, len(args))
+	for key, value := range args {
+		if key != "url" {
+			options[key] = value
+		}
+	}
+	page, err := defaultWebService.FetchWithOptions(ctx, url, options)
 	if err != nil {
 		return webToolError(err)
 	}

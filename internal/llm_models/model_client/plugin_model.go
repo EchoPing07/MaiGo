@@ -169,7 +169,7 @@ func PluginLLMInvokerForClientType(clientType string) (string, PluginLLMInvoker,
 // isBuiltinPluginClientType 判断 MaiBot 主程序内置客户端类型，插件不能覆盖
 func isBuiltinPluginClientType(clientType string) bool {
 	switch clientType {
-	case "openai", "openai_responses", "gemini":
+	case "openai", "openai_responses", "gemini", "anthropic":
 		return true
 	default:
 		return false
@@ -304,15 +304,15 @@ func (m *pluginModel) Generate(ctx context.Context, input []*schema.AgenticMessa
 	logicalTurnID := NewContextUUID()
 	request, items, err := m.buildResponseRequest(ctx, input, options, logicalTurnID)
 	if err != nil {
-		return nil, m.snapshotFailure(recorder, started, input, options, nil, err)
+		return nil, m.snapshotFailure(ctx, recorder, started, input, options, nil, err)
 	}
 	result, err := m.invoke(ctx, pluginOperationResponse, request)
 	if err != nil {
-		return nil, m.snapshotFailure(recorder, started, input, options, request, err)
+		return nil, m.snapshotFailure(ctx, recorder, started, input, options, request, err)
 	}
 	message, err := pluginResultToMessage(result, logicalTurnID)
 	if err != nil {
-		return nil, m.snapshotFailure(recorder, started, input, options, request, err)
+		return nil, m.snapshotFailure(ctx, recorder, started, input, options, request, err)
 	}
 	// 插件协议一次响应即结束；缓存统计仅在 Generate 记录一次，Stream 复用 Generate 不重复上报
 	recordGenerationCacheUsage(ctx, m.cfg, items, options, effectiveResponseFormat(ctx, m.cfg.ResponseFormat), message)
@@ -329,7 +329,7 @@ func (m *pluginModel) Stream(ctx context.Context, input []*schema.AgenticMessage
 }
 
 // snapshotFailure 保存插件 Provider 失败请求快照
-func (m *pluginModel) snapshotFailure(recorder *snapshotAttemptRecorder, started time.Time, input []*schema.AgenticMessage, options *model.Options, request map[string]any, err error) error {
+func (m *pluginModel) snapshotFailure(ctx context.Context, recorder *snapshotAttemptRecorder, started time.Time, input []*schema.AgenticMessage, options *model.Options, request map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -340,7 +340,7 @@ func (m *pluginModel) snapshotFailure(recorder *snapshotAttemptRecorder, started
 		"client_type": m.cfg.ClientType,
 		"operation":   pluginOperationResponse,
 	}
-	spec := newRequestSnapshotSpec(m.cfg, "plugin.llm_provider", "response", input, options, request, internal)
+	spec := newRequestSnapshotSpec(ctx, m.cfg, "plugin.llm_provider", "response", input, options, request, internal)
 	spec.LogicalTurnID = snapshotLogicalTurnID(recorder)
 	spec.Error = err
 	spec.StartedAt = started

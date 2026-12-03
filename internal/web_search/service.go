@@ -80,6 +80,10 @@ func adapterSearchLimits(adapter string) (int, int) {
 
 // Search 执行搜索
 func (s *Service) Search(ctx context.Context, query string, maxResults int) (*SearchResult, error) {
+	return s.SearchWithOptions(ctx, query, maxResults, nil)
+}
+
+func (s *Service) SearchWithOptions(ctx context.Context, query string, maxResults int, options map[string]any) (*SearchResult, error) {
 	cfg, err := s.Config()
 	if err != nil {
 		return nil, err
@@ -120,7 +124,18 @@ func (s *Service) Search(ctx context.Context, query string, maxResults int) (*Se
 	}
 	callCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
-	result, err := provider.Search(callCtx, query, maxResults)
+	var result *SearchResult
+	if len(options) > 0 {
+		if tavily, ok := provider.(interface {
+			SearchWithOptions(context.Context, string, int, map[string]any) (*SearchResult, error)
+		}); ok {
+			result, err = tavily.SearchWithOptions(callCtx, query, maxResults, options)
+		} else {
+			return nil, NewError("当前联网供应商不支持筛选参数")
+		}
+	} else {
+		result, err = provider.Search(callCtx, query, maxResults)
+	}
 	if err != nil {
 		return nil, webTimeoutError(callCtx, cfg.Timeout, err)
 	}
@@ -140,6 +155,10 @@ func (s *Service) Search(ctx context.Context, query string, maxResults int) (*Se
 
 // Fetch 抓取网页
 func (s *Service) Fetch(ctx context.Context, pageURL string) (*PageResult, error) {
+	return s.FetchWithOptions(ctx, pageURL, nil)
+}
+
+func (s *Service) FetchWithOptions(ctx context.Context, pageURL string, options map[string]any) (*PageResult, error) {
 	cfg, err := s.Config()
 	if err != nil {
 		return nil, err
@@ -162,7 +181,18 @@ func (s *Service) Fetch(ctx context.Context, pageURL string) (*PageResult, error
 	}
 	callCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
-	page, err := provider.Fetch(callCtx, pageURL)
+	var page *PageResult
+	if len(options) > 0 {
+		if tavily, ok := provider.(interface {
+			FetchWithOptions(context.Context, string, map[string]any) (*PageResult, error)
+		}); ok {
+			page, err = tavily.FetchWithOptions(callCtx, pageURL, options)
+		} else {
+			return nil, NewError("当前联网供应商不支持抽取参数")
+		}
+	} else {
+		page, err = provider.Fetch(callCtx, pageURL)
+	}
 	if err != nil {
 		return nil, webTimeoutError(callCtx, cfg.Timeout, err)
 	}

@@ -32,6 +32,7 @@ type modelClientType struct {
 // handleModelsClientTypes 对应 GET /api/webui/models/client-types
 func (d Deps) handleModelsClientTypes(w http.ResponseWriter, r *http.Request) {
 	clientTypes := []modelClientType{
+		{ClientType: "anthropic", Version: "", Description: "Anthropic Messages API", Builtin: true},
 		{ClientType: "gemini", Version: "", Description: "Gemini 原生 GenerateContent", Builtin: true},
 		{ClientType: "openai", Version: "", Description: "OpenAI 兼容 Chat Completions", Builtin: true},
 		{ClientType: "openai_responses", Version: "", Description: "OpenAI Responses API", Builtin: true},
@@ -191,6 +192,13 @@ func (d Deps) fetchProviderModels(ctx context.Context, options modelListOptions)
 		options.Parser = "openai"
 	}
 	target := baseURL + options.Endpoint
+	if options.ClientType == "anthropic" {
+		u, err := model_client.AnthropicEndpoint(baseURL, options.Endpoint)
+		if err != nil {
+			return nil, &modelFetchError{StatusCode: http.StatusBadRequest, Message: err.Error()}
+		}
+		target = u.String()
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, &modelFetchError{StatusCode: http.StatusBadRequest, Message: err.Error()}
@@ -205,7 +213,7 @@ func (d Deps) fetchProviderModels(ctx context.Context, options modelListOptions)
 	}
 	if options.ClientType == "gemini" {
 		query.Set("key", options.APIKey)
-	} else {
+	} else if options.ClientType != "anthropic" {
 		authType := strings.ToLower(strings.TrimSpace(options.AuthType))
 		if authType == "" {
 			authType = "bearer"
@@ -235,6 +243,13 @@ func (d Deps) fetchProviderModels(ctx context.Context, options modelListOptions)
 	request.URL.RawQuery = query.Encode()
 	for key, value := range headers {
 		request.Header.Set(key, value)
+	}
+	if options.ClientType == "anthropic" {
+		model_client.ApplyAnthropicHTTPOptions(request, model_client.ModelConfig{
+			APIKey: options.APIKey, AuthType: options.AuthType, AuthHeaderName: options.AuthHeaderName,
+			AuthHeaderPrefix: options.AuthHeaderPrefix, AuthQueryName: options.AuthQueryName,
+			DefaultHeaders: options.DefaultHeaders, DefaultQuery: options.DefaultQuery,
+		})
 	}
 	// 对齐 Python httpx.AsyncClient 默认 follow_redirects=False：3xx 原样返回，不跟随到可能的内网目标
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
@@ -309,6 +324,9 @@ func parseOpenAIModelList(payload map[string]any) []map[string]any {
 			continue
 		}
 		name, _ := item["name"].(string)
+		if name == "" {
+			name, _ = item["display_name"].(string)
+		}
 		if name == "" {
 			name = id
 		}
@@ -464,6 +482,13 @@ func (d Deps) testProviderConnection(ctx context.Context, baseURL, apiKey, clien
 		return result
 	}
 	verifyURL := normalized + "/models"
+	if clientType == "anthropic" {
+		u, err := model_client.AnthropicEndpoint(normalized, "/models")
+		if err != nil {
+			return result
+		}
+		verifyURL = u.String()
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, verifyURL, nil)
 	if err != nil {
 		return result
@@ -472,6 +497,8 @@ func (d Deps) testProviderConnection(ctx context.Context, baseURL, apiKey, clien
 		query := request.URL.Query()
 		query.Set("key", apiKey)
 		request.URL.RawQuery = query.Encode()
+	} else if clientType == "anthropic" {
+		model_client.ApplyAnthropicHTTPOptions(request, model_client.ModelConfig{APIKey: apiKey})
 	} else {
 		request.Header.Set("Authorization", "Bearer "+apiKey)
 	}

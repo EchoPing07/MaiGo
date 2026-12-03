@@ -45,7 +45,7 @@ func (c *embeddingTimeoutClient) EmbedText(ctx context.Context, text string) (Em
 	runCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	result, err := c.inner.EmbedText(runCtx, text)
-	return result, c.snapshotTimeout(text, nil, c.translate(ctx, runCtx, err))
+	return result, c.snapshotTimeout(ctx, text, nil, c.translate(ctx, runCtx, err))
 }
 
 // EmbedTexts 逐条调用 EmbedText，保证每条输入各自拥有完整 hard_timeout
@@ -83,7 +83,7 @@ func (c *embeddingTimeoutClient) EmbedImage(ctx context.Context, input ImageEmbe
 	runCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	result, err := c.inner.EmbedImage(runCtx, input)
-	return result, c.snapshotTimeout("", &input, c.translate(ctx, runCtx, err))
+	return result, c.snapshotTimeout(ctx, "", &input, c.translate(ctx, runCtx, err))
 }
 
 // translate 只把本层计时器触发的超时转换成 TaskTimeoutError
@@ -102,7 +102,7 @@ func (c *embeddingTimeoutClient) translate(parent context.Context, runCtx contex
 }
 
 // snapshotTimeout 为任务级 hard_timeout 保存可重放的请求快照
-func (c *embeddingTimeoutClient) snapshotTimeout(text string, input *ImageEmbeddingInput, err error) error {
+func (c *embeddingTimeoutClient) snapshotTimeout(ctx context.Context, text string, input *ImageEmbeddingInput, err error) error {
 	var timeoutErr *TaskTimeoutError
 	if !errors.As(err, &timeoutErr) {
 		return err
@@ -115,6 +115,7 @@ func (c *embeddingTimeoutClient) snapshotTimeout(text string, input *ImageEmbedd
 	}
 	runner := attemptRunner{Task: c.task, Model: c.model, Timeout: c.timeout, Snapshot: snapshot}
 	spec := hardTimeoutSnapshotSpec(runner, newContextUUID(), err)
+	spec.SuppressSnapshots = RequestSnapshotsSuppressed(ctx)
 	if wrapped := captureRequestSnapshot(spec); wrapped != nil {
 		return wrapped
 	}

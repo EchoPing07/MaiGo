@@ -117,7 +117,7 @@ func (t *geminiAudioTranscriber) Transcribe(ctx context.Context, req AudioTransc
 	normalizedAudio, decodeErr := normalizeGeminiAudioBase64(audioBase64)
 	if decodeErr != nil {
 		networkErr := &NetworkError{Message: fmt.Sprintf("音频 base64 解码失败: %v", decodeErr), Err: decodeErr}
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, prompt, audioMimeType, len(audioBase64), nil, networkErr)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, prompt, audioMimeType, len(audioBase64), nil, networkErr)
 	}
 	audioBase64 = normalizedAudio
 
@@ -146,15 +146,15 @@ func (t *geminiAudioTranscriber) Transcribe(ctx context.Context, req AudioTransc
 	defer cancel()
 	raw, err := t.client.post(ctx, reqCtx, modelName, body, false)
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, prompt, audioMimeType, len(audioBase64), body, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, prompt, audioMimeType, len(audioBase64), body, err)
 	}
 	parsed, err := parseGeminiResponse(raw)
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, prompt, audioMimeType, len(audioBase64), body, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, prompt, audioMimeType, len(audioBase64), body, err)
 	}
 	message, err := parsed.toAgenticMessage()
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, prompt, audioMimeType, len(audioBase64), body, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, prompt, audioMimeType, len(audioBase64), body, err)
 	}
 	result := AudioTranscriptionResult{Raw: raw}
 	if message.ResponseMeta != nil && message.ResponseMeta.TokenUsage != nil {
@@ -213,7 +213,7 @@ func mergeAnyMaps(base, override map[string]any) map[string]any {
 }
 
 // snapshotFailure 保存音频转写失败快照；音频只保留引用摘要，不写原始字节
-func (t *geminiAudioTranscriber) snapshotFailure(recorder *snapshotAttemptRecorder, started time.Time, prompt, mimeType string, encodedLength int, body map[string]any, err error) error {
+func (t *geminiAudioTranscriber) snapshotFailure(ctx context.Context, recorder *snapshotAttemptRecorder, started time.Time, prompt, mimeType string, encodedLength int, body map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -231,7 +231,7 @@ func (t *geminiAudioTranscriber) snapshotFailure(recorder *snapshotAttemptRecord
 		"base_url":  t.client.baseURL,
 		"mime_type": mimeType,
 	}
-	spec := newRequestSnapshotSpec(t.client.cfg, "gemini.audio_transcription", "audio_transcription", nil, nil, body, internal)
+	spec := newRequestSnapshotSpec(ctx, t.client.cfg, "gemini.audio_transcription", "audio_transcription", nil, nil, body, internal)
 	spec.LogicalTurnID = snapshotLogicalTurnID(recorder)
 	spec.ContextItems = items
 	spec.Error = err

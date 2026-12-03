@@ -36,7 +36,7 @@ func (t *openAIAudioTranscriber) Transcribe(ctx context.Context, req AudioTransc
 	}
 	audioBytes, err := decodeBase64Audio(audioBase64)
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, req, nil, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, req, nil, err)
 	}
 
 	extra := mergeAnyMaps(t.client.cfg.ExtraParams, req.ExtraParams)
@@ -59,7 +59,7 @@ func (t *openAIAudioTranscriber) Transcribe(ctx context.Context, req AudioTransc
 		operation = "deepseek.tools.asr"
 		prepared, err := PrepareDeepseekAudio(audioBytes)
 		if err != nil {
-			return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, req, nil, &ParseError{Message: err.Error(), Err: err})
+			return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, req, nil, &ParseError{Message: err.Error(), Err: err})
 		}
 		uploadName, uploadData = prepared.Name, prepared.Data
 	} else if t.client.cfg.ModelType == "asr" {
@@ -67,11 +67,11 @@ func (t *openAIAudioTranscriber) Transcribe(ctx context.Context, req AudioTransc
 	}
 	body, contentType, err := buildAudioTranscriptionForm(t.client.model, uploadName, uploadData, formBody)
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, req, nil, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, req, nil, err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.client.baseURL+endpoint, bytes.NewReader(body))
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, req, nil, &NetworkError{Message: err.Error(), Err: err})
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, req, nil, &NetworkError{Message: err.Error(), Err: err})
 	}
 	httpReq.Header.Set("Content-Type", contentType)
 	if t.client.apiKey != "" {
@@ -103,11 +103,11 @@ func (t *openAIAudioTranscriber) Transcribe(ctx context.Context, req AudioTransc
 	}
 	raw, err := t.do(httpReq)
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, req, providerRequest, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, req, providerRequest, err)
 	}
 	text, err := parseAudioTranscriptionResponse(raw, deepseek)
 	if err != nil {
-		return AudioTranscriptionResult{}, t.snapshotFailure(recorder, started, req, providerRequest, err)
+		return AudioTranscriptionResult{}, t.snapshotFailure(ctx, recorder, started, req, providerRequest, err)
 	}
 	return AudioTranscriptionResult{Text: text, Raw: raw}, nil
 }
@@ -135,7 +135,7 @@ func (t *openAIAudioTranscriber) do(req *http.Request) ([]byte, error) {
 	return raw, nil
 }
 
-func (t *openAIAudioTranscriber) snapshotFailure(recorder *snapshotAttemptRecorder, started time.Time, req AudioTranscriptionRequest, providerRequest map[string]any, err error) error {
+func (t *openAIAudioTranscriber) snapshotFailure(ctx context.Context, recorder *snapshotAttemptRecorder, started time.Time, req AudioTranscriptionRequest, providerRequest map[string]any, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -155,7 +155,7 @@ func (t *openAIAudioTranscriber) snapshotFailure(recorder *snapshotAttemptRecord
 		"audio_length": len(strings.TrimSpace(req.AudioBase64)),
 		"mime_type":    "audio/wav",
 	}
-	spec := newRequestSnapshotSpec(t.client.cfg, "openai.audio_transcription", "audio_transcription", nil, nil, providerRequest, internal)
+	spec := newRequestSnapshotSpec(ctx, t.client.cfg, "openai.audio_transcription", "audio_transcription", nil, nil, providerRequest, internal)
 	spec.LogicalTurnID = snapshotLogicalTurnID(recorder)
 	spec.ContextItems = items
 	spec.Error = err

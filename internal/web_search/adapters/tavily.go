@@ -63,13 +63,25 @@ func (t TavilyProvider) endpoint(action string) string {
 }
 
 func (t TavilyProvider) Search(ctx context.Context, query string, maxResults int) (*SearchResult, error) {
-	data, err := t.post(ctx, t.endpoint("search"), map[string]any{
-		"query":               query,
-		"max_results":         maxResults,
-		"search_depth":        t.searchDepth,
-		"include_answer":      false,
-		"include_raw_content": false,
-	})
+	return t.SearchWithOptions(ctx, query, maxResults, nil)
+}
+
+func (t TavilyProvider) SearchWithOptions(ctx context.Context, query string, maxResults int, options map[string]any) (*SearchResult, error) {
+	if err := validateTavilySearchOptions(options); err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
+		"query":                  query,
+		"max_results":            maxResults,
+		"search_depth":           t.searchDepth,
+		"include_answer":         false,
+		"include_raw_content":    false,
+		"include_published_date": true,
+	}
+	for key, value := range options {
+		payload[key] = value
+	}
+	data, err := t.post(ctx, t.endpoint("search"), payload)
 	if err != nil {
 		return nil, err
 	}
@@ -108,11 +120,22 @@ func (t TavilyProvider) Search(ctx context.Context, query string, maxResults int
 }
 
 func (t TavilyProvider) Fetch(ctx context.Context, pageURL string) (*PageResult, error) {
-	data, err := t.post(ctx, t.endpoint("extract"), map[string]any{
+	return t.FetchWithOptions(ctx, pageURL, nil)
+}
+
+func (t TavilyProvider) FetchWithOptions(ctx context.Context, pageURL string, options map[string]any) (*PageResult, error) {
+	if err := validateTavilyFetchOptions(options); err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
 		"urls":          []string{pageURL},
 		"extract_depth": t.extractDepth,
 		"format":        "markdown",
-	})
+	}
+	for key, value := range options {
+		payload[key] = value
+	}
+	data, err := t.post(ctx, t.endpoint("extract"), payload)
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +163,71 @@ func (t TavilyProvider) Fetch(ctx context.Context, pageURL string) (*PageResult,
 		return nil, NewError("Tavily 未能提取指定网页的正文")
 	}
 	return &PageResult{URL: link, Title: title, Content: content, ContentKind: "page_text"}, nil
+}
+
+func validateTavilySearchOptions(options map[string]any) error {
+	for key, value := range options {
+		switch key {
+		case "time_range":
+			period, ok := value.(string)
+			if !ok || (period != "day" && period != "week" && period != "month" && period != "year") {
+				return NewError("Tavily 参数格式错误：time_range 取值无效")
+			}
+		case "include_domains", "exclude_domains":
+			values, ok := value.([]any)
+			limit := 300
+			if key == "exclude_domains" {
+				limit = 150
+			}
+			if !ok || len(values) > limit {
+				return NewError("Tavily 参数格式错误：" + key + " 格式无效")
+			}
+			for _, item := range values {
+				domain, ok := item.(string)
+				if !ok || strings.TrimSpace(domain) == "" {
+					return NewError("Tavily 参数格式错误：" + key + " 包含空域名")
+				}
+			}
+		default:
+			return NewError("Tavily 搜索仅支持 time_range、include_domains 和 exclude_domains")
+		}
+	}
+	return nil
+}
+
+func validateTavilyFetchOptions(options map[string]any) error {
+	query, hasQuery := options["query"].(string)
+	chunks, hasChunks := options["chunks_per_source"]
+	if len(options) == 0 {
+		return nil
+	}
+	if !hasQuery || strings.TrimSpace(query) == "" {
+		return NewError("Tavily 抓取的 chunks_per_source 需要非空 query")
+	}
+	if !hasChunks {
+		if len(options) != 1 {
+			return NewError("Tavily 抓取仅支持 query 和 chunks_per_source")
+		}
+		return nil
+	}
+	count, ok := tavilyInteger(chunks)
+	if !ok || count < 1 || count > 5 || len(options) != 2 {
+		return NewError("Tavily chunks_per_source 必须是 1 到 5 的整数并提供 query")
+	}
+	return nil
+}
+
+func tavilyInteger(value any) (int, bool) {
+	switch number := value.(type) {
+	case int:
+		return number, true
+	case int64:
+		return int(number), int64(int(number)) == number
+	case float64:
+		return int(number), number == float64(int(number))
+	default:
+		return 0, false
+	}
 }
 
 func (t TavilyProvider) post(ctx context.Context, endpoint string, payload map[string]any) (map[string]any, error) {

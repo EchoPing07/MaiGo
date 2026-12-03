@@ -191,7 +191,7 @@ func (c *openAIEmbeddingClient) embedTextOnce(ctx context.Context, text string) 
 		if err == nil {
 			rows, parseErr := embeddingResultsFromOpenAI(resp, c.cfg.Model, c.cfg.ProviderName)
 			if parseErr != nil {
-				return EmbeddingResult{}, c.snapshotFailure(text, parseErr)
+				return EmbeddingResult{}, c.snapshotFailure(ctx, text, parseErr)
 			}
 			return rows[0], nil
 		}
@@ -207,11 +207,11 @@ func (c *openAIEmbeddingClient) embedTextOnce(ctx context.Context, text string) 
 			return EmbeddingResult{}, waitErr
 		}
 	}
-	return EmbeddingResult{}, c.snapshotFailure(text, fmt.Errorf("OpenAI 兼容嵌入请求失败: %w", lastErr))
+	return EmbeddingResult{}, c.snapshotFailure(ctx, text, fmt.Errorf("OpenAI 兼容嵌入请求失败: %w", lastErr))
 }
 
 // snapshotFailure 保存失败嵌入请求快照
-func (c *openAIEmbeddingClient) snapshotFailure(text string, err error) error {
+func (c *openAIEmbeddingClient) snapshotFailure(ctx context.Context, text string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -220,7 +220,7 @@ func (c *openAIEmbeddingClient) snapshotFailure(text string, err error) error {
 		"operation": "embedding",
 		"base_url":  c.cfg.BaseURL,
 	}
-	spec := newRequestSnapshotSpec(c.cfg, "embedding", "embedding", nil, nil, providerRequest, internal)
+	spec := newRequestSnapshotSpec(ctx, c.cfg, "embedding", "embedding", nil, nil, providerRequest, internal)
 	spec.ContextItems = []ContextItem{NewUserMessageItem(ContextContentPart{Type: ContextPartText, Text: text})}
 	spec.Error = err
 	return captureRequestSnapshot(spec)
@@ -465,11 +465,11 @@ func (c *geminiEmbeddingClient) postEmbed(ctx context.Context, body map[string]a
 			return nil, nil, waitErr
 		}
 	}
-	return nil, nil, c.snapshotFailure(body, text, lastErr)
+	return nil, nil, c.snapshotFailure(ctx, body, text, lastErr)
 }
 
 // snapshotFailure 保存失败 Gemini 嵌入请求快照
-func (c *geminiEmbeddingClient) snapshotFailure(body map[string]any, text string, err error) error {
+func (c *geminiEmbeddingClient) snapshotFailure(ctx context.Context, body map[string]any, text string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -478,7 +478,7 @@ func (c *geminiEmbeddingClient) snapshotFailure(body map[string]any, text string
 		"base_url":  c.baseURL,
 		"model":     c.model,
 	}
-	spec := newRequestSnapshotSpec(c.cfg, "gemini.embed_content", "embedding", nil, nil, body, internal)
+	spec := newRequestSnapshotSpec(ctx, c.cfg, "gemini.embed_content", "embedding", nil, nil, body, internal)
 	spec.ContextItems = []ContextItem{NewUserMessageItem(ContextContentPart{Type: ContextPartText, Text: text})}
 	spec.Error = err
 	return captureRequestSnapshot(spec)

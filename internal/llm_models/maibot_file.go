@@ -20,6 +20,7 @@ import (
 //   - 入口：Router.NewClientForTaskWithFailover（按 TaskName 分发，覆盖 text/image/audio/embedding）
 
 var supportedMaiBotClientTypes = map[string]bool{
+	"anthropic":        true,
 	"":                 true,
 	"openai_responses": true,
 	"openai":           true,

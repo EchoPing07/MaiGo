@@ -7,6 +7,7 @@ package llm
 // Python replay_llm_request.py。同一逻辑请求的后续失败追加 .events.jsonl。
 import (
 	"MaiGo/internal/llm_models/contract"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -32,6 +33,14 @@ import (
 
 	"MaiGo/internal/common/logger"
 )
+
+func SuppressRequestSnapshots(ctx context.Context) context.Context {
+	return contract.SuppressRequestSnapshots(ctx)
+}
+
+func RequestSnapshotsSuppressed(ctx context.Context) bool {
+	return contract.RequestSnapshotsSuppressed(ctx)
+}
 
 const (
 	// defaultLLMRequestSnapshotLimit 对齐 MaiBot DEFAULT_LLM_REQUEST_SNAPSHOT_LIMIT
@@ -121,8 +130,8 @@ func snapshotLogicalTurnID(recorder *snapshotAttemptRecorder) string {
 }
 
 // newRequestSnapshotSpec 用模型配置填充快照元数据
-func newRequestSnapshotSpec(cfg ModelConfig, operation, requestKind string, input []*schema.AgenticMessage, options *model.Options, providerRequest, internalRequest map[string]any) requestSnapshotSpec {
-	return contract.NewRequestSnapshotSpec(cfg, operation, requestKind, input, options, providerRequest, internalRequest)
+func newRequestSnapshotSpec(ctx context.Context, cfg ModelConfig, operation, requestKind string, input []*schema.AgenticMessage, options *model.Options, providerRequest, internalRequest map[string]any) requestSnapshotSpec {
+	return contract.NewRequestSnapshotSpec(ctx, cfg, operation, requestKind, input, options, providerRequest, internalRequest)
 }
 
 // requestSnapshotSpec 一次失败请求的可诊断信息。
@@ -135,6 +144,9 @@ type requestSnapshotSpec = contract.RequestSnapshotSpec
 func captureRequestSnapshot(spec requestSnapshotSpec) error {
 	if spec.Error == nil {
 		return nil
+	}
+	if spec.SuppressSnapshots {
+		return spec.Error
 	}
 	// Go 侧默认不落盘：只有显式 ConfigureRequestSnapshots 或设置了实例目录才保存，
 	// 避免单元测试与无实例运行污染工作目录（MaiBot 默认写 PROJECT_ROOT/logs）

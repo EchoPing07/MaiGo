@@ -253,7 +253,7 @@ type responsesRequestPlan struct {
 }
 
 // buildPlan 生成请求级应用结果：合并 tools/text 并按优先级解析参数
-	func (extra *responsesExtraParams) buildPlan(options *model.Options, textConfig map[string]any, configExtraFields map[string]any) (*responsesRequestPlan, error) {
+func (extra *responsesExtraParams) buildPlan(options *model.Options, textConfig map[string]any, configExtraFields map[string]any) (*responsesRequestPlan, error) {
 	plan := &responsesRequestPlan{
 		extraBody: cloneAnyMap(extra.body),
 		headers:   extra.Headers,
@@ -285,16 +285,16 @@ type responsesRequestPlan struct {
 	case extra.hasMaxTokens:
 		plan.maxOutputTokens = extra.maxTokens
 	}
-		// 对齐 Python openai_responses_client.py:710：extra_body.temperature 优先于 request.temperature；
-		// send_temperature=false 只让上游把 request.temperature 置空，不剥 extra_body。
-		switch {
-		case extra.temperature != nil:
-			plan.temperature = extra.temperature
-		case options != nil && options.Temperature != nil:
-			plan.temperature = float64(*options.Temperature)
-		default:
-			plan.temperature = nil
-		}
+	// 对齐 Python openai_responses_client.py:710：extra_body.temperature 优先于 request.temperature；
+	// send_temperature=false 只让上游把 request.temperature 置空，不剥 extra_body。
+	switch {
+	case extra.temperature != nil:
+		plan.temperature = extra.temperature
+	case options != nil && options.Temperature != nil:
+		plan.temperature = float64(*options.Temperature)
+	default:
+		plan.temperature = nil
+	}
 
 	fields := make(map[string]any, len(configExtraFields)+len(extra.body)+4)
 	// ResponsesConfig.ExtraFields 的模型级字段（thinking）必须保留：

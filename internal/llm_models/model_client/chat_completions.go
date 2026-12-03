@@ -142,11 +142,11 @@ func (c *chatCompletionsClient) Generate(ctx context.Context, input []*schema.Ag
 	resolveEffectiveParams(c.cfg, options)
 	items, err := contextItemsForConfig(input, c.cfg)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, false, err)
 	}
 	payload, sentLegacyMaxTokens, err := c.buildRequestBodyFromContextItems(items, options, false, c.requiresMaxCompletionTokens())
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, false, err)
 	}
 	finalPayload := payload
 	raw, err := c.post(ctx, payload)
@@ -165,16 +165,16 @@ func (c *chatCompletionsClient) Generate(ctx context.Context, input []*schema.Ag
 		}
 	}
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, finalPayload, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, finalPayload, false, err)
 	}
 	message, err := c.parseResponse(raw, options.MaxTokens)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, finalPayload, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, finalPayload, false, err)
 	}
 	message, err = normalizeTextToolCalls(message, options.Tools, ChatToolChoiceValue(options), textToolCallOccupiedIDs(items))
 	if err != nil {
 		err = &ParseError{Message: err.Error(), Err: err}
-		return nil, c.snapshotFailure(recorder, started, input, options, finalPayload, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, finalPayload, false, err)
 	}
 	cacheCfg := c.cfg
 	if options != nil && options.Model != nil && strings.TrimSpace(*options.Model) != "" {
@@ -195,11 +195,11 @@ func (c *chatCompletionsClient) Stream(ctx context.Context, input []*schema.Agen
 	resolveEffectiveParams(c.cfg, options)
 	items, err := contextItemsForConfig(input, c.cfg)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, true, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, true, err)
 	}
 	payload, sentLegacyMaxTokens, err := c.buildRequestBodyFromContextItems(items, options, true, c.requiresMaxCompletionTokens())
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, true, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, true, err)
 	}
 	finalPayload := payload
 	resp, err := c.openStream(ctx, payload)
@@ -218,7 +218,7 @@ func (c *chatCompletionsClient) Stream(ctx context.Context, input []*schema.Agen
 		}
 	}
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, finalPayload, true, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, finalPayload, true, err)
 	}
 
 	streamCtx, cancel := c.requestContext(ctx)
@@ -229,7 +229,7 @@ func (c *chatCompletionsClient) Stream(ctx context.Context, input []*schema.Agen
 		pumpChatCompletionsStream(ctx, streamCtx, resp.Body, writer, newChatCompletionsStreamBuilder(c, options.MaxTokens, options.Tools, ChatToolChoiceValue(options), textToolCallOccupiedIDs(items), providerRequestID(resp.Header)))
 	}()
 	stream := wrapAgenticStreamSnapshot(reader, func(streamErr error) error {
-		return c.snapshotFailure(recorder, started, input, options, finalPayload, true, streamErr)
+		return c.snapshotFailure(ctx, recorder, started, input, options, finalPayload, true, streamErr)
 	})
 	cacheCfg := c.cfg
 	if options.Model != nil && strings.TrimSpace(*options.Model) != "" {
@@ -250,7 +250,7 @@ func (c *chatCompletionsClient) withResponseFormat(ctx context.Context) *chatCom
 }
 
 // snapshotFailure 保存失败请求快照并把路径挂到错误链
-func (c *chatCompletionsClient) snapshotFailure(recorder *snapshotAttemptRecorder, started time.Time, input []*schema.AgenticMessage, options *model.Options, payload map[string]any, stream bool, err error) error {
+func (c *chatCompletionsClient) snapshotFailure(ctx context.Context, recorder *snapshotAttemptRecorder, started time.Time, input []*schema.AgenticMessage, options *model.Options, payload map[string]any, stream bool, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -261,7 +261,7 @@ func (c *chatCompletionsClient) snapshotFailure(recorder *snapshotAttemptRecorde
 		"reasoning_parse_mode":     c.reasoningParseMode,
 		"tool_argument_parse_mode": c.toolArgumentParseMode,
 	}
-	spec := newRequestSnapshotSpec(c.cfg, "chat.completions", "response", input, options, payload, internal)
+	spec := newRequestSnapshotSpec(ctx, c.cfg, "chat.completions", "response", input, options, payload, internal)
 	spec.LogicalTurnID = snapshotLogicalTurnID(recorder)
 	spec.Error = err
 	spec.StartedAt = started

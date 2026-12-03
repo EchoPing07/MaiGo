@@ -693,6 +693,10 @@ func chatReasoningReplayExtra(scope *ContextProviderScope, nativeReasoning strin
 	if scope == nil || nativeReasoning == "" {
 		return nil
 	}
+	return providerReasoningReplayExtra(*scope, map[string]any{"reasoning_content": nativeReasoning})
+}
+
+func providerReasoningReplayExtra(scope ContextProviderScope, payload map[string]any) map[string]any {
 	return map[string]any{
 		"scope": map[string]any{
 			"schema_version":       scope.SchemaVersion,
@@ -701,7 +705,7 @@ func chatReasoningReplayExtra(scope *ContextProviderScope, nativeReasoning strin
 			"endpoint_fingerprint": scope.EndpointFingerprint,
 			"model_identifier":     scope.ModelIdentifier,
 		},
-		"payload": map[string]any{"reasoning_content": nativeReasoning},
+		"payload": payload,
 	}
 }
 

@@ -98,23 +98,23 @@ func (c *geminiClient) Generate(ctx context.Context, input []*schema.AgenticMess
 	modelName, enableGoogleSearch := c.resolveModel(options)
 	items, err := contextItemsForConfig(input, c.cfg)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, false, err)
 	}
 	payload, err := c.buildRequestBodyFromContextItems(reqCtx, items, options, enableGoogleSearch)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, false, err)
 	}
 	raw, err := c.post(ctx, reqCtx, modelName, payload, false)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, payload, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, payload, false, err)
 	}
 	parsed, err := parseGeminiResponse(raw)
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, payload, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, payload, false, err)
 	}
 	message, err := parsed.toAgenticMessage()
 	if err != nil {
-		return nil, c.snapshotFailure(recorder, started, input, options, payload, false, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, payload, false, err)
 	}
 	cacheCfg := c.cfg
 	cacheCfg.Model = modelName
@@ -136,17 +136,17 @@ func (c *geminiClient) Stream(ctx context.Context, input []*schema.AgenticMessag
 	items, err := contextItemsForConfig(input, c.cfg)
 	if err != nil {
 		cancel()
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, true, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, true, err)
 	}
 	payload, err := c.buildRequestBodyFromContextItems(streamCtx, items, options, enableGoogleSearch)
 	if err != nil {
 		cancel()
-		return nil, c.snapshotFailure(recorder, started, input, options, nil, true, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, nil, true, err)
 	}
 	resp, err := c.openStream(ctx, streamCtx, modelName, payload)
 	if err != nil {
 		cancel()
-		return nil, c.snapshotFailure(recorder, started, input, options, payload, true, err)
+		return nil, c.snapshotFailure(ctx, recorder, started, input, options, payload, true, err)
 	}
 
 	reader, writer := schema.Pipe[*schema.AgenticMessage](8)
@@ -156,7 +156,7 @@ func (c *geminiClient) Stream(ctx context.Context, input []*schema.AgenticMessag
 		pumpGeminiStream(ctx, streamCtx, resp.Body, writer)
 	}()
 	stream := wrapAgenticStreamSnapshot(reader, func(streamErr error) error {
-		return c.snapshotFailure(recorder, started, input, options, payload, true, streamErr)
+		return c.snapshotFailure(ctx, recorder, started, input, options, payload, true, streamErr)
 	})
 	cacheCfg := c.cfg
 	cacheCfg.Model = modelName
@@ -164,7 +164,7 @@ func (c *geminiClient) Stream(ctx context.Context, input []*schema.AgenticMessag
 }
 
 // snapshotFailure 保存失败请求快照并把路径挂到错误链
-func (c *geminiClient) snapshotFailure(recorder *snapshotAttemptRecorder, started time.Time, input []*schema.AgenticMessage, options *model.Options, payload map[string]any, stream bool, err error) error {
+func (c *geminiClient) snapshotFailure(ctx context.Context, recorder *snapshotAttemptRecorder, started time.Time, input []*schema.AgenticMessage, options *model.Options, payload map[string]any, stream bool, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -174,7 +174,7 @@ func (c *geminiClient) snapshotFailure(recorder *snapshotAttemptRecorder, starte
 		"stream":    stream,
 		"operation": "generate_content",
 	}
-	spec := newRequestSnapshotSpec(c.cfg, "gemini.generate_content", "response", input, options, payload, internal)
+	spec := newRequestSnapshotSpec(ctx, c.cfg, "gemini.generate_content", "response", input, options, payload, internal)
 	spec.LogicalTurnID = snapshotLogicalTurnID(recorder)
 	spec.Error = err
 	spec.StartedAt = started

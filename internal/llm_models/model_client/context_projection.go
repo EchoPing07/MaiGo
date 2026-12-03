@@ -187,7 +187,12 @@ func projectAssistantMessage(message *schema.AgenticMessage, callTurns map[strin
 			if block.AssistantGenText.Text == "" {
 				continue
 			}
-			textParts = append(textParts, ContextContentPart{Type: ContextPartText, Text: block.AssistantGenText.Text})
+			if refused, _ := block.Extra["provider_refusal"].(bool); refused {
+				flushText()
+				items = append(items, NewAssistantMessageItem(logicalTurnID, ContextContentPart{Type: ContextPartRefusal, Refusal: block.AssistantGenText.Text}))
+			} else {
+				textParts = append(textParts, ContextContentPart{Type: ContextPartText, Text: block.AssistantGenText.Text})
+			}
 		case block.AssistantGenImage != nil:
 			part, ok, err := projectAssistantImage(block.AssistantGenImage)
 			if err == nil && ok {
@@ -356,6 +361,10 @@ func AgenticMessageFromContextItems(items []ContextItem) (*schema.AgenticMessage
 						continue
 					}
 					blocks = append(blocks, schema.NewContentBlock(&schema.AssistantGenText{Text: part.Text}))
+				case ContextPartRefusal:
+					block := schema.NewContentBlock(&schema.AssistantGenText{Text: part.Refusal})
+					block.Extra = map[string]any{"provider_refusal": true}
+					blocks = append(blocks, block)
 				case ContextPartImage:
 					decoded, err := base64.StdEncoding.DecodeString(part.ImageBase64)
 					if err != nil {

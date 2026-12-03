@@ -169,14 +169,14 @@ func (r attemptRunner) runWithRetry(runCtx, parentCtx context.Context, recorder 
 		}
 		// 重试间隔也可能耗尽 hard_timeout，此时不再发起下一次模型调用
 		if timeoutErr := r.hardTimeoutError(parentCtx, runCtx); timeoutErr != nil {
-			return r.withHardTimeoutSnapshot(recorder, logicalTurnID, timeoutErr)
+			return r.withHardTimeoutSnapshot(runCtx, recorder, logicalTurnID, timeoutErr)
 		}
 		lastErr = call(runCtx)
 		if lastErr == nil {
 			return nil
 		}
 		if timeoutErr := r.hardTimeoutError(parentCtx, runCtx); timeoutErr != nil {
-			return r.withHardTimeoutSnapshot(recorder, logicalTurnID, timeoutErr)
+			return r.withHardTimeoutSnapshot(runCtx, recorder, logicalTurnID, timeoutErr)
 		}
 		if parentCtx != nil && parentCtx.Err() != nil {
 			return &AbortError{Message: "请求被外部信号中断"}
@@ -208,7 +208,7 @@ func (r attemptRunner) runWithRetry(runCtx, parentCtx context.Context, recorder 
 		// 重试间隔同样受 hard_timeout 约束，对齐 Python wait_for 包住整个单模型重试循环
 		if waitErr := sleepWithContext(runCtx, r.Policy.Interval); waitErr != nil {
 			if timeoutErr := r.hardTimeoutError(parentCtx, runCtx); timeoutErr != nil {
-				return r.withHardTimeoutSnapshot(recorder, logicalTurnID, timeoutErr)
+				return r.withHardTimeoutSnapshot(runCtx, recorder, logicalTurnID, timeoutErr)
 			}
 			if parentCtx != nil && parentCtx.Err() != nil {
 				return &AbortError{Message: "请求被外部信号中断"}
@@ -247,7 +247,7 @@ func (r attemptRunner) logFields(ctx context.Context, recorder *snapshotAttemptR
 // 对齐 MaiBot utils_model.py:1322-1333：保存 operation="task.hard_timeout" 的失败快照并挂到错误链
 // 同时保留原始请求体（internal_request/context_items）与 provider_request.hard_timeout，
 // 使 hard_timeout 快照可以直接重放；同一次逻辑请求已有快照时只追加事件
-func (r attemptRunner) withHardTimeoutSnapshot(recorder *snapshotAttemptRecorder, logicalTurnID string, timeoutErr error) error {
+func (r attemptRunner) withHardTimeoutSnapshot(ctx context.Context, recorder *snapshotAttemptRecorder, logicalTurnID string, timeoutErr error) error {
 	if timeoutErr == nil {
 		return nil
 	}
@@ -257,6 +257,7 @@ func (r attemptRunner) withHardTimeoutSnapshot(recorder *snapshotAttemptRecorder
 		logicalTurnID = recorded
 	}
 	spec := hardTimeoutSnapshotSpec(r, logicalTurnID, timeoutErr)
+	spec.SuppressSnapshots = RequestSnapshotsSuppressed(ctx)
 	// 记录本次 hard_timeout 尝试，事件里才能看到真实 operation
 	recordSnapshotAttempt(recorder, &spec, spec.StartedAt)
 	if wrapped := captureRequestSnapshot(spec); wrapped != nil {
