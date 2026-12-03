@@ -148,11 +148,14 @@ func writeFrame(writer io.Writer, frame []byte) error {
 
 func (p *Peer) read(reader io.Reader, handle Handler) {
 	defer p.Close()
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 4096), maxMessageSize)
+	buffer := bufio.NewReaderSize(reader, 4096)
 	var continued []byte
-	for scanner.Scan() {
-		frame := scanner.Bytes()
+	for readErr := error(nil); readErr == nil; {
+		var frame []byte
+		frame, readErr = readFrame(buffer)
+		if frame == nil {
+			return
+		}
 		if len(frame) != 0 && (frame[0] == '+' || frame[0] == '=') {
 			if !p.stream.Load() || len(continued)+len(frame)-1 >= maxStreamMessageSize {
 				return
@@ -196,6 +199,29 @@ func (p *Peer) read(reader io.Reader, handle Handler) {
 			p.mu.Unlock()
 			go p.dispatch(ctx, cancel, handle, message)
 		}
+	}
+}
+
+func readFrame(reader *bufio.Reader) ([]byte, error) {
+	var frame []byte
+	for {
+		part, err := reader.ReadSlice('\n')
+		size := len(frame) + len(part)
+		if size > maxMessageSize || (size == maxMessageSize && err != nil) {
+			return nil, fmt.Errorf("插件单帧超过 %d 字节", maxMessageSize)
+		}
+		if err == bufio.ErrBufferFull {
+			frame = append(frame, part...)
+			continue
+		}
+		if len(frame) != 0 {
+			part = append(frame, part...)
+		}
+		if len(part) == 0 && err != nil {
+			return nil, err
+		}
+		part = bytes.TrimSuffix(part, []byte{'\n'})
+		return bytes.TrimSuffix(part, []byte{'\r'}), err
 	}
 }
 
