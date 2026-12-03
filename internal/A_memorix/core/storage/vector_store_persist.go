@@ -7,12 +7,16 @@ package storage
 // Go 版本不写该文件，加载时直接从成对文件重建内存索引（结果等价）
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	memorixutils "MaiGo/internal/A_memorix/core/utils"
 
 	"go.uber.org/zap"
 )
@@ -148,7 +152,7 @@ func (s *VectorStore) saveLocked(dataDir string, embeddingFingerprint map[string
 		meta["embedding_fingerprint"] = previousFingerprint
 	}
 
-	if err := writeJSONObject(s.metadataPath(), meta); err != nil {
+	if err := writeVectorMetadata(s.metadataPath(), meta); err != nil {
 		return err
 	}
 	if appendJournal != nil {
@@ -171,6 +175,73 @@ func (s *VectorStore) saveLocked(dataDir string, embeddingFingerprint map[string
 	}
 	zap.L().Debug("VectorStore saved.")
 	return nil
+}
+
+func writeVectorMetadata(path string, metadata map[string]any) error {
+	keys := make([]string, 0, len(metadata))
+	for key := range metadata {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return memorixutils.AtomicWriteFile(path, 0o666, func(file *os.File) error {
+		w := bufio.NewWriterSize(file, 32<<10)
+		var small bytes.Buffer
+		encoder := json.NewEncoder(&small)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("  ", "  ")
+		w.WriteString("{\n")
+		for i, key := range keys {
+			if i > 0 {
+				w.WriteString(",\n")
+			}
+			w.WriteString("  ")
+			if err := memorixutils.WriteJSONString(w, key, false); err != nil {
+				return err
+			}
+			w.WriteString(": ")
+			switch values := metadata[key].(type) {
+			case []string:
+				if err := writeMetadataArray(w, values, func(value string) error {
+					return memorixutils.WriteJSONString(w, value, false)
+				}); err != nil {
+					return err
+				}
+			case []int64:
+				if err := writeMetadataArray(w, values, func(value int64) error {
+					return memorixutils.WriteJSONInteger(w, value)
+				}); err != nil {
+					return err
+				}
+			default:
+				small.Reset()
+				if err := encoder.Encode(metadata[key]); err != nil {
+					return err
+				}
+				w.Write(small.Bytes()[:small.Len()-1])
+			}
+		}
+		w.WriteString("\n}\n")
+		return w.Flush()
+	})
+}
+
+func writeMetadataArray[T any](w *bufio.Writer, values []T, write func(T) error) error {
+	if len(values) == 0 {
+		_, err := w.WriteString("[]")
+		return err
+	}
+	w.WriteString("[\n")
+	for i, value := range values {
+		if i > 0 {
+			w.WriteString(",\n")
+		}
+		w.WriteString("    ")
+		if err := write(value); err != nil {
+			return err
+		}
+	}
+	_, err := w.WriteString("\n  ]")
+	return err
 }
 
 func (s *VectorStore) metadataUnchangedLocked(vectorBytes, idBytes int64) bool {

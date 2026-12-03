@@ -4,12 +4,14 @@ package memruntime
 // 输入映射按活动向量空间保存到 vectors/embedding_inputs.json，键为 item_type:item_id
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"MaiGo/internal/A_memorix/core/utils"
 )
@@ -94,21 +96,40 @@ func (k *Kernel) SaveVectorSpaceInputs() error {
 			return nil
 		}
 	}
-	inputs := k.vectorSpaceInputs
-	if inputs == nil {
-		inputs = map[string]string{}
+	entries := make([]vectorSpaceInputEntry, 0, len(k.vectorSpaceInputs))
+	for key, value := range k.vectorSpaceInputs {
+		entries = append(entries, vectorSpaceInputEntry{key, value})
 	}
-	raw, err := json.Marshal(inputs)
 	k.stateMu.RUnlock()
-	if err != nil {
-		return fmt.Errorf("序列化向量输入映射失败: %w", err)
-	}
-	if err := utils.AtomicWrite(path, raw); err != nil {
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	if err := utils.AtomicWriteFile(path, 0o666, func(file *os.File) error {
+		w := bufio.NewWriterSize(file, 32<<10)
+		w.WriteByte('{')
+		for i, entry := range entries {
+			if i > 0 {
+				w.WriteByte(',')
+			}
+			if err := utils.WriteJSONString(w, entry.key, true); err != nil {
+				return err
+			}
+			w.WriteByte(':')
+			if err := utils.WriteJSONString(w, entry.value, true); err != nil {
+				return err
+			}
+		}
+		w.WriteByte('}')
+		return w.Flush()
+	}); err != nil {
 		return fmt.Errorf("写入向量输入映射失败: %w", err)
 	}
 	info, _ := os.Stat(path)
 	k.savedVectorSpaceInputs = vectorSpaceInputsCommit{path: path, revision: revision, file: info}
 	return nil
+}
+
+type vectorSpaceInputEntry struct {
+	key   string
+	value string
 }
 
 // LoadVectorSpaceInputs 从当前活动空间读取输入映射
