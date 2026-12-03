@@ -178,7 +178,7 @@ func (a *Agent) runCompaction(ctx context.Context, session *Session, candidate *
 	tc := &tools.ToolContext{
 		ConversationKind: session.kind, TargetID: session.targetID,
 		MemoryMgr: a.memory.WithContext(ctx), Session: session,
-		StickerDir:    config.Boot().StickerDir,
+		EmojiDir:      config.Boot().EmojiDir,
 		SnapshotLogID: candidate.ThroughMessageLogID, RunID: newBatchID(),
 		CurrentConversationOnly: true,
 	}

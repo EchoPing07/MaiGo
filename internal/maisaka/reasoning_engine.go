@@ -432,6 +432,9 @@ func (e *ReasoningEngine) PrepareTurnStartContext(ctx context.Context, queued In
 	if runtime.HasPendingMessages() {
 		cached = runtime.CollectPendingMessages()
 	}
+	if len(cached) > 0 && proactiveTriggered {
+		runtime.discardDesktopScreenTrigger()
+	}
 	continuationLogicalTurnID := ""
 
 	switch {
@@ -682,7 +685,9 @@ func (e *ReasoningEngine) runPlannerRequest(ctx context.Context, trigger *Contex
 	if runtime.PlannerMessageSteering() && e.hasPendingInputs(ctx) {
 		controller.Request()
 	}
-	return loop.ChatLoopStep(ctx, runtime.History(), "planner", runtime.MaxContextSize(), tools, "", finalReminder, injected, nil, deferredNotice)
+	history := runtime.History()
+	history = append(history, runtime.DesktopScreenObservations()...)
+	return loop.ChatLoopStep(ctx, history, "planner", runtime.MaxContextSize(), tools, "", finalReminder, injected, nil, deferredNotice)
 }
 
 func (e *ReasoningEngine) buildActionToolDefinitions(ctx context.Context) ([]ToolSpec, string, error) {
@@ -719,6 +724,11 @@ func (e *ReasoningEngine) buildActionToolDefinitions(ctx context.Context) ([]Too
 		deferredSpecs = append(deferredSpecs, spec)
 	}
 	runtime.UpdateDeferredToolSpecs(deferredSpecs)
+	if runtime.opts.LoadAllTools != nil && runtime.opts.LoadAllTools() {
+		all := append(visibleBuiltin, deferredSpecs...)
+		runtime.SetCurrentActionTools(all)
+		return all, "", nil
+	}
 	selectedHistory := runtime.History()
 	if loop, ok := runtime.opts.ChatLoop.(*ChatLoopService); ok && loop != nil {
 		if selected, _ := loop.SelectLLMContextMessages(runtime.History(), "planner", runtime.MaxContextSize()); len(selected) > 0 {

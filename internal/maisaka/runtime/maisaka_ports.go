@@ -1042,7 +1042,22 @@ func (a *Agent) buildMaisakaRuntime(kind string, targetID int64, session *Sessio
 			return bot.Chat.PrivateMaxContextTokens
 		},
 		ToolResultCondense: a.maisakaToolResultCondense,
-		MentionDetector:    a.buildMentionDetector(kind, targetID),
+		LoadAllTools:       a.maisakaLoadAllTools,
+		DesktopScreenAllowed: func() bool {
+			bot := a.instanceBotConfig()
+			if bot == nil || !bot.DesktopPet.ScreenReadEnabled {
+				return false
+			}
+			if bot.Agent.PlannerEnabled {
+				for _, plannerSession := range bot.Agent.PlannerSessions {
+					if strings.TrimSpace(plannerSession) == sessionID {
+						return false
+					}
+				}
+			}
+			return true
+		},
+		MentionDetector: a.buildMentionDetector(kind, targetID),
 		OnlineBotAccountIDs: func(string) map[string]struct{} {
 			out := map[string]struct{}{}
 			if a.SelfID() > 0 {
@@ -1174,7 +1189,7 @@ func (a *Agent) buildMaisakaRuntime(kind string, targetID int64, session *Sessio
 			if built == nil {
 				return nil, fmt.Errorf("缺少本轮 Planner 请求快照，无法生成回复补充内容")
 			}
-			snapshot := built.PlannerRequestSnapshot()
+			snapshot := built.ReplyPlannerRequestSnapshot()
 			if snapshot == nil {
 				return nil, fmt.Errorf("缺少本轮 Planner 请求快照，无法生成回复补充内容")
 			}

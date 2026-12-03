@@ -2,8 +2,8 @@ package runtime
 
 import (
 	"context"
-	"strings"
 	"fmt"
+	"strings"
 
 	"MaiGo/internal/config"
 	"MaiGo/internal/config/persona"

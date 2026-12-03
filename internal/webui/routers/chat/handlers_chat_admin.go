@@ -339,6 +339,40 @@ func (d Deps) handleChatSessionDetail(w http.ResponseWriter, r *http.Request) {
 	d.writeChatSessionDetail(w, record)
 }
 
+func (d Deps) handleChatSchedulingStatus(w http.ResponseWriter, r *http.Request) {
+	record, ok := d.getChatSettingsSession(w, r)
+	if !ok {
+		return
+	}
+	doc := d.chatConfigDoc()
+	talk := chatTalkDetails(doc, record)
+	mode := "private"
+	paused := false
+	if record.IsGroup() {
+		mode = "group"
+	} else {
+		paused = chatPrivateReplyPaused(doc, record)
+	}
+	status := map[string]any{
+		"mode": mode, "configured_frequency": talk["effective_value"], "effective_frequency": nil,
+		"adjustment": nil, "paused": paused, "group_status": nil,
+	}
+	if d.Agent != nil {
+		if runtime, err := d.Agent.SessionRuntime(record.SessionID); err == nil && runtime.IsRunning() {
+			effective := runtime.EffectiveReplyFrequency()
+			status["effective_frequency"] = effective
+			switch {
+			case runtime.FocusModeActive():
+				status["mode"] = "focus"
+			case record.IsGroup():
+				status["adjustment"] = runtime.TalkFrequencyAdjust()
+				status["group_status"] = runtime.Scheduler().MonitorStatus(effective)
+			}
+		}
+	}
+	httputil.WriteJSON(w, http.StatusOK, status)
+}
+
 // writeChatSessionDetail 构建详情并写响应，适配器策略读取失败时保留真实错误
 func (d Deps) writeChatSessionDetail(w http.ResponseWriter, record *chatsession.Record) {
 	detail, err := d.chatSessionDetailPayload(record)

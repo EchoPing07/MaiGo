@@ -129,6 +129,7 @@ type FocusEmitter interface {
 
 // GroupOptions 共享组装配参数
 type GroupOptions struct {
+	LoadAllTools     func() bool
 	Planner          PlannerStep
 	Summary          SummaryBuilder
 	Emitter          FocusEmitter

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"reflect"
 	"strings"
 	"time"
 
@@ -162,6 +161,7 @@ func (s *ChatLoopService) CompleteMissingPlannerAction(
 	if target, _ := arguments["session_id"].(string); len(routes) > 0 && !containsString(routes, target) {
 		return nil, fmt.Errorf("Planner 动作判断器返回了不可用的会话：%q", target)
 	}
+	arguments = tooling.FilterToolArguments(arguments, spec.Parameters)
 	if err := validatePlannerActionArguments(arguments, spec.Parameters); err != nil {
 		return nil, fmt.Errorf("Planner 动作判断器的 %s 参数不符合工具声明: %w", action, err)
 	}
@@ -188,9 +188,6 @@ func (s *ChatLoopService) CompleteMissingPlannerAction(
 }
 
 func validatePlannerActionArguments(arguments, parameters map[string]any) error {
-	if !reflect.DeepEqual(tooling.FilterToolArguments(arguments, parameters), arguments) {
-		return fmt.Errorf("包含未声明的参数")
-	}
 	encoded, err := json.Marshal(parameters)
 	if err != nil {
 		return err

@@ -132,7 +132,7 @@ type ToolContext struct {
 	InternalTaskCallback   InternalTaskCallback
 	ReadForwardCallback    func(ctx context.Context, id string, index int) (any, error)
 	GroupInfoCallback      func(ctx context.Context) string
-	StickerDir             string
+	EmojiDir               string
 	Media                  *media.Manager // 会话外按 URL 下载缓存（偷表情）
 	Session                SessionContext
 	ThinkStartArrivalSeq   uint64

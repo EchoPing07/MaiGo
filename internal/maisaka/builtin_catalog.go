@@ -27,7 +27,7 @@ var GoToolMapping = map[BuiltinToolName]string{
 	ToolQueryMemory:        "query_memory → memorix Host Search（Bridge）；mode=episode 为话题/knowledge 替身；aggregate/纯 time 未迁移",
 	ToolQueryImageMemory:   "query_image_memory → memory.SearchStickerPage 关键词（无 A_Memorix 同图向量）",
 	ToolQueryPersonProfile: "query_person_profile → personinfo.GetProfile",
-	ToolSaveEmoji:          "save_emoji → 会话 hash/URL + media.Ensure + MAIBOT_STICKER_DIR + images 表（EMOJI）；可选 VLM 打标",
+	ToolSaveEmoji:          "save_emoji → 会话 hash/URL + media.Ensure + data/emoji + images 表（EMOJI）；可选 VLM 打标",
 	ToolViewForwardMessage: "view_forward_message → readForward",
 	ToolToolSearch:         "tool_search → deferred 工具关键词检索，发现后按模型轮次动态暴露",
 	ToolSubagent:           "subagent → 后台单次 LLM 骨架（planner→utils + model_list failover；无工具 ReAct）",

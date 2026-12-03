@@ -144,6 +144,7 @@ type RuntimeOptions struct {
 	WaitStarted      func(seconds *float64)
 	// ToolResultCondense 读取当前生效的工具结果整理开关与字符阈值，阈值 <=0 表示关闭
 	ToolResultCondense func() (enabled bool, threshold int)
+	LoadAllTools       func() bool
 	// OnlineBotAccountIDs 平台在线机器人账号，用于过滤自身消息
 	OnlineBotAccountIDs func(platform string) map[string]struct{}
 	// MentionDetector 提及检测
@@ -168,6 +169,7 @@ type RuntimeOptions struct {
 	FocusActive func() bool
 	// VisualPlannerEnabled 当前配置下 Planner 是否具备视觉能力，对应 resolve_enable_visual_planner
 	VisualPlannerEnabled func() bool
+	DesktopScreenAllowed func() bool
 	// ProactiveContextRestore 主动回合回填真实用户消息的端口，nil 表示不回填
 	ProactiveContextRestore func(ctx context.Context, limit int) ([]ContextMessage, error)
 	// FocusProactiveRegistrar 把主动任务登记到当前 Focus 共享组，返回 true 表示已由 Focus 接管
@@ -276,8 +278,10 @@ type Runtime struct {
 	turnQueueMu         sync.Mutex
 	pendingTurnTriggers []InternalTurnTrigger
 
-	proactiveTriggerMessage *ContextMessage
-	proactiveLogicalTurnID  string
+	proactiveTriggerMessage   *ContextMessage
+	desktopScreenObservations []ContextMessage
+	desktopScreenWakeQueued   bool
+	proactiveLogicalTurnID    string
 
 	subagentTasks *SubAgentTaskManager
 
@@ -432,6 +436,22 @@ func (r *Runtime) PlannerRequestSnapshot() *PlannerRequestSnapshot {
 	return provider.PlannerSnapshot()
 }
 
+func (r *Runtime) ReplyPlannerRequestSnapshot() *PlannerRequestSnapshot {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	loop := r.opts.ChatLoop
+	r.mu.Unlock()
+	provider, ok := loop.(interface {
+		ReplyPlannerSnapshot() *PlannerRequestSnapshot
+	})
+	if !ok {
+		return r.PlannerRequestSnapshot()
+	}
+	return provider.ReplyPlannerSnapshot()
+}
+
 // ClearPlannerRequestSnapshot 提交历史压缩后清空旧 Planner 前缀
 func (r *Runtime) ClearPlannerRequestSnapshot() {
 	if r == nil {
@@ -571,6 +591,60 @@ func (r *Runtime) History() []ContextMessage {
 	out := make([]ContextMessage, len(r.chatHistory))
 	copy(out, r.chatHistory)
 	return out
+}
+
+func (r *Runtime) QueueDesktopScreenObservation(text string, imageBase64 string) {
+	if r == nil {
+		return
+	}
+	now := time.Now()
+	observation := ContextMessage{
+		Role: RoleUser, Content: strings.TrimSpace(text), Source: "desktop_pet_screen",
+		Timestamp: now, SessionID: r.sessionID,
+		Metadata: map[string]any{"private_screen": true},
+	}
+	if imageBase64 != "" {
+		observation.Images = []ImageComponent{{MediaRef: "data:image/png;base64," + imageBase64, Format: "png", HasBinary: true}}
+	}
+	r.mu.Lock()
+	r.desktopScreenObservations = append(r.desktopScreenObservations, observation)
+	if len(r.desktopScreenObservations) > 2 {
+		r.desktopScreenObservations = append([]ContextMessage(nil), r.desktopScreenObservations[len(r.desktopScreenObservations)-2:]...)
+	}
+	queueWake := !r.desktopScreenWakeQueued
+	r.desktopScreenWakeQueued = true
+	r.mu.Unlock()
+	if queueWake {
+		r.QueueProactiveTurn(ContextMessage{
+			Role: RoleUser, Content: "桌面观察已更新。请判断是否需要使用可见画面信息。",
+			Source: "desktop_pet_screen", Timestamp: now, SessionID: r.sessionID,
+			Metadata: map[string]any{"private_screen": true},
+		}, "")
+	}
+}
+
+func (r *Runtime) DesktopScreenObservations() []ContextMessage {
+	if r == nil {
+		return nil
+	}
+	if r.FocusModeActive() || r.opts.DesktopScreenAllowed == nil || !r.opts.DesktopScreenAllowed() {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	observations := make([]ContextMessage, len(r.desktopScreenObservations))
+	copy(observations, r.desktopScreenObservations)
+	return observations
+}
+
+func (r *Runtime) ClearDesktopScreenObservations() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.desktopScreenObservations = nil
+	r.desktopScreenWakeQueued = false
+	r.mu.Unlock()
 }
 
 // BuildPlannerExtraInjections 调用宿主注册的一轮性 Planner 注入（启发式记忆、画像、图片记忆）

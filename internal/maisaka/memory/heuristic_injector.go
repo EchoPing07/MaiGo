@@ -57,6 +57,10 @@ type HeuristicMemorySearchService interface {
 	ResolveHitSources(ctx context.Context, hits []MemoryHit) map[string]string
 }
 
+type HeuristicRecentGroupMemorySearchService interface {
+	SearchRecentGroupMemory(ctx context.Context, messages []maisaka.ContextMessage, limit int) ([]MemoryHit, error)
+}
+
 // HeuristicMemoryInjector 根据当前聊天流印象自然拉起长期记忆
 type HeuristicMemoryInjector struct {
 	Service HeuristicMemorySearchService
@@ -115,15 +119,25 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 	if !i.CanTrigger(state, len(filtered), now) {
 		return ""
 	}
-	impression, err := i.Service.BuildChatImpression(ctx, filtered)
-	if err != nil || strings.TrimSpace(impression) == "" {
-		return ""
-	}
 	searchLimit := i.SearchLimit
 	if searchLimit <= 0 {
 		searchLimit = HeuristicSearchLimit
 	}
-	hits, err := i.Service.SearchRelatedMemory(ctx, impression, searchLimit)
+	var hits []MemoryHit
+	var err error
+	if i.CurrentSessionIsGroup {
+		recentSearch, ok := i.Service.(HeuristicRecentGroupMemorySearchService)
+		if !ok {
+			return ""
+		}
+		hits, err = recentSearch.SearchRecentGroupMemory(ctx, filtered, searchLimit)
+	} else {
+		impression, impressionErr := i.Service.BuildChatImpression(ctx, filtered)
+		if impressionErr != nil || strings.TrimSpace(impression) == "" {
+			return ""
+		}
+		hits, err = i.Service.SearchRelatedMemory(ctx, impression, searchLimit)
+	}
 	if err != nil || len(hits) == 0 {
 		return ""
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	memruntime "MaiGo/internal/A_memorix/core/runtime"
+
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/llm_models"
 	"MaiGo/internal/person_info"
@@ -53,7 +55,7 @@ func (a *Agent) HandleSentPersonFact(ctx context.Context, botMsg *onebot.Convers
 	if a == nil || botMsg == nil || a.memory == nil {
 		return nil
 	}
-	if !a.personFactWritebackEnabled() {
+	if !a.personFactWritebackEnabled() || memruntime.GetRuntimeKernel() == nil {
 		return nil
 	}
 	ex := personinfo.DefaultRegistry().FactExtractorFromRegistry()

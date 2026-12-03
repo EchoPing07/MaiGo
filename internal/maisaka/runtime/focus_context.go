@@ -12,10 +12,10 @@ import (
 	"MaiGo/internal/maisaka/focus"
 	"MaiGo/internal/prompt"
 
+	"MaiGo/internal/platform_io"
 	"github.com/bytedance/sonic"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
-	"MaiGo/internal/platform_io"
 )
 
 const kindFocusContext = "focus"

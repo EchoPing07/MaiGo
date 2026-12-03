@@ -313,12 +313,12 @@ func (a *Agent) doSendImageURL(ctx context.Context, groupID int64, imageURL stri
 		MessageID:         msgID,
 		ExternalMessageID: out.ExternalMessageID,
 		TargetID:          groupID,
-		UserID:           a.SelfID(),
-		Nickname:         a.botName(),
-		MessageParts:     []onebot.MessagePart{{Kind: "image", Index: 0}},
-		Images:           []onebot.ImageInfo{{URL: imageURL}},
-		Time:             time.Now(),
-		ArrivalSeq:       arrivalSeq,
+		UserID:            a.SelfID(),
+		Nickname:          a.botName(),
+		MessageParts:      []onebot.MessagePart{{Kind: "image", Index: 0}},
+		Images:            []onebot.ImageInfo{{URL: imageURL}},
+		Time:              time.Now(),
+		ArrivalSeq:        arrivalSeq,
 	})
 	// 对齐 Python reply attach_pic：已发送图片作为独立 guided_reply 条目进入历史并调度识图
 	if session := a.sessions.get(memory.ConversationKindGroup, groupID); session != nil {

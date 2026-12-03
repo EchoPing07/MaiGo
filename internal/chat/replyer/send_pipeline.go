@@ -28,7 +28,7 @@ type OutboundMessage struct {
 	Mentions []int64
 	ReplyTo  int64
 	// ReplyAnchor 被动回复锚点，独立于显示引用，供平台适配器占用被动额度
-	ReplyAnchor int64
+	ReplyAnchor       int64
 	Typing            bool
 	Storage           bool
 	ShowLog           bool

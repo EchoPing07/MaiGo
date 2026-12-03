@@ -36,7 +36,7 @@ type SaveEmojiOutput struct {
 	Duplicate   bool     `json:"duplicate,omitempty"`
 }
 
-// NewSaveEmojiTool Maisaka 偷表情：消息图片/表情或 URL → MAIBOT_STICKER_DIR + images 表（EMOJI）
+// NewSaveEmojiTool Maisaka 偷表情：消息图片/表情或 URL → data/emoji + images 表（EMOJI）
 func NewSaveEmojiTool() (tool.InvokableTool, error) {
 	return utils.InferTool(
 		"save_emoji",

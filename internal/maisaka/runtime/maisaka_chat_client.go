@@ -121,6 +121,9 @@ func (c *maisakaChatClient) Chat(ctx context.Context, request maisaka.ChatReques
 
 // savePlannerPreview 落盘 Planner 发给模型的内容，沿用推理记录的图片保留设置。
 func (c *maisakaChatClient) savePlannerPreview(ctx context.Context, sessionID string, messages []*schema.AgenticMessage, reply *schema.AgenticMessage, elapsed time.Duration) {
+	if llm.RequestSnapshotsSuppressed(ctx) {
+		return
+	}
 	requestItems, err := modelclient.ContextItemsFromMessages(messages)
 	if err != nil {
 		zap.L().Warn("生成 Planner 请求预览失败", zap.Error(err))

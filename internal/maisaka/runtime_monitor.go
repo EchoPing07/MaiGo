@@ -306,7 +306,23 @@ func (r *Runtime) consumeProactiveTriggerMessage() *ContextMessage {
 	defer r.mu.Unlock()
 	message := r.proactiveTriggerMessage
 	r.proactiveTriggerMessage = nil
+	if message != nil && message.Source == "desktop_pet_screen" {
+		r.desktopScreenWakeQueued = false
+	}
 	return message
+}
+
+func (r *Runtime) discardDesktopScreenTrigger() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.proactiveTriggerMessage != nil && r.proactiveTriggerMessage.Source == "desktop_pet_screen" {
+		r.proactiveTriggerMessage = nil
+		r.proactiveLogicalTurnID = ""
+		r.desktopScreenWakeQueued = false
+	}
+	r.mu.Unlock()
 }
 
 // ConsumeProactiveTriggerMessage 导出给工具层使用

@@ -253,9 +253,10 @@ func (r *FocusToolRouter) Definitions() []map[string]any {
 	}
 	sort.Strings(names)
 	definitions := make([]map[string]any, 0, len(names))
+	loadAll := r.group.opts.LoadAllTools != nil && r.group.opts.LoadAllTools()
 	for _, name := range names {
 		route := r.routes[name]
-		if r.IsDefaultVisible(route.Spec) {
+		if loadAll || r.IsDefaultVisible(route.Spec) {
 			definitions = append(definitions, route.Spec.ToLLMDefinition())
 		}
 	}
@@ -265,6 +266,9 @@ func (r *FocusToolRouter) Definitions() []map[string]any {
 // DeferredNotice 未默认暴露工具的可发现提示
 func (r *FocusToolRouter) DeferredNotice() string {
 	if r == nil || r.group == nil {
+		return ""
+	}
+	if r.group.opts.LoadAllTools != nil && r.group.opts.LoadAllTools() {
 		return ""
 	}
 	sessionIDs := map[string]struct{}{}

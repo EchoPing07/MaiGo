@@ -320,10 +320,10 @@ func (p *pluginStatisticsPort) onlineTimeTrend(ctx context.Context, args map[str
 }
 
 // dialect 返回插件统计端口使用的时间函数方言。
-	// 产品库已统一 SQLite；非 sqlite 驱动名也按 sqlite 处理，避免误走 PG 方言 SQL。
-	func (p *pluginStatisticsPort) dialect() string {
-		return "sqlite"
-	}
+// 产品库已统一 SQLite；非 sqlite 驱动名也按 sqlite 处理，避免误走 PG 方言 SQL。
+func (p *pluginStatisticsPort) dialect() string {
+	return "sqlite"
+}
 
 func (p *pluginStatisticsPort) start(days int) any {
 	return pluginStatisticsStart(p.dialect(), days)

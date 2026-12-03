@@ -9,8 +9,8 @@ import (
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/platform_io/drivers/onebot"
 
-	"go.uber.org/zap"
 	"MaiGo/internal/platform_io"
+	"go.uber.org/zap"
 )
 
 func (a *Agent) ensureChatSession(ctx context.Context, msg *onebot.ConversationMessage) string {

@@ -14,8 +14,8 @@ import (
 type MessageTurnScheduler struct {
 	runtime RuntimeView
 
-	mu    sync.Mutex
-	group groupRoundState
+	mu                      sync.Mutex
+	group                   groupRoundState
 	lastBatch               []string
 	acceptedWaitStartedAt   *time.Time
 	silenceTriggered        bool
@@ -41,6 +41,8 @@ func (s *MessageTurnScheduler) SetClock(now func() time.Time) {
 }
 
 func (s *MessageTurnScheduler) AllowsTimedWakeup() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.group.allowsTimedWakeup()
 }
 
@@ -65,6 +67,28 @@ func (s *MessageTurnScheduler) RoundDebt() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.group.roundDebt
+}
+
+func (s *MessageTurnScheduler) MonitorStatus(frequency float64) map[string]any {
+	lastReceived := s.runtime.LastMessageReceivedAt()
+	maxRounds := s.runtime.MaxInternalRounds()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	silence := "unscheduled"
+	if !s.silenceHandledAt.IsZero() && s.silenceHandledAt.Equal(lastReceived) {
+		silence = "sampled"
+	} else if s.silenceCancel != nil {
+		silence = "scheduled"
+	}
+	status := map[string]any{
+		"view_probability": groupViewProbability(frequency), "completed_rounds": nil,
+		"round_limit": nil, "round_debt": s.group.roundDebt, "silence": silence,
+	}
+	if s.group.logicalTurnID != "" {
+		status["completed_rounds"] = s.group.completedRounds
+		status["round_limit"] = maxRounds
+	}
+	return status
 }
 func (s *MessageTurnScheduler) ScheduleMessageTurn() {
 	runtime := s.runtime
@@ -174,7 +198,7 @@ func (s *MessageTurnScheduler) evaluateScene(pendingCount int, frequency float64
 	}
 	return TurnGateResult{
 		Decision: decision,
-		Detail: fmt.Sprintf("概率查看 外部频率=%.3f 放行概率=%.3f 判定=%s", frequency, probability, label),
+		Detail:   fmt.Sprintf("概率查看 外部频率=%.3f 放行概率=%.3f 判定=%s", frequency, probability, label),
 	}
 }
 
@@ -326,6 +350,13 @@ func (s *MessageTurnScheduler) armSilenceCheck() {
 }
 
 func (s *MessageTurnScheduler) checkSilence(ctx context.Context, generation uint64, receivedAt time.Time, interval float64) {
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if generation == s.silenceGeneration {
+			s.silenceCancel = nil
+		}
+	}()
 	deadline := receivedAt.Add(time.Duration(interval * float64(time.Second)))
 	for {
 		delay := deadline.Sub(s.currentTime())
@@ -396,14 +427,13 @@ func (s *MessageTurnScheduler) currentTime() time.Time {
 }
 
 func sampleView(frequency float64) (float64, bool) {
-	probability := frequency
-	if probability > 1 {
-		probability = 1
-	}
-	if probability < 0 {
-		probability = 0
-	}
+	probability := groupViewProbability(frequency)
 	return probability, rand.Float64() < probability
+}
+
+func groupViewProbability(frequency float64) float64 {
+	frequency = clampViewFrequency(frequency)
+	return frequency * frequency
 }
 
 func filterExternalMessages(runtime RuntimeView, messages []PendingMessage) []PendingMessage {

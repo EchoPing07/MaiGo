@@ -149,7 +149,7 @@ func (a *Agent) buildConversationToolContext(ctx context.Context, kind string, t
 		TargetID:                targetID,
 		MemoryMgr:               a.memory.WithContext(ctx),
 		Session:                 session,
-		StickerDir:              config.Boot().StickerDir,
+		EmojiDir:                config.Boot().EmojiDir,
 		Media:                   a.currentMedia(),
 		SnapshotLogID:           session.LatestLogID(),
 		RunID:                   newRunID(),

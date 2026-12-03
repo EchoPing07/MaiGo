@@ -1,4 +1,4 @@
-﻿// Package chat 提供 WebUI 的本地聊天路由（/api/chat 系列）。
+// Package chat 提供 WebUI 的本地聊天路由（/api/chat 系列）。
 //
 // 对齐 MaiBot src/webui/routers/chat/。
 package chat
@@ -10,8 +10,8 @@ import (
 	auth "MaiGo/internal/webui/middleware"
 
 	memory "MaiGo/internal/common/database"
-	maisaruntime "MaiGo/internal/maisaka/runtime"
 	"MaiGo/internal/core/internal_chat"
+	maisaruntime "MaiGo/internal/maisaka/runtime"
 	"MaiGo/internal/platform_io"
 )
 

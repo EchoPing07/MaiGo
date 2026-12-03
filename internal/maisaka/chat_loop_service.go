@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"MaiGo/internal/common/media"
+	"MaiGo/internal/llm_models"
 
 	"go.uber.org/zap"
 )
@@ -135,8 +136,9 @@ type ChatLoopService struct {
 	// InterruptFlag 当前 planner 请求使用的中断标记
 	InterruptFlag <-chan struct{}
 	// Snapshot 最近一次 Planner 请求快照；通过 PlannerSnapshot 读取，避免调用方直接改共享切片
-	Snapshot   *PlannerRequestSnapshot
-	snapshotMu sync.Mutex
+	Snapshot             *PlannerRequestSnapshot
+	privateReplySnapshot *PlannerRequestSnapshot
+	snapshotMu           sync.Mutex
 	// PassiveReplyerOverride 单轮内固定的被动回复实验模式
 	PassiveReplyerOverride *bool
 	// FocusMode 使用 Focus 共享组提示词模板
@@ -987,14 +989,41 @@ func (s *ChatLoopService) SetInterruptFlag(flag <-chan struct{}) {
 
 // ChatLoopStep 执行一轮 Maisaka 规划器请求
 func (s *ChatLoopService) ChatLoopStep(ctx context.Context, chatHistory []ContextMessage, requestKind string, maxContextSize int, tools []ToolSpec, systemPrompt, finalUserMessage string, injected, tail []string, deferredToolsReminder ...string) (ChatResponse, error) {
-	selected, reason := s.SelectLLMContextMessages(chatHistory, requestKind, maxContextSize)
+	s.snapshotMu.Lock()
+	s.privateReplySnapshot = nil
+	s.snapshotMu.Unlock()
+	privateScreens := make([]ContextMessage, 0, 2)
+	ordinaryHistory := make([]ContextMessage, 0, len(chatHistory))
+	for _, message := range chatHistory {
+		if message.MetadataBool("private_screen") {
+			privateScreens = append(privateScreens, message)
+			continue
+		}
+		ordinaryHistory = append(ordinaryHistory, message)
+	}
+	selected, reason := s.SelectLLMContextMessages(ordinaryHistory, requestKind, maxContextSize)
 	s.IncludeDayBoundaryTimeMessages = requestKind == "planner"
 	enableVisual := s.EnableVisualMessage && ResolveEnableVisualMessage(requestKind)
+	privateScreenRequest := requestKind == "planner" && len(privateScreens) > 0
+	if privateScreenRequest {
+		ctx = llm.SuppressRequestSnapshots(ctx)
+	}
 	items, historyItemCount := s.buildRequestMessages(selected, enableVisual, systemPrompt, injected, tail, finalUserMessage, strings.Join(deferredToolsReminder, "\n"))
 	if enableVisual && s.LimitImages != nil {
 		items = s.LimitImages(items, s.MaxImageNum)
 	}
 	items, tools = emitPlannerBeforeRequest(ctx, s.SessionID, items, tools, len(selected), reason)
+	var privateReplyItems []ContextItem
+	if privateScreenRequest {
+		privateReplyItems = cloneContextItems(items)
+		for _, observation := range privateScreens {
+			items = append(items, BuildContextItemsFromHistoryEntry(observation, enableVisual)...)
+		}
+		if enableVisual && s.LimitImages != nil {
+			items = s.LimitImages(items, s.MaxImageNum)
+		}
+		s.ClearPlannerSnapshot()
+	}
 	// 选中 0 条历史却仍发起请求时，模型只能看到工具提示与时间，会误判「没有聊天内容」
 	if len(selected) == 0 {
 		zap.L().Warn("Planner 请求缺少聊天历史",
@@ -1022,7 +1051,7 @@ func (s *ChatLoopService) ChatLoopStep(ctx context.Context, chatHistory []Contex
 	if err != nil {
 		return ChatResponse{}, err
 	}
-	if requestKind == "planner" {
+	if requestKind == "planner" && !privateScreenRequest {
 		requestClient := response.RequestClient
 		if requestClient == nil {
 			requestClient = client
@@ -1046,6 +1075,23 @@ func (s *ChatLoopService) ChatLoopStep(ctx context.Context, chatHistory []Contex
 			MaxImageSide:   request.MaxImageSide,
 			CoveredHistory: cloneContextMessages(selected),
 		}, response.Usage.PromptTokens)
+	} else if privateScreenRequest {
+		requestClient := response.RequestClient
+		if requestClient == nil {
+			requestClient = client
+		}
+		for i := range privateReplyItems {
+			privateReplyItems[i].Images = referenceContextImages(s.ContextImageDir, privateReplyItems[i].Images)
+			privateReplyItems[i].Emojis = referenceContextImages(s.ContextImageDir, privateReplyItems[i].Emojis)
+		}
+		s.snapshotMu.Lock()
+		s.privateReplySnapshot = &PlannerRequestSnapshot{
+			RequestKind: requestKind, ModelTask: request.ModelTaskName, SystemPrompt: systemPrompt,
+			Items: privateReplyItems, Tools: cloneToolSpecs(tools), ToolNames: toolNames(tools),
+			SessionID: s.SessionID, IsGroup: s.IsGroupChat, Client: requestClient, Stream: request.Stream,
+			MaxImageSide: request.MaxImageSide, CoveredHistory: cloneContextMessages(selected),
+		}
+		s.snapshotMu.Unlock()
 	}
 	response.SelectedHistoryCount = len(selected)
 	response.ToolCount = len(tools)
@@ -1076,6 +1122,15 @@ func (s *ChatLoopService) ChatLoopStep(ctx context.Context, chatHistory []Contex
 func (s *ChatLoopService) PlannerSnapshot() *PlannerRequestSnapshot {
 	snapshot, _ := s.plannerState()
 	return snapshot
+}
+
+func (s *ChatLoopService) ReplyPlannerSnapshot() *PlannerRequestSnapshot {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	if s.privateReplySnapshot != nil {
+		return s.privateReplySnapshot
+	}
+	return s.Snapshot
 }
 
 func (s *ChatLoopService) LastPlannerPromptTokens() int {

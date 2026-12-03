@@ -20,6 +20,7 @@ func mountChatRoutes(cr chi.Router, d Deps) {
 	cr.Get("/resolve-target", d.handleChatResolveTarget)
 	cr.Post("/resolve-targets", d.handleChatResolveTargets)
 	cr.Get("/sessions/{session_id}", d.handleChatSessionDetail)
+	cr.Get("/sessions/{session_id}/scheduling", d.handleChatSchedulingStatus)
 	cr.Delete("/sessions/{session_id}", d.handleChatDeleteSession)
 	cr.Put("/sessions/{session_id}/talk-frequency", d.handleChatUpdateTalkFrequency)
 	cr.Delete("/sessions/{session_id}/talk-frequency", d.handleChatDeleteTalkFrequency)

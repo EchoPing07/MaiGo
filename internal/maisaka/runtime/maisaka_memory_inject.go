@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -19,6 +20,7 @@ import (
 	"MaiGo/internal/maisaka"
 	maisakamemory "MaiGo/internal/maisaka/memory"
 	"MaiGo/internal/prompt"
+	"MaiGo/internal/services"
 
 	"github.com/bytedance/sonic"
 	"github.com/cloudwego/eino/components/model"
@@ -225,6 +227,70 @@ func (s *agentHeuristicMemoryService) SearchRelatedMemory(ctx context.Context, i
 			Hash:     hit.Hash,
 			Metadata: hit.Metadata,
 			Score:    hit.Score,
+		})
+	}
+	return hits, nil
+}
+
+func (s *agentHeuristicMemoryService) SearchRecentGroupMemory(ctx context.Context, messages []maisaka.ContextMessage, limit int) ([]maisakamemory.MemoryHit, error) {
+	instance := s.agent.instanceConfig()
+	if instance == nil {
+		return nil, fmt.Errorf("实例配置未就绪")
+	}
+	windowSize := firstPositiveInt(instance.Bot.AMemorix.Integration.HeuristicMemoryRecallWindowSize, defaultHeuristicWindowSize)
+	if len(messages) < windowSize || s.session == nil || s.session.kind != memory.ConversationKindGroup {
+		return nil, nil
+	}
+	chatID := sessionIDForSession(s.session)
+	if strings.TrimSpace(chatID) == "" {
+		return nil, fmt.Errorf("群聊记忆召回缺少真实会话 ID")
+	}
+	groupID := strconv.FormatInt(s.session.targetID, 10)
+	sharedChatIDs := []string{}
+	if instance.Bot.AMemorix.Integration.HeuristicMemoryCrossChatEnabled {
+		scope, _, err := services.ResolveSharingScope(chatID, "memory")
+		if err != nil {
+			return nil, err
+		}
+		sharedChatIDs = make([]string, 0, len(scope))
+		for sessionID := range scope {
+			sharedChatIDs = append(sharedChatIDs, sessionID)
+		}
+		sort.Strings(sharedChatIDs)
+	}
+	if limit <= 0 {
+		limit = firstPositiveInt(instance.Bot.AMemorix.Integration.HeuristicMemoryRecallLimit, defaultHeuristicLimit)
+	}
+	requestLimit := min(20, limit*4)
+	recent := messages[len(messages)-windowSize:]
+	query := heuristicMessageWindow(recent)
+	if query == "no text messages available" {
+		return nil, nil
+	}
+	result, err := memorix.DefaultRegistry().Host().Search(ctx, memorix.SearchRequest{
+		Query:            query,
+		Limit:            requestLimit,
+		Mode:             "search",
+		ChatID:           chatID,
+		GroupID:          groupID,
+		RespectFilter:    true,
+		SharedChatIDs:    sharedChatIDs,
+		UseExplicitScope: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !result.Success || result.Filtered {
+		return nil, nil
+	}
+	hits := make([]maisakamemory.MemoryHit, 0, len(result.Hits))
+	for _, hit := range result.Hits {
+		if strings.TrimSpace(hit.Content) == "" {
+			continue
+		}
+		hits = append(hits, maisakamemory.MemoryHit{
+			Content: hit.Content, Type: hit.HitType, Title: hit.Title, Source: hit.Source,
+			Hash: hit.Hash, Metadata: hit.Metadata, Score: hit.Score,
 		})
 	}
 	return hits, nil

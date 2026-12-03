@@ -1,8 +1,8 @@
 package chat
 
 import (
-	"encoding/json"
 	imagesystem "MaiGo/internal/chat/image_system"
+	"encoding/json"
 	"net/http"
 	"path/filepath"
 	"strings"
