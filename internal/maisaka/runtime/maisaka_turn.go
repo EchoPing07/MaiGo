@@ -715,6 +715,7 @@ func sessionExtraMetadata(extra map[string]any) map[string]any {
 	for _, key := range []string{
 		"source_kind", "visible_body", "message_id", "sender_name", "sender_cardname", "nickname",
 		"platform", "is_mentioned", "is_notify", "bot_platform_nickname",
+		"external_user_id", "at_user_ids", "quote_sender_id",
 		"quote_ids", "reply_to", "quote_sender", "quote_content",
 		"quote_sender_cardname", "quote_sender_nickname",
 	} {
@@ -1101,12 +1102,21 @@ func (a *Agent) routeFocusMessage(ctx context.Context, kind string, targetID int
 			messageID = strconv.FormatInt(user.MessageID, 10)
 		}
 		received := user.ReceivedAt
+		metadata := make(map[string]any)
+		if user.Msg != nil {
+			for key, value := range sessionExtraMetadata(user.Msg.Extra) {
+				metadata[key] = value
+			}
+		}
+		metadata["is_at"] = user.Mentioned
+		metadata["sender_name"] = user.Nickname
+		metadata["sender_id"] = strconv.FormatInt(user.SenderID, 10)
 		register(maisaka.ContextMessage{
 			Role: maisaka.RoleUser, Content: firstNonEmptyString(user.Text, user.Content),
 			Source: maisaka.SourceUser, Timestamp: user.At, ReceivedAt: &received,
 			CountInContext: true, IsCommand: user.IsCommand, MessageID: messageID, SessionID: runtime.SessionID(),
 			UserID: strconv.FormatInt(user.SenderID, 10), Platform: a.conversationPlatform(kind, targetID),
-			Metadata: map[string]any{"is_at": user.Mentioned, "sender_name": user.Nickname, "sender_id": strconv.FormatInt(user.SenderID, 10)},
+			Metadata: metadata,
 		})
 	}
 	a.markMaisakaTurnVisible(ctx, session, pending, nil)

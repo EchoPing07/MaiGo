@@ -3,12 +3,16 @@ package runtime
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"MaiGo/internal/common/database"
+	"MaiGo/internal/llm_models"
 	"MaiGo/internal/person_info"
 	"MaiGo/internal/platform_io/drivers/onebot"
+	botservices "MaiGo/internal/services"
 
 	"MaiGo/internal/platform_io"
 	"go.uber.org/zap"
@@ -67,24 +71,35 @@ func (a *Agent) HandleSentPersonFact(ctx context.Context, botMsg *onebot.Convers
 }
 
 func (a *Agent) runPersonFactWriteback(ctx context.Context, botMsg *onebot.ConversationMessage, replyText string, ex *personinfo.FactExtractor) error {
-	target, evidence, sessionID, platform, userID, groupID := a.resolvePersonFactTarget(ctx, botMsg)
-	if target == nil || !target.IsKnown || len(evidence) == 0 {
+	sessionID := strings.TrimSpace(botMsg.SessionID)
+	if sessionID == "" {
+		sessionID = a.resolveMaiBotSessionID(ctx, botMsg.ConversationKind, botMsg.TargetID)
+	}
+	if sessionID == "" {
 		return nil
 	}
-	evidenceText := formatPersonFactEvidence(evidence)
-	facts, err := ex.ExtractFactsFromReply(ctx, targetDisplayName(target), replyText, evidenceText)
+	target, evidence, err := a.collectPersonFactEvidence(ctx, botMsg, sessionID)
+	if err != nil || target == nil || len(evidence.TargetMessages) == 0 {
+		return err
+	}
+	personName := firstNonEmptyString(target.Profile.PersonName, target.Profile.Nickname, target.PersonID)
+	ctx = llm.WithModelUsageMetadata(ctx, string(llm.TaskUtils), "A_Memorix.person_fact_writeback", sessionID)
+	facts, err := ex.ExtractFactsFromReply(ctx, personName, replyText, formatPersonFactEvidence(evidence))
 	if err != nil || len(facts) == 0 {
 		return err
 	}
 
-	evidenceIDs := make([]string, 0, len(evidence))
-	for _, log := range evidence {
-		if log.MessageID != 0 {
-			evidenceIDs = append(evidenceIDs, strconv.FormatInt(log.MessageID, 10))
+	evidenceIDs := make([]string, 0, len(evidence.TargetMessages))
+	for _, log := range evidence.TargetMessages {
+		if id := personFactMessageID(log); id != "" {
+			evidenceIDs = append(evidenceIDs, id)
 		}
 	}
 
-	personName := targetDisplayName(target)
+	groupID := ""
+	if botMsg.ConversationKind == memory.ConversationKindGroup {
+		groupID = firstNonEmptyString(botMsg.ExternalTargetID, strconv.FormatInt(botMsg.TargetID, 10))
+	}
 	writebackErrs := make([]error, 0, len(facts))
 	for _, fact := range facts {
 		if strings.TrimSpace(fact.Fact) == "" {
@@ -95,8 +110,8 @@ func (a *Agent) runPersonFactWriteback(ctx context.Context, botMsg *onebot.Conve
 			MemoryContent:      fact.Fact,
 			ChatID:             sessionID,
 			PersonID:           target.PersonID,
-			Platform:           platform,
-			UserID:             userID,
+			Platform:           target.Platform,
+			UserID:             target.UserID,
 			GroupID:            groupID,
 			EvidenceSource:     "user_supported",
 			EvidenceMessageIDs: evidenceIDs,
@@ -117,138 +132,180 @@ func (a *Agent) runPersonFactWriteback(ctx context.Context, botMsg *onebot.Conve
 
 type personFactTarget struct {
 	PersonID string
-	IsKnown  bool
+	UserID   string
+	Platform string
 	Profile  *personinfo.Profile
 }
 
-func targetDisplayName(t *personFactTarget) string {
-	if t == nil || t.Profile == nil {
-		return ""
-	}
-	name := strings.TrimSpace(t.Profile.PersonName)
-	if name == "" {
-		name = strings.TrimSpace(t.Profile.Nickname)
-	}
-	return name
+type personFactEvidence struct {
+	TargetMessages  []memory.MessageLog
+	ContextMessages []memory.MessageLog
 }
 
-func (a *Agent) resolvePersonFactTarget(ctx context.Context, botMsg *onebot.ConversationMessage) (*personFactTarget, []memory.MessageLog, string, string, string, string) {
-	if botMsg == nil {
-		return nil, nil, "", "", "", ""
-	}
+func (a *Agent) collectPersonFactEvidence(ctx context.Context, botMsg *onebot.ConversationMessage, sessionID string) (*personFactTarget, personFactEvidence, error) {
+	var evidence personFactEvidence
 	reg := personinfo.DefaultRegistry()
-	platform := a.conversationPlatform(botMsg.ConversationKind, botMsg.TargetID)
-	if strings.TrimSpace(platform) == "" {
-		platform = platformio.PlatformQQ
+	platform := firstNonEmptyString(botMsg.Platform, a.conversationPlatform(botMsg.ConversationKind, botMsg.TargetID), platformio.PlatformQQ)
+	targetFor := func(platform, userID string) *personFactTarget {
+		if userID == "" || reg.IsBotSelf(platform, userID) {
+			return nil
+		}
+		personID := reg.ResolvePersonID(ctx, platform, userID, "", true)
+		if personID == "" {
+			return nil
+		}
+		profile, err := reg.GetProfile(ctx, personID)
+		if err != nil || profile == nil {
+			return nil
+		}
+		return &personFactTarget{PersonID: personID, UserID: userID, Platform: platform, Profile: profile}
 	}
-	sessionID := a.resolveMaiBotSessionID(ctx, botMsg.ConversationKind, botMsg.TargetID)
-	groupID := ""
-	userID := ""
-	if botMsg.ConversationKind == memory.ConversationKindGroup {
-		groupID = strconv.FormatInt(botMsg.TargetID, 10)
-	} else if botMsg.ConversationKind == memory.ConversationKindPrivate {
-		userID = strconv.FormatInt(botMsg.TargetID, 10)
-		pid := personinfo.PersonID(platform, userID)
-		if userID != "" && userID != strconv.FormatInt(a.SelfID(), 10) && reg.IsKnown(ctx, pid) {
-			prof, _ := reg.GetProfile(ctx, pid)
-			return &personFactTarget{PersonID: pid, IsKnown: true, Profile: prof}, collectTargetEvidence(ctx, a, botMsg, pid), sessionID, platform, userID, groupID
+	targetFromLog := func(log memory.MessageLog) *personFactTarget {
+		if log.UserID == a.SelfID() {
+			return nil
+		}
+		return targetFor(firstNonEmptyString(log.Platform, platform), personFactUserID(log))
+	}
+
+	messages := botservices.NewMessageService(a.memory.GetDB(), a.SelfID(), "")
+	var target *personFactTarget
+	if botMsg.ConversationKind == memory.ConversationKindPrivate {
+		userID := botMsg.ExternalTargetID
+		if userID == "" {
+			record, err := a.chatSessions.GetExistingBySessionID(ctx, sessionID)
+			if err != nil {
+				return nil, evidence, err
+			}
+			if record != nil {
+				userID = record.TargetID()
+			}
+		}
+		target = targetFor(platform, firstNonEmptyString(userID, strconv.FormatInt(botMsg.TargetID, 10)))
+		if target == nil {
+			return nil, evidence, nil
 		}
 	}
 
-	if botMsg.Reply != nil && botMsg.Reply.MessageID != 0 {
-		if log, err := a.memory.WithContext(ctx).GetMessageLogByScope(botMsg.ConversationKind, botMsg.TargetID, botMsg.Reply.MessageID); err == nil && log != nil {
-			if t := targetFromMessageLog(ctx, reg, log, platform); t != nil {
-				return t, []memory.MessageLog{*log}, sessionID, platform, strconv.FormatInt(log.UserID, 10), groupID
+	before := botMsg.Time
+	if before.IsZero() {
+		before = time.Now()
+	}
+	if botMsg.Reply != nil {
+		replyID := botMsg.Reply.ExternalMessageID
+		if replyID == "" && botMsg.Reply.MessageID != 0 {
+			replyID = strconv.FormatInt(botMsg.Reply.MessageID, 10)
+		}
+		if replyID != "" {
+			log, err := messages.GetMessageByID(ctx, replyID, sessionID)
+			if err != nil {
+				return nil, evidence, err
+			}
+			if log != nil && log.Timestamp.Before(before) {
+				replyTarget := targetFromLog(*log)
+				if target == nil {
+					target = replyTarget
+				}
+				if replyTarget != nil && target.PersonID == replyTarget.PersonID && personFactMessageText(*log) != "" {
+					evidence.TargetMessages = []memory.MessageLog{*log}
+					evidence.ContextMessages, err = messages.GetMessagesBeforeTimeInChat(ctx, sessionID, before, 8, false)
+					return target, evidence, err
+				}
 			}
 		}
 	}
 
-	logs, err := a.memory.GetRecentMessagesScope(ctx, botMsg.ConversationKind, botMsg.TargetID, botMsg.MessageID, 8, 0)
+	candidates, err := messages.GetMessagesBeforeTimeInChat(ctx, sessionID, before, 6, true)
 	if err != nil {
-		return nil, nil, sessionID, platform, userID, groupID
+		return nil, evidence, err
 	}
-	var target *personFactTarget
-	var evidence []memory.MessageLog
-	for i := len(logs) - 1; i >= 0; i-- {
-		log := logs[i]
-		if log.UserID == a.SelfID() {
+	for i := len(candidates) - 1; i >= 0 && target == nil; i-- {
+		target = targetFromLog(candidates[i])
+	}
+	if target == nil {
+		return nil, evidence, nil
+	}
+	evidence.ContextMessages = candidates
+	seen := make(map[string]struct{}, 3)
+	for i := len(candidates) - 1; i >= 0 && len(evidence.TargetMessages) < 3; i-- {
+		log := candidates[i]
+		text := personFactMessageText(log)
+		logPlatform, logUserID := firstNonEmptyString(log.Platform, platform), personFactUserID(log)
+		if text == "" || logUserID == "" || reg.IsBotSelf(logPlatform, logUserID) ||
+			reg.ResolvePersonID(ctx, logPlatform, logUserID, "", false) != target.PersonID {
 			continue
 		}
-		if t := targetFromMessageLog(ctx, reg, &log, platform); t != nil {
-			target = t
-			evidence = collectTargetEvidence(ctx, a, botMsg, t.PersonID)
-			userID = strconv.FormatInt(log.UserID, 10)
-			break
+		key := firstNonEmptyString(personFactMessageID(log), logPlatform+":"+logUserID+":"+text)
+		if _, duplicate := seen[key]; duplicate {
+			continue
 		}
+		seen[key] = struct{}{}
+		evidence.TargetMessages = append(evidence.TargetMessages, log)
 	}
-	return target, evidence, sessionID, platform, userID, groupID
+	slices.Reverse(evidence.TargetMessages)
+	return target, evidence, nil
 }
 
-func targetFromMessageLog(ctx context.Context, reg *personinfo.Registry, log *memory.MessageLog, platform string) *personFactTarget {
-	if log == nil || log.UserID == 0 {
-		return nil
+func personFactUserID(log memory.MessageLog) string {
+	if id := strings.TrimSpace(log.ExternalUserID); id != "" {
+		return id
 	}
-	pid := personinfo.PersonID(platform, strconv.FormatInt(log.UserID, 10))
-	if !reg.IsKnown(ctx, pid) {
-		return nil
+	if log.UserID == 0 {
+		return ""
 	}
-	prof, err := reg.GetProfile(ctx, pid)
-	if err != nil {
-		return nil
-	}
-	return &personFactTarget{PersonID: pid, IsKnown: true, Profile: prof}
+	return strconv.FormatInt(log.UserID, 10)
 }
 
-func collectTargetEvidence(ctx context.Context, a *Agent, botMsg *onebot.ConversationMessage, personID string) []memory.MessageLog {
-	logs, err := a.memory.GetRecentMessagesScope(ctx, botMsg.ConversationKind, botMsg.TargetID, botMsg.MessageID, 8, 0)
-	if err != nil {
-		return nil
+func personFactMessageID(log memory.MessageLog) string {
+	if id := strings.TrimSpace(log.ExternalMessageID); id != "" {
+		return id
 	}
-	platform := a.conversationPlatform(botMsg.ConversationKind, botMsg.TargetID)
-	if strings.TrimSpace(platform) == "" {
-		platform = platformio.PlatformQQ
+	if log.MessageID == 0 {
+		return ""
 	}
-	out := make([]memory.MessageLog, 0, 3)
-	for i := len(logs) - 1; i >= 0 && len(out) < 3; i-- {
-		log := logs[i]
-		if log.UserID == a.SelfID() {
-			continue
-		}
-		if personinfo.PersonID(platform, strconv.FormatInt(log.UserID, 10)) != personID {
-			continue
-		}
-		text := strings.TrimSpace(log.ProcessedPlainText)
-		if text == "" {
-			text = strings.TrimSpace(log.ProcessedPlainText)
-		}
-		if text == "" {
-			continue
-		}
-		out = append(out, log)
-	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	return out
+	return strconv.FormatInt(log.MessageID, 10)
 }
 
-func formatPersonFactEvidence(logs []memory.MessageLog) string {
-	var b strings.Builder
-	for _, log := range logs {
-		text := strings.TrimSpace(log.ProcessedPlainText)
-		if text == "" {
-			text = strings.TrimSpace(log.ProcessedPlainText)
+func personFactMessageText(log memory.MessageLog) string {
+	text := strings.TrimSpace(log.ProcessedPlainText)
+	if text == memory.RecalledMessageProcessedPlainText {
+		return ""
+	}
+	return text
+}
+
+func formatPersonFactEvidence(evidence personFactEvidence) string {
+	targetLines := make([]string, 0, len(evidence.TargetMessages))
+	targetReferences := make(map[uint]string, len(evidence.TargetMessages))
+	for index, log := range evidence.TargetMessages {
+		text := personFactMessageText(log)
+		if id := personFactMessageID(log); id != "" {
+			targetLines = append(targetLines, "- [消息ID: "+id+"] "+text)
+			targetReferences[log.ID] = id
+		} else {
+			targetLines = append(targetLines, "- "+text)
+			targetReferences[log.ID] = "第" + strconv.Itoa(index+1) + "条"
 		}
+	}
+
+	contextLines := make([]string, 0, len(evidence.ContextMessages))
+	for _, log := range evidence.ContextMessages {
+		if reference := targetReferences[log.ID]; reference != "" {
+			contextLines = append(contextLines, "- [目标用户发言，正文见目标证据 "+reference+"]")
+			continue
+		}
+		text := personFactMessageText(log)
 		if text == "" {
 			continue
 		}
-		name := strings.TrimSpace(log.UserNickname)
-		if name != "" {
-			b.WriteString(name)
-			b.WriteString(": ")
+		if sender := firstNonEmptyString(log.UserCardname, log.UserNickname, personFactUserID(log)); sender != "" {
+			text = sender + ": " + text
 		}
-		b.WriteString(text)
-		b.WriteString(" [目标用户发言]\n")
+		contextLines = append(contextLines, "- "+text)
 	}
-	return strings.TrimSpace(b.String())
+
+	text := "目标用户原始发言（事实值必须来自这里）：\n" + strings.Join(targetLines, "\n")
+	if len(contextLines) > 0 {
+		text += "\n\n邻近上下文（只用于理解省略、追问和指代，不能单独作为事实来源）：\n" + strings.Join(contextLines, "\n")
+	}
+	return text
 }

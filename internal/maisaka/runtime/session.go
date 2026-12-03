@@ -513,6 +513,34 @@ func (s *Session) newUserLocked(msg *onebot.ConversationMessage, logID uint, med
 	user.Text = s.renderUserText(msg, ref, mediaRefs)
 	user.Msg = userSchemaMessage(user.Text, mediaRefs)
 	annotateSessionUserMessage(user.Msg, user)
+	if msg.ExternalUserID != "" {
+		user.Msg.Extra["external_user_id"] = msg.ExternalUserID
+	}
+	if len(msg.AtList) > 0 {
+		atUserIDs := make([]string, 0, len(msg.AtList))
+		for i, id := range msg.AtList {
+			if id <= 0 {
+				continue
+			}
+			userID := strconv.FormatInt(id, 10)
+			if i < len(msg.ExternalAtList) && msg.ExternalAtList[i] != "" {
+				userID = msg.ExternalAtList[i]
+			}
+			if userID != msg.AccountID {
+				atUserIDs = append(atUserIDs, userID)
+			}
+		}
+		user.Msg.Extra["at_user_ids"] = atUserIDs
+	}
+	if msg.Reply != nil {
+		userID := msg.Reply.ExternalSenderID
+		if userID == "" && msg.Reply.SenderID != 0 {
+			userID = strconv.FormatInt(msg.Reply.SenderID, 10)
+		}
+		if userID != "" && userID != msg.AccountID {
+			user.Msg.Extra["quote_sender_id"] = userID
+		}
+	}
 	for _, item := range mediaRefs {
 		s.media.register(item)
 	}

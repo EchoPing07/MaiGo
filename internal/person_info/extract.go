@@ -9,7 +9,6 @@ import (
 	"MaiGo/internal/llm_models"
 
 	"github.com/cloudwego/eino/schema"
-	"go.uber.org/zap"
 )
 
 // FactExtractor 人物事实 LLM 提取（TaskLearner→utils）
@@ -39,10 +38,9 @@ func (ex *FactExtractor) ExtractFactsFromReply(ctx context.Context, personName, 
 	prompt := buildPersonFactExtractPrompt(personName, replyText, userEvidenceText)
 	raw, err := ex.generate(ctx, prompt)
 	if err != nil {
-		zap.L().Debug("人物事实提取模型调用失败", zap.Error(err))
-		return nil, nil
+		return nil, fmt.Errorf("人物事实提取模型调用失败: %w", err)
 	}
-	return parseExtractedFacts(raw), nil
+	return parseExtractedFacts(raw)
 }
 
 func buildPersonFactExtractPrompt(personName, replyText, userEvidenceText string) string {
@@ -61,12 +59,19 @@ func buildPersonFactExtractPrompt(personName, replyText, userEvidenceText string
 3. 具有相对稳定性，可以作为长期记忆保存。
 4. 用简洁中文陈述句表达。
 5. 如果用户原始发言中出现“我/我的/自己”，默认指目标人物，请先改写成关于目标人物的第三人称事实再输出。
-6. 邻近上下文只能用于补全目标用户短答、省略、被追问的问题或代词指向。
+6. 邻近上下文只能用于补全目标用户短答、省略、被追问的问题或代词指向。例如上下文问“你对什么过敏？”，目标用户答“青霉素”，可以提取“目标人物对青霉素过敏”。
 7. 如果完整事实只能靠机器人回复或邻近上下文中的新增事实值成立，而目标用户原始发言没有确认或给出该事实值，不要提取。
 
-不要提取机器人的情绪、计划、临时动作、客套话、猜测或与目标人物无关的信息。
+不要提取：
+- 机器人的情绪、计划、临时动作、客套话
+- 仅由机器人提出的建议、猜测、玩笑、回忆或承诺
+- 只适用于当前时刻的短期安排
+- 不确定、猜测、反问
+- 与目标人物无关的信息
 
-严格输出 JSON 数组，每项包含 fact、evidence_message_id、evidence_quote。如果没有可写入的事实，输出 []`, personName, personName, userEvidenceText, replyText)
+严格输出 JSON 数组，每项包含 fact、evidence_message_id、evidence_quote。证据片段必须逐字摘自目标用户原始发言。请勿编造消息 ID。例：
+[{"fact":"他喜欢打游戏","evidence_message_id":"消息ID","evidence_quote":"我喜欢打游戏"}]
+如果没有可写入的事实，输出 []`, personName, personName, userEvidenceText, replyText)
 }
 
 func (ex *FactExtractor) generate(ctx context.Context, userBody string) (string, error) {
@@ -106,14 +111,14 @@ func agenticPlainText(msg *schema.AgenticMessage) string {
 	return strings.TrimSpace(b.String())
 }
 
-func parseExtractedFacts(raw string) []ExtractedFact {
+func parseExtractedFacts(raw string) ([]ExtractedFact, error) {
 	decoded, err := llmjson.Parse(raw, true, true)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("人物事实提取响应不是有效 JSON: %w", err)
 	}
 	payload, ok := decoded.([]any)
 	if !ok {
-		return nil
+		return nil, fmt.Errorf("人物事实提取响应必须为数组")
 	}
 	out := make([]ExtractedFact, 0, len(payload))
 	seen := make(map[string]struct{})
@@ -121,25 +126,26 @@ func parseExtractedFacts(raw string) []ExtractedFact {
 		fact, evID, evQuote := "", "", ""
 		switch m := item.(type) {
 		case map[string]any:
-			fact = strings.TrimSpace(fmt.Sprint(m["fact"]))
-			evID = strings.TrimSpace(fmt.Sprint(m["evidence_message_id"]))
-			evQuote = strings.TrimSpace(fmt.Sprint(m["evidence_quote"]))
-		default:
-			fact = strings.TrimSpace(fmt.Sprint(item))
+			fact, _ = m["fact"].(string)
+			evID, _ = m["evidence_message_id"].(string)
+			evQuote, _ = m["evidence_quote"].(string)
+		case string:
+			fact = m
 		}
-		if len(fact) < 4 {
+		fact = strings.TrimSpace(fact)
+		if len([]rune(fact)) < 4 {
 			continue
 		}
 		if _, dup := seen[fact]; dup {
 			continue
 		}
 		seen[fact] = struct{}{}
-		out = append(out, ExtractedFact{Fact: fact, EvidenceMessageID: evID, EvidenceQuote: evQuote})
+		out = append(out, ExtractedFact{Fact: fact, EvidenceMessageID: strings.TrimSpace(evID), EvidenceQuote: strings.TrimSpace(evQuote)})
 		if len(out) >= 5 {
 			break
 		}
 	}
-	return out
+	return out, nil
 }
 
 // LooksEphemeralReply 过滤过短或纯客套机器人回复

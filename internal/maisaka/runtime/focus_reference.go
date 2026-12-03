@@ -11,6 +11,7 @@ import (
 	"MaiGo/internal/learners"
 	"MaiGo/internal/maisaka"
 	mmemory "MaiGo/internal/maisaka/memory"
+	"MaiGo/internal/person_info"
 
 	"go.uber.org/zap"
 )
@@ -190,50 +191,50 @@ type focusPersonProfileService struct {
 	ctx   context.Context
 }
 
-// ResolvePersonID 解析平台用户到人物编号；当前宿主以平台用户编号作为成员画像主键
 func (s *focusPersonProfileService) ResolvePersonID(platform, userID, personName string) (string, error) {
-	if s == nil || s.agent == nil || s.agent.memory == nil {
-		return "", fmt.Errorf("人物画像服务未初始化")
+	registry := personinfo.DefaultRegistry()
+	if registry.IsBotSelf(platform, userID) || (platform == "qq" && userID == strconv.FormatInt(s.agent.SelfID(), 10)) {
+		return "", nil
 	}
-	personID := strings.TrimSpace(userID)
-	if personID == "" {
-		return "", fmt.Errorf("人物画像缺少 user_id：platform=%s name=%s", platform, personName)
-	}
-	return personID, nil
+	return registry.ResolvePersonID(s.ctx, platform, userID, personName, false), nil
 }
 
-// ProfileAdmin 查询宿主成员画像；当前只暴露昵称，未接 Memorix 富画像
 func (s *focusPersonProfileService) ProfileAdmin(personID string, limit int, contextText string) (map[string]any, error) {
-	if s == nil || s.agent == nil || s.agent.memory == nil {
-		return nil, fmt.Errorf("人物画像服务未初始化")
-	}
-	userID, err := strconv.ParseInt(strings.TrimSpace(personID), 10, 64)
-	if err != nil || userID <= 0 {
-		return nil, fmt.Errorf("人物画像编号非法：%s", personID)
-	}
-	profile, err := s.agent.memory.GetMemberProfile(userID)
-	if err != nil || profile == nil {
-		return map[string]any{"success": false}, nil
-	}
-	text := strings.TrimSpace(profile.Nickname)
-	if text == "" {
-		return map[string]any{"success": false}, nil
-	}
-	return map[string]any{
-		"success":      true,
-		"person_name":  text,
-		"profile_text": "昵称：" + text,
-	}, nil
+	return personinfo.DefaultRegistry().RawProfileAdmin(s.ctx, "query", map[string]any{
+		"person_id": personID, "limit": limit, "context_text": contextText,
+	})
 }
 
 func anchorMessageFromFocus(message maisaka.ContextMessage, isGroup bool) mmemory.AnchorMessage {
-	return mmemory.AnchorMessage{
+	anchor := mmemory.AnchorMessage{
 		MessageID: message.MessageID,
 		Platform:  message.Platform,
 		IsGroup:   isGroup,
-		UserID:    message.UserID,
-		PlainText: message.Content,
+		UserID:    firstNonEmptyString(message.MetadataString("external_user_id"), message.UserID),
+		CardName:  message.MetadataString("sender_cardname"),
+		Nickname:  message.MetadataString("nickname"),
+		PlainText: replyerHistoryContent(message),
 	}
+	addMention := func(userID string) {
+		if userID != "" {
+			anchor.Mentions = append(anchor.Mentions, mmemory.ProfileMention{UserID: userID})
+		}
+	}
+	switch ids := message.Metadata["at_user_ids"].(type) {
+	case []string:
+		for _, id := range ids {
+			addMention(id)
+		}
+	case []any:
+		for _, value := range ids {
+			id, _ := value.(string)
+			addMention(id)
+		}
+	}
+	if id := message.MetadataString("quote_sender_id"); id != "" {
+		anchor.Replies = []mmemory.ProfileReply{{UserID: id, Nickname: message.MetadataString("quote_sender")}}
+	}
+	return anchor
 }
 
 func focusMemberUserIDs(profile *maisaka.ContextMessage, sources []maisaka.ContextMessage) []int64 {

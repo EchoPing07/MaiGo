@@ -3,6 +3,9 @@ package memory
 import (
 	"fmt"
 	"strings"
+	"unicode"
+
+	"MaiGo/internal/A_memorix/core/utils"
 )
 
 // 人物画像注入常量
@@ -35,27 +38,26 @@ type PersonProfileInjectable interface {
 
 // BuildProfileInjectionText 从结构化画像段落构建紧凑注入文本
 func BuildProfileInjectionText(profileText string, recentLimit int, uncertainFallbackLimit int, uncertainCandidates []string, includeUncertainFallback bool) string {
-	text := strings.TrimSpace(profileText)
-	var lines []string
-	if text != "" {
-		lines = append(lines, text)
-	}
-	selected := dedupeProfileBullets(uncertainCandidates, 2)
-	if len(selected) > 0 {
-		lines = append(lines, "## 不确定信息（未确认，不可当作确定事实）")
-		lines = append(lines, selected...)
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	return utils.BuildProfileInjectionText(profileText, recentLimit, uncertainFallbackLimit, uncertainCandidates, includeUncertainFallback)
 }
 
 // CollectPersonProfileCandidates 按当前对象优先顺序收集本轮可注入画像候选
-func CollectPersonProfileCandidates(anchor AnchorMessage, pending []AnchorMessage, maxProfiles int) []PersonProfileCandidate {
+func CollectPersonProfileCandidates(service PersonProfileQueryService, anchor AnchorMessage, pending []AnchorMessage, maxProfiles int) []PersonProfileCandidate {
+	resolve := func(platform, userID, name, source string) (PersonProfileCandidate, bool) {
+		userID = strings.TrimSpace(userID)
+		name = strings.TrimSpace(name)
+		personID, err := service.ResolvePersonID(strings.TrimSpace(platform), userID, name)
+		return PersonProfileCandidate{PersonID: personID, PersonName: name, UserID: userID, Source: source}, err == nil && personID != ""
+	}
+	sender := func(message AnchorMessage, source string) (PersonProfileCandidate, bool) {
+		return resolve(message.Platform, message.UserID, candidateName(message.CardName, message.Nickname, message.UserID), source)
+	}
 	limit := maxProfiles
 	if limit < 1 {
 		limit = 1
 	}
 	if !anchor.IsGroup {
-		if candidate, ok := senderCandidate(anchor, "private_current_user"); ok {
+		if candidate, ok := sender(anchor, "private_current_user"); ok {
 			return []PersonProfileCandidate{candidate}
 		}
 		return nil
@@ -75,11 +77,11 @@ func CollectPersonProfileCandidates(anchor AnchorMessage, pending []AnchorMessag
 	}
 	messages := messagesCurrentFirst(anchor, pending)
 	for _, message := range messages {
-		if add(senderCandidate(message, "recent_speaker")) {
+		if add(sender(message, "recent_speaker")) {
 			break
 		}
 		for _, mention := range message.Mentions {
-			if add(profileCandidate(message.Platform, mention.UserID, candidateName(mention.CardName, mention.Nickname, mention.UserID), "at_user")) {
+			if add(resolve(message.Platform, mention.UserID, candidateName(mention.CardName, mention.Nickname, mention.UserID), "at_user")) {
 				break
 			}
 		}
@@ -90,7 +92,7 @@ func CollectPersonProfileCandidates(anchor AnchorMessage, pending []AnchorMessag
 			if strings.TrimSpace(reply.UserID) == "" {
 				continue
 			}
-			if add(profileCandidate(message.Platform, reply.UserID, candidateName(reply.CardName, reply.Nickname, reply.UserID), "reply_sender")) {
+			if add(resolve(message.Platform, reply.UserID, candidateName(reply.CardName, reply.Nickname, reply.UserID), "reply_sender")) {
 				break
 			}
 		}
@@ -136,7 +138,7 @@ func BuildPersonProfileInjectionMessages(service PersonProfileQueryService, anch
 	if service == nil {
 		return nil
 	}
-	candidates := CollectPersonProfileCandidates(anchor, pending, maxProfiles)
+	candidates := CollectPersonProfileCandidates(service, anchor, pending, maxProfiles)
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -175,6 +177,9 @@ func BuildPersonProfileInjectionMessages(service PersonProfileQueryService, anch
 		displayName := profileDisplayName(candidate, payload)
 		blocks = append(blocks, FormatProfilePersonBlock(displayName, profileText))
 	}
+	if len(blocks) == 0 {
+		return nil
+	}
 	return []string{FormatProfileReferenceBlock(blocks)}
 }
 
@@ -201,7 +206,7 @@ func TruncateProfileText(profileText string) string {
 	if len([]rune(normalized)) <= ProfileTextMaxChars {
 		return normalized
 	}
-	return strings.TrimRight(string([]rune(normalized)[:ProfileTextMaxChars]), " ") + "..."
+	return strings.TrimRightFunc(string([]rune(normalized)[:ProfileTextMaxChars]), unicode.IsSpace) + "..."
 }
 
 func extractProfileText(payload map[string]any) string {
@@ -219,24 +224,6 @@ func profileDisplayName(candidate PersonProfileCandidate, payload map[string]any
 		}
 	}
 	return candidateName(candidate.PersonName, candidate.UserID, candidate.PersonID)
-}
-
-func senderCandidate(message AnchorMessage, source string) (PersonProfileCandidate, bool) {
-	return profileCandidate(message.Platform, message.UserID, candidateName(message.CardName, message.Nickname, message.UserID), source)
-}
-
-func profileCandidate(platform, userID, personName, source string) (PersonProfileCandidate, bool) {
-	cleanUserID := strings.TrimSpace(userID)
-	cleanName := strings.TrimSpace(personName)
-	if cleanUserID == "" && cleanName == "" {
-		return PersonProfileCandidate{}, false
-	}
-	return PersonProfileCandidate{
-		PersonID:   cleanUserID,
-		PersonName: cleanName,
-		UserID:     cleanUserID,
-		Source:     source,
-	}, true
 }
 
 func candidateName(cardName, nickname, userID string) string {
@@ -269,29 +256,6 @@ func messageKey(message AnchorMessage) string {
 		return "message:" + id
 	}
 	return fmt.Sprintf("object:%p", &message)
-}
-
-func dedupeProfileBullets(candidates []string, limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	out := make([]string, 0, limit)
-	for _, candidate := range candidates {
-		text := strings.TrimSpace(candidate)
-		if text == "" {
-			continue
-		}
-		if _, exists := seen[text]; exists {
-			continue
-		}
-		seen[text] = struct{}{}
-		out = append(out, text)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 func truncateRunes(value string, limit int) string {
