@@ -107,10 +107,12 @@ const (
 // Go 侧以 Python 兼容的 npz 数据层提供同一检索语义，索引文件路径来自
 // expression.expression_vector_index_path
 type PersistentExpressionVectorStore struct {
-	mem                *InMemoryExpressionVectorStore
-	path               string
-	generatedAt        string
-	mu                 sync.RWMutex
+	mem         *InMemoryExpressionVectorStore
+	path        string
+	generatedAt string
+	mu          sync.Mutex
+	// vectorViews keeps the current mapped rows valid during a query.
+	vectorViews        sync.RWMutex
 	activeMarker       string
 	profiles           map[string]*expressionVectorProfileState
 	vectorsFile        string
@@ -281,8 +283,8 @@ func (s *PersistentExpressionVectorStore) TopK(query []float32, filter Expressio
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.vectorViews.RLock()
+	defer s.vectorViews.RUnlock()
 	return s.mem.TopK(query, filter, k)
 }
 
@@ -291,8 +293,8 @@ func (s *PersistentExpressionVectorStore) Scored(query []float32, filter Express
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.vectorViews.RLock()
+	defer s.vectorViews.RUnlock()
 	return s.mem.Scored(query, filter)
 }
 
@@ -301,8 +303,8 @@ func (s *PersistentExpressionVectorStore) ClusterScored(query []float32, filter 
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.vectorViews.RLock()
+	defer s.vectorViews.RUnlock()
 	return s.mem.ClusterScored(query, filter, clusterPoolSize, limit)
 }
 

@@ -62,9 +62,11 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 			centers = append(centers, active.clusterCenters.row(index))
 		}
 	}
+	s.vectorViews.Lock()
 	s.mem.ReplaceWithClusters(decoded.activeItems, centers)
 	s.vectorBacking.close()
 	s.vectorBacking = backing
+	s.vectorViews.Unlock()
 	s.generatedAt = strings.TrimSpace(payload.GeneratedAt)
 	s.activeMarker = decoded.activeMarker
 	s.profiles = decoded.profiles
@@ -95,9 +97,11 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 }
 
 func (s *PersistentExpressionVectorStore) resetLocked() {
+	s.vectorViews.Lock()
 	s.mem.Replace(nil)
 	s.vectorBacking.close()
 	s.vectorBacking = nil
+	s.vectorViews.Unlock()
 	s.generatedAt = ""
 	s.activeMarker = ""
 	s.profiles = make(map[string]*expressionVectorProfileState)
@@ -660,6 +664,7 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 	}
 	committed = true
 	if mappingErr == nil {
+		s.vectorViews.Lock()
 		for marker, vectors := range mappedVectors {
 			s.profiles[marker].vectors = vectors
 		}
@@ -675,6 +680,7 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		s.mem.mu.Unlock()
 		s.vectorBacking.close()
 		s.vectorBacking = backing
+		s.vectorViews.Unlock()
 	} else {
 		zap.L().Warn("表达向量只读映射不可用", zap.Error(mappingErr))
 	}
