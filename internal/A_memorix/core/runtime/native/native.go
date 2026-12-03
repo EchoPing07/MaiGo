@@ -110,9 +110,13 @@ type Runtime struct {
 	importDone    chan struct{}
 	tuningManager *utils.RetrievalTuningManager
 
-	retriever       *retrieval.DualPathRetriever
-	thresholdFilter *retrieval.DynamicThresholdFilter
-	runtimeBundle   memruntime.SearchRuntimeBundle
+	retriever           *retrieval.DualPathRetriever
+	thresholdFilter     *retrieval.DynamicThresholdFilter
+	topicGraphMu        sync.Mutex
+	topicGraphRetriever *retrieval.TopicGraphRetriever
+	topicGraphWindow    int
+	topicGraphKey       topicGraphRuntimeKey
+	runtimeBundle       memruntime.SearchRuntimeBundle
 
 	base      *services.Base
 	lifecycle *services.RuntimeLifecycleOrchestrator

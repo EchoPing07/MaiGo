@@ -33,12 +33,10 @@ func (r *Runtime) searchDeps() services.SearchDeps {
 			return toServicesSearchResult(result), nil
 		},
 		ExecuteRecentChatContext: func(ctx context.Context, messages []string, windowSize int, topK int, scope *services.RetrievalScope) ([]map[string]any, error) {
-			if r.retriever == nil {
-				return nil, fmt.Errorf("知识检索器未初始化")
+			retriever, err := r.topicGraphRetrieverForWindow(windowSize)
+			if err != nil {
+				return nil, err
 			}
-			config := retrieval.DefaultTopicGraphConfig()
-			config.MaxRecentMessages = windowSize
-			retriever := retrieval.NewTopicGraphRetriever(r.retriever, &config)
 			results, err := retriever.RetrieveFromMessages(ctx, messages, topK, toRetrievalScope(scope))
 			if err != nil {
 				return nil, err
