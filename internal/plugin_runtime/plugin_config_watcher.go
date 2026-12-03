@@ -54,7 +54,11 @@ func StartPluginConfigWatcher(ctx context.Context, opts PluginConfigWatcherOptio
 		return
 	}
 	opts.applyDefaults()
-	observed := snapshotPluginConfigs(opts.PluginDirs())
+	validator := NewManifestValidator("")
+	validator.HostVersion = version.String()
+	validator.SkipPythonPackageDependencies = true
+	cache := make(map[string]pluginConfigManifest)
+	observed := snapshotPluginConfigs(opts.PluginDirs(), validator, cache)
 	go func() {
 		pending := map[string]time.Time{}
 		lastCallback := map[string]time.Time{}
@@ -65,10 +69,10 @@ func StartPluginConfigWatcher(ctx context.Context, opts PluginConfigWatcherOptio
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				current := snapshotPluginConfigs(opts.PluginDirs())
+				current := snapshotPluginConfigs(opts.PluginDirs(), validator, cache)
 				now := time.Now()
 				for pluginID, snap := range current {
-					if previous, existed := observed[pluginID]; !existed || previous != snap {
+					if previous, existed := observed[pluginID]; !existed || !samePluginConfigFile(previous, snap) {
 						pending[pluginID] = now.Add(opts.Debounce)
 					}
 				}
@@ -98,15 +102,30 @@ func StartPluginConfigWatcher(ctx context.Context, opts PluginConfigWatcherOptio
 	}()
 }
 
-// pluginConfigSnapshot 单个插件配置文件的修改时间与大小
 type pluginConfigSnapshot struct {
 	mod  time.Time
 	size int64
 }
 
+type pluginConfigManifest struct {
+	manifest os.FileInfo
+	config   os.FileInfo
+	id       string
+	seen     bool
+}
+
+func samePluginConfigFile(a, b os.FileInfo) bool {
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) &&
+		a.Mode() == b.Mode() && os.SameFile(a, b)
+}
+
 // snapshotPluginConfigs 扫描插件目录下每个插件的 config.toml
-func snapshotPluginConfigs(pluginDirs []string) map[string]pluginConfigSnapshot {
-	snapshot := map[string]pluginConfigSnapshot{}
+func snapshotPluginConfigs(pluginDirs []string, validator *ManifestValidator, cache map[string]pluginConfigManifest) map[string]os.FileInfo {
+	snapshot := map[string]os.FileInfo{}
+	for path, cached := range cache {
+		cached.seen = false
+		cache[path] = cached
+	}
 	for _, rawRoot := range pluginDirs {
 		root := strings.TrimSpace(rawRoot)
 		if root == "" {
@@ -126,20 +145,33 @@ func snapshotPluginConfigs(pluginDirs []string) map[string]pluginConfigSnapshot 
 			if err != nil || info.IsDir() {
 				continue
 			}
-			pluginID, ok := readPluginIDForConfigWatch(pluginPath)
-			if !ok {
+			manifest, err := os.Stat(filepath.Join(pluginPath, "_manifest.json"))
+			if err != nil || !manifest.Mode().IsRegular() {
 				continue
 			}
-			snapshot[pluginID] = pluginConfigSnapshot{mod: info.ModTime(), size: info.Size()}
+			cached, found := cache[pluginPath]
+			if !found || !samePluginConfigFile(cached.manifest, manifest) || !samePluginConfigFile(cached.config, info) {
+				pluginID, ok := validator.ReadPluginIDFromPluginPath(pluginPath, false)
+				if !ok {
+					delete(cache, pluginPath)
+					continue
+				}
+				// Windows 的 FileInfo 延迟读取文件 ID，在缓存前固定当前 ID。
+				os.SameFile(manifest, manifest)
+				os.SameFile(info, info)
+				cached = pluginConfigManifest{manifest: manifest, config: info, id: pluginID}
+			} else {
+				info = cached.config
+			}
+			cached.seen = true
+			cache[pluginPath] = cached
+			snapshot[cached.id] = info
+		}
+	}
+	for path, cached := range cache {
+		if !cached.seen {
+			delete(cache, path)
 		}
 	}
 	return snapshot
-}
-
-// readPluginIDForConfigWatch 读取插件目录的规范化插件 ID
-func readPluginIDForConfigWatch(pluginPath string) (string, bool) {
-	validator := NewManifestValidator("")
-	validator.HostVersion = version.String()
-	validator.SkipPythonPackageDependencies = true
-	return validator.ReadPluginIDFromPluginPath(pluginPath, false)
 }
