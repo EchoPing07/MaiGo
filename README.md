@@ -54,7 +54,7 @@ MAIBOT_WEB_PORT=8080 docker compose up -d
 
 ### 非 Docker
 
-从源码构建的 Linux 环境需 cgo 与 `libwebp`。装好 `maibot-dashboard==1.10.8` 后把 `MAIBOT_DASHBOARD_DIR` 指向其 `dist`。
+从源码构建的 Linux 环境需 cgo 与 `libwebp`。装好 `maibot-dashboard==1.10.9` 后把 `MAIBOT_DASHBOARD_DIR` 指向其 `dist`。
 发行包和 Docker 镜像使用内置 SQLite amalgamation。源码构建可用 `CGO_ENABLED=1` 和
 `-tags "sqlite_fts5 sqlite_stat4 sqlite_math_functions sqlite_dbstat"` 选用同一后端。
 无 C 工具链的开发和交叉构建可继续使用 Go 后端，启动日志会记录实际驱动。

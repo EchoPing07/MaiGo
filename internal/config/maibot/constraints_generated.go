@@ -157,6 +157,7 @@ var botConfigConstraints = []configConstraint{
 	{Path: "desktop_pet.proactive_wake_interval_minutes", Kind: "int", Ge: num(1.0), Le: num(1440.0)},
 	{Path: "desktop_pet.screen_change_threshold", Kind: "float", Ge: num(0.001), Le: num(1.0)},
 	{Path: "desktop_pet.screen_read_interval_seconds", Kind: "int", Ge: num(2.0), Le: num(3600.0)},
+	{Path: "desktop_pet.screen_description_timeout_seconds", Kind: "int", Ge: num(1.0), Le: num(300.0)},
 	{Path: "desktop_pet.screen_sample_interval_seconds", Kind: "float", Ge: num(0.5), Le: num(30.0)},
 	{Path: "emoji.cache_cleanup.check_interval_hours", Kind: "float", Ge: num(0.016666666666666666)},
 	{Path: "emoji.cache_cleanup.emoji_file_retention_days", Kind: "int", Ge: num(1.0)},

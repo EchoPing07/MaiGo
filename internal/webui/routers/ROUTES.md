@@ -122,6 +122,7 @@ Python 的 `@router.get("")` / `@router.post("")` 生成的是无尾斜杠路径
 | POST | `/sessions/adapter-status` | **done**（无运行中适配器时返回 `adapter_unavailable` 放行） |
 | GET | `/resolve-target` / POST `/resolve-targets` | **done**（按 platform/item_id/rule_type 解析真实聊天流，批量上限 200） |
 | GET/DELETE | `/sessions/{id}` | **done**（详情含表达/黑话学习规则、发言频率、私聊暂停、专属 Prompt；删除清理消息/表达/工具记录/统计/高频词/黑话与适配器覆盖） |
+| GET | `/sessions/{id}/scheduling` | **done**（返回运行时有效频率、Focus/群聊/私聊模式和群聊门控状态） |
 | GET | `/sessions/{sessionID}/messages` | **done**（`message_logs` by MaiBot session_id） |
 | PUT/DELETE | `/sessions/{id}/talk-frequency` | **done**（写 `talk_rule_groups`；409 `active_group` 冲突；保存后 bot 热重载；私聊 400） |
 | PUT | `/sessions/{id}/private-reply-pause` | **done**（写 `private_reply_pause_rules`，`paused=null` 删除覆盖） |
@@ -258,7 +259,11 @@ Python 的 `@router.get("")` / `@router.post("")` 生成的是无尾斜杠路径
 | 方法 | 路径 | Go 状态 |
 | --- | --- | --- |
 | GET | `/list` | **done**（`learners.GORMStore.ListJargons`，含 legacy 空义判定） |
+| GET | `/list?grouped=true` | **done**（按同名词聚合不同作用域释义，返回 `scope_versions` 与 `scope_ids`） |
 | POST | `/batch/set-jargon` | **done**（query `ids` + `is_jargon` → `SetJargonIsJargon`） |
+| GET | `/library/versions?content=...` | **done**（按词读取活动及归档释义，包含作用域名和推断进度） |
+| GET | `/library/evidence/{jargon_id}` | **done**（读取学习记录与可唯一匹配的原始消息片段） |
+| POST | `/library/scope` | **partial**（move/merge/split 接口含 revision 检查、释义选择和证据链接复制；退组快照及负 ID 继承尚未实现） |
 | GET | `/chats`、`/groups`、`/stats/summary` | **done**（chats 含空；groups 读取 `[jargon].jargon_groups`，显式 `*/*` 才 global） |
 | GET/POST/PATCH/DELETE | 详情、创建、更新、删除、批量删除、导入导出 | **done** |
 
@@ -267,7 +272,9 @@ Python 的 `@router.get("")` / `@router.post("")` 生成的是无尾斜杠路径
 | 方法 | 路径 | Go 状态 |
 | --- | --- | --- |
 | GET | `/list` | **done**（`images`/`EMOJI` 字段，对齐 MaiBot） |
-| 其他 | 详情/更新/删除/注册/封禁/上传/缩略图/批量删除/统计 | **done**（15 条全部注册；缩略图缓存清理/预热/清空为 Go 扩展） |
+| GET | `/selection-ids?status=...` | **done**（按自动替换状态筛选表情 ID） |
+| GET | `/recognize/models`、POST `/recognize` | **done**（列出可用视觉模型并按选定模型识别标签） |
+| 其他 | 详情/更新/删除/注册/封禁/上传/缩略图/批量删除/统计 | **done**（含 `is_locked`、批量覆盖与锁定过滤；缩略图缓存清理/预热/清空为 Go 扩展） |
 
 ## `/api/webui/plugins`（`routers/plugin/`，prefix `/plugins`）
 
@@ -318,6 +325,7 @@ MaiBot Dashboard 市场列表为 **`GET /api/webui/plugins/marketplace`**（非 
 | --- | --- | --- |
 | GET | `/skins` | **done**（需鉴权；`desktoppet.ListSkins`，内置皮肤在首，非法包进 `errors`） |
 | GET | `/skins/{skin_id}` | **done**（需鉴权；资产内联为 data URI，校验失败 422） |
+| GET | `/skins/assets/{digest}` | **done**（需鉴权；按摘要按需读取远端桌宠皮肤资产） |
 | POST | `/skins` | **done**（需鉴权；请求体 32 MiB 上限 413，zip 校验/重复 ID 失败 422，成功返回规范化清单） |
 | GET | `/sounds/{sound}` | **done**（需鉴权；返回 WAV 的 data URI） |
 | GET | `/capabilities` | **done**（检查桌宠字幕所需的 fast_model） |

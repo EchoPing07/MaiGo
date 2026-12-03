@@ -95,6 +95,9 @@ func Mount(r chi.Router, d Deps) {
 		})
 		api.Route("/jargon", func(jr chi.Router) {
 			jr.Use(d.requireAuthMiddleware)
+			jr.Get("/library/versions", d.handleJargonVersions)
+			jr.Get("/library/evidence/{jargon_id}", d.handleJargonEvidence)
+			jr.Post("/library/scope", d.handleJargonScopeChange)
 			jr.Get("/list", d.handleJargonList)
 			jr.Get("/chats", d.handleJargonChats)
 			jr.Get("/groups", d.handleJargonGroups)
@@ -204,6 +207,7 @@ func Mount(r chi.Router, d Deps) {
 				rr.Post("/chat/{request_id}", d.handleDesktopPetRemoteChat)
 				rr.Post("/todos", d.handleDesktopPetRemoteTodos)
 				rr.Get("/todos/images/{image_id}", d.handleDesktopPetRemoteTodoImage)
+				rr.Get("/skins/assets/{digest}", d.handleDesktopPetRemoteSkinAsset)
 			})
 		})
 

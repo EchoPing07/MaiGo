@@ -15,6 +15,7 @@ acp_timeout = 60
 [agent.acp_env]
 
 [desktop_pet]
+chat_hotkey = "Ctrl+Alt+M"
 enabled = false
 mode = "local"
 chat_tools_enabled = false
@@ -24,6 +25,7 @@ proactive_wake_enabled = false
 proactive_wake_interval_minutes = 30
 screen_read_enabled = false
 screen_read_interval_seconds = 10
+screen_description_timeout_seconds = 45
 screen_sample_interval_seconds = 2
 screen_change_threshold = 0.015
 
@@ -91,6 +93,7 @@ chat_prompts = []
 
 [capabilities]
 files = false
+load_all_tools = false
 tool_result_condense = false
 tool_result_condense_threshold = 3000
 planner_subagent = false
@@ -157,7 +160,7 @@ global_memory_sharing_enabled = false
 shared_memory_groups = []
 
 [a_memorix.plugin]
-enabled = false
+enabled = true
 
 [a_memorix.integration]
 enable_memory_query_tool = true
@@ -165,7 +168,7 @@ memory_query_default_limit = 5
 enable_person_profile_query_tool = true
 enable_person_profile_injection = true
 person_profile_injection_max_profiles = 3
-heuristic_memory_recall_enabled = false
+heuristic_memory_recall_enabled = true
 heuristic_memory_cross_chat_enabled = false
 heuristic_memory_recall_window_size = 20
 heuristic_memory_recall_limit = 3

@@ -13,7 +13,7 @@ ARG PIP_INDEX_URL
 RUN if [ "$APK_MIRROR" != "dl-cdn.alpinelinux.org" ]; then \
         sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories; \
     fi
-RUN pip install --no-cache-dir --no-deps --index-url "$PIP_INDEX_URL" --target /out maibot-dashboard==1.10.8
+RUN pip install --no-cache-dir --no-deps --index-url "$PIP_INDEX_URL" --target /out maibot-dashboard==1.10.9
 
 # go-webp 依赖 libwebp，cgo 必须按目标架构构建
 FROM --platform=$TARGETPLATFORM golang:1.26.5-alpine AS build

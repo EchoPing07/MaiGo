@@ -11,7 +11,7 @@ type AMemorixAdvancedConfig struct {
 }
 
 type AMemorixConfig struct {
-	Plugin                     AMemorixPluginConfig          `toml:"plugin,omitempty"`
+	Plugin                     AMemorixPluginConfig          `toml:"plugin"`
 	Integration                AMemorixIntegrationConfig     `toml:"integration,omitempty"`
 	Storage                    AMemorixStorageConfig         `toml:"storage,omitempty"`
 	ImageMemory                AMemorixImageMemoryConfig     `toml:"image_memory,omitempty"`
@@ -99,7 +99,7 @@ type AMemorixIntegrationConfig struct {
 	EnablePersonProfileQueryTool                 bool    `toml:"enable_person_profile_query_tool,omitempty"`
 	EnablePersonProfileInjection                 bool    `toml:"enable_person_profile_injection,omitempty"`
 	PersonProfileInjectionMaxProfiles            int     `toml:"person_profile_injection_max_profiles,omitempty"`
-	HeuristicMemoryRecallEnabled                 bool    `toml:"heuristic_memory_recall_enabled,omitempty"`
+	HeuristicMemoryRecallEnabled                 bool    `toml:"heuristic_memory_recall_enabled"`
 	HeuristicMemoryCrossChatEnabled              bool    `toml:"heuristic_memory_cross_chat_enabled,omitempty"`
 	HeuristicMemoryRecallWindowSize              int     `toml:"heuristic_memory_recall_window_size,omitempty"`
 	HeuristicMemoryRecallLimit                   int     `toml:"heuristic_memory_recall_limit,omitempty"`
@@ -171,7 +171,7 @@ type AMemorixPersonProfileConfig struct {
 }
 
 type AMemorixPluginConfig struct {
-	Enabled bool `toml:"enabled,omitempty"`
+	Enabled bool `toml:"enabled"`
 }
 
 type AMemorixRelationIntentVectorPoolConfig struct {
@@ -357,6 +357,7 @@ type BotConfig struct {
 }
 
 type CapabilitiesConfig struct {
+	LoadAllTools                bool `toml:"load_all_tools,omitempty"`
 	Files                       bool `toml:"files,omitempty"`
 	ToolResultCondense          bool `toml:"tool_result_condense,omitempty"`
 	ToolResultCondenseThreshold int  `toml:"tool_result_condense_threshold,omitempty"`
@@ -449,18 +450,20 @@ type DebugConfig struct {
 }
 
 type DesktopPetConfig struct {
-	Enabled                      bool    `toml:"enabled,omitempty"`
-	Mode                         string  `toml:"mode,omitempty"`
-	ChatToolsEnabled             bool    `toml:"chat_tools_enabled,omitempty"`
-	ShowCurrentTask              bool    `toml:"show_current_task,omitempty"`
-	SkinId                       string  `toml:"skin_id,omitempty"`
-	MessageSound                 string  `toml:"message_sound,omitempty"`
-	ProactiveWakeEnabled         bool    `toml:"proactive_wake_enabled,omitempty"`
-	ProactiveWakeIntervalMinutes int     `toml:"proactive_wake_interval_minutes,omitempty"`
-	ScreenReadEnabled            bool    `toml:"screen_read_enabled,omitempty"`
-	ScreenReadIntervalSeconds    int     `toml:"screen_read_interval_seconds,omitempty"`
-	ScreenSampleIntervalSeconds  float64 `toml:"screen_sample_interval_seconds,omitempty"`
-	ScreenChangeThreshold        float64 `toml:"screen_change_threshold,omitempty"`
+	ChatHotkey                      string  `toml:"chat_hotkey"`
+	Enabled                         bool    `toml:"enabled,omitempty"`
+	Mode                            string  `toml:"mode,omitempty"`
+	ChatToolsEnabled                bool    `toml:"chat_tools_enabled,omitempty"`
+	ShowCurrentTask                 bool    `toml:"show_current_task,omitempty"`
+	SkinId                          string  `toml:"skin_id,omitempty"`
+	MessageSound                    string  `toml:"message_sound,omitempty"`
+	ProactiveWakeEnabled            bool    `toml:"proactive_wake_enabled,omitempty"`
+	ProactiveWakeIntervalMinutes    int     `toml:"proactive_wake_interval_minutes,omitempty"`
+	ScreenReadEnabled               bool    `toml:"screen_read_enabled,omitempty"`
+	ScreenReadIntervalSeconds       int     `toml:"screen_read_interval_seconds,omitempty"`
+	ScreenDescriptionTimeoutSeconds int     `toml:"screen_description_timeout_seconds,omitempty"`
+	ScreenSampleIntervalSeconds     float64 `toml:"screen_sample_interval_seconds,omitempty"`
+	ScreenChangeThreshold           float64 `toml:"screen_change_threshold,omitempty"`
 }
 
 type EmojiCacheCleanupConfig struct {
