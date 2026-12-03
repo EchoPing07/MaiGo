@@ -94,55 +94,36 @@ func (p *sqliteDetailedProvider) UsageSince(ctx context.Context, start time.Time
 	if p == nil || p.db == nil {
 		return nil, nil
 	}
-	query := `SELECT id, ` + sqliteTimestampExpression("timestamp") + ` AS timestamp, request_type, model_api_provider_name AS provider_name,
-		model_assign_name, model_name, session_id, task_name, prompt_tokens, completion_tokens,
-		prompt_cache_enabled, prompt_cache_hit_tokens, prompt_cache_miss_tokens, cost, time_cost
+	query := `SELECT id, ` + sqliteTimestampExpression("timestamp") + ` AS timestamp,
+		COALESCE(request_type, ''), COALESCE(model_api_provider_name, ''), COALESCE(model_assign_name, ''),
+		COALESCE(model_name, ''), COALESCE(session_id, ''), COALESCE(task_name, ''),
+		COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), COALESCE(prompt_cache_enabled, 0),
+		COALESCE(prompt_cache_hit_tokens, 0), COALESCE(prompt_cache_miss_tokens, 0), COALESCE(cost, 0), COALESCE(time_cost, 0)
 		FROM llm_usage
 		WHERE ` + sqliteTimeCompare("timestamp") + ` >= ?
 		ORDER BY id`
-	var rows []struct {
-		ID                    int64
-		Timestamp             string
-		RequestType           string
-		ProviderName          string
-		ModelAssignName       string
-		ModelName             string
-		SessionID             string
-		TaskName              string
-		PromptTokens          int64
-		CompletionTokens      int64
-		PromptCacheEnabled    bool
-		PromptCacheHitTokens  int64
-		PromptCacheMissTokens int64
-		Cost                  float64
-		TimeCost              float64
-	}
-	if err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start)).Scan(&rows).Error; err != nil {
+	rows, err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start)).Rows()
+	if err != nil {
 		return nil, err
 	}
-	out := make([]DetailedUsage, 0, len(rows))
-	for _, row := range rows {
-		timestamp, err := parseSQLiteDetailedTime(row.Timestamp)
+	defer rows.Close()
+	out := []DetailedUsage{}
+	var row DetailedUsage
+	var timestamp string
+	for rows.Next() {
+		if err := rows.Scan(&row.ID, &timestamp, &row.RequestType, &row.ProviderName, &row.ModelAssignName,
+			&row.ModelName, &row.SessionID, &row.TaskName, &row.PromptTokens, &row.CompletionTokens,
+			&row.PromptCacheEnabled, &row.PromptCacheHitTokens, &row.PromptCacheMissTokens, &row.Cost, &row.TimeCost); err != nil {
+			return nil, err
+		}
+		row.Timestamp, err = parseSQLiteDetailedTime(timestamp)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, DetailedUsage{
-			ID:                    row.ID,
-			Timestamp:             timestamp,
-			RequestType:           row.RequestType,
-			ProviderName:          row.ProviderName,
-			ModelAssignName:       row.ModelAssignName,
-			ModelName:             row.ModelName,
-			SessionID:             row.SessionID,
-			TaskName:              row.TaskName,
-			PromptTokens:          row.PromptTokens,
-			CompletionTokens:      row.CompletionTokens,
-			PromptCacheEnabled:    row.PromptCacheEnabled,
-			PromptCacheHitTokens:  row.PromptCacheHitTokens,
-			PromptCacheMissTokens: row.PromptCacheMissTokens,
-			Cost:                  row.Cost,
-			TimeCost:              row.TimeCost,
-		})
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -248,48 +229,46 @@ func (p *sqliteDetailedProvider) MessagesSince(ctx context.Context, start time.T
 	if p == nil || p.db == nil {
 		return nil, nil
 	}
-	query := `SELECT ` + sqliteTimestampExpression("COALESCE(ml.received_at, ml.timestamp)") + ` AS statistics_time, ml.platform,
-		COALESCE(NULLIF(ml.external_user_id, ''), CAST(ml.user_id AS TEXT)) AS user_id,
-		ml.conversation_kind, ml.target_id, ml.user_nickname, COALESCE(ct.name, '') AS group_name
+	query := `SELECT ` + sqliteTimestampExpression("COALESCE(ml.received_at, ml.timestamp)") + ` AS statistics_time,
+		COALESCE(ml.platform, ''), COALESCE(NULLIF(ml.external_user_id, ''), CAST(ml.user_id AS TEXT), ''),
+		COALESCE(ml.conversation_kind, ''), COALESCE(ml.target_id, 0), COALESCE(ct.name, '')
 		FROM mai_messages ml
 		LEFT JOIN conversation_targets ct
 			ON ct.conversation_kind = ml.conversation_kind AND ct.target_id = ml.target_id
 		WHERE (` + sqliteTimeCompare("ml.received_at") + ` >= ?
 			OR ` + sqliteTimeCompare("ml.timestamp") + ` >= ?)`
-	var rows []struct {
-		StatisticsTime   string
-		Platform         string
-		UserID           string
-		ConversationKind string
-		TargetID         int64
-		Nickname         string
-		GroupName        string
-	}
 	bound := sqliteBoundTime(start)
-	if err := p.db.WithContext(ctx).Raw(query, bound, bound).Scan(&rows).Error; err != nil {
+	rows, err := p.db.WithContext(ctx).Raw(query, bound, bound).Rows()
+	if err != nil {
 		return nil, err
 	}
-	out := make([]DetailedMessage, 0, len(rows))
-	for _, row := range rows {
-		timestamp, err := parseSQLiteDetailedTime(row.StatisticsTime)
+	defer rows.Close()
+	out := []DetailedMessage{}
+	var timestamp, platform, userID, kind, groupName string
+	var targetID int64
+	for rows.Next() {
+		if err := rows.Scan(&timestamp, &platform, &userID, &kind, &targetID, &groupName); err != nil {
+			return nil, err
+		}
+		statisticsTime, err := parseSQLiteDetailedTime(timestamp)
 		if err != nil {
 			return nil, err
 		}
-		item := DetailedMessage{StatisticsTime: timestamp, Platform: row.Platform, UserID: row.UserID, IsGroup: row.ConversationKind == "group"}
+		item := DetailedMessage{StatisticsTime: statisticsTime, Platform: platform, UserID: userID, IsGroup: kind == "group"}
 		if item.IsGroup {
-			item.ChatID = fmt.Sprintf("g%d", row.TargetID)
-			item.ChatName = strings.TrimSpace(row.GroupName)
+			item.ChatID = fmt.Sprintf("g%d", targetID)
+			item.ChatName = strings.TrimSpace(groupName)
 			if item.ChatName == "" {
-				item.ChatName = fmt.Sprintf("群%d", row.TargetID)
+				item.ChatName = fmt.Sprintf("群%d", targetID)
 			}
 		} else {
-			item.ChatID = fmt.Sprintf("u%d", row.TargetID)
-			item.ChatName = strings.TrimSpace(row.Nickname)
-			if item.ChatName == "" {
-				item.ChatName = fmt.Sprintf("用户%d", row.TargetID)
-			}
+			item.ChatID = fmt.Sprintf("u%d", targetID)
+			item.ChatName = fmt.Sprintf("用户%d", targetID)
 		}
 		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -310,31 +289,31 @@ func (p *sqliteDetailedProvider) TaskUsageSince(ctx context.Context, start time.
 	if p == nil || p.db == nil || !p.db.Migrator().HasTable("model_task_usage") {
 		return nil, nil
 	}
-	query := `SELECT ` + sqliteTimestampExpression("bucket_time") + ` AS bucket_time, task_name, model_name, provider_name,
-		request_count, failure_count, success_duration
+	query := `SELECT ` + sqliteTimestampExpression("bucket_time") + ` AS bucket_time,
+		COALESCE(task_name, ''), COALESCE(model_name, ''), COALESCE(provider_name, ''),
+		COALESCE(request_count, 0), COALESCE(failure_count, 0), COALESCE(success_duration, 0)
 		FROM model_task_usage WHERE ` + sqliteTimeCompare("bucket_time") + ` >= ? ORDER BY bucket_time`
-	var rows []struct {
-		BucketTime      string
-		TaskName        string
-		ModelName       string
-		ProviderName    string
-		RequestCount    int64
-		FailureCount    int64
-		SuccessDuration float64
-	}
-	if err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start)).Scan(&rows).Error; err != nil {
+	rows, err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start)).Rows()
+	if err != nil {
 		return nil, err
 	}
-	out := make([]DetailedTaskUsage, 0, len(rows))
-	for _, row := range rows {
-		bucket, err := parseSQLiteDetailedTime(row.BucketTime)
+	defer rows.Close()
+	out := []DetailedTaskUsage{}
+	var row DetailedTaskUsage
+	var bucketTime string
+	for rows.Next() {
+		if err := rows.Scan(&bucketTime, &row.TaskName, &row.ModelName, &row.ProviderName,
+			&row.RequestCount, &row.FailureCount, &row.SuccessDuration); err != nil {
+			return nil, err
+		}
+		row.BucketTime, err = parseSQLiteDetailedTime(bucketTime)
 		if err != nil {
 			continue
 		}
-		out = append(out, DetailedTaskUsage{
-			BucketTime: bucket, TaskName: row.TaskName, ModelName: row.ModelName, ProviderName: row.ProviderName,
-			RequestCount: row.RequestCount, FailureCount: row.FailureCount, SuccessDuration: row.SuccessDuration,
-		})
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
