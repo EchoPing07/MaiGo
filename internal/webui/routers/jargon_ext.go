@@ -1155,6 +1155,9 @@ func (d Deps) handleJargonUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(update.AllScopeRevisions) == 0 {
 		update.AllScopeRevisions = nil
+	} else if body.Content != nil || body.SessionIDs != nil || body.SessionID != nil || body.IsGlobal != nil || body.CreatedBy != nil {
+		writeValidationError(w, "保存到全部仅支持修改含义、状态和更新开关")
+		return
 	}
 	if body.SessionIDs != nil {
 		normalized, ok := requireExistingSessionIDs(store, w, r, body.SessionIDs)
@@ -1189,6 +1192,8 @@ func (d Deps) handleJargonUpdate(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, learners.ErrJargonRevisionConflict):
 			writeAPIError(w, http.StatusConflict, err.Error())
 		case errors.Is(err, learners.ErrJargonScopeChangeRequired):
+			writeAPIError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, learners.ErrJargonContentImmutable):
 			writeAPIError(w, http.StatusConflict, err.Error())
 		default:
 			writeAPIError(w, http.StatusInternalServerError, "更新黑话失败: "+err.Error())

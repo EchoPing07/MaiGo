@@ -25,6 +25,8 @@ var (
 	ErrJargonImportConflict = errors.New("learners: 黑话导入冲突")
 	// ErrJargonImportStale 导入确认期间冲突记录已变化
 	ErrJargonImportStale = errors.New("learners: 黑话导入确认已失效")
+	// ErrJargonContentImmutable 黑话词条名不允许原地修改
+	ErrJargonContentImmutable = errors.New("learners: 词条名称无法修改，请新建词条")
 )
 
 // parseSessionCountsOrdered 按 JSON 保存顺序解析会话计数字典
@@ -873,21 +875,17 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id int64, in Jargo
 			for versionID := range in.AllScopeRevisions {
 				ids = append(ids, versionID)
 			}
+			for _, versionID := range ids {
+				if err := materializeJargonIDTx(tx, versionID); err != nil {
+					return err
+				}
+			}
 			var rows []Jargon
 			if err := tx.Where("id IN ? AND archived = ?", ids, false).Find(&rows).Error; err != nil {
 				return err
 			}
 			if len(rows) != len(ids) {
 				return ErrJargonRevisionConflict
-			}
-			for _, versionID := range ids {
-				if err := materializeJargonIDTx(tx, versionID); err != nil {
-					return err
-				}
-			}
-			rows = nil
-			if err := tx.Where("id IN ? AND archived = ?", ids, false).Find(&rows).Error; err != nil {
-				return err
 			}
 			for _, row := range rows {
 				if row.Revision != in.AllScopeRevisions[row.ID] {
@@ -909,9 +907,6 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id int64, in Jargo
 				}
 				if in.AllowUpdate != nil {
 					row.AllowUpdate = *in.AllowUpdate
-				}
-				if row.CreatedBy != JargonCreatedByManual && (in.Meaning != nil || in.HasMeaning) {
-					row.CreatedBy = JargonCreatedByManual
 				}
 				row.Revision++
 				row.UpdatedTimestamp = time.Now()
@@ -973,8 +968,9 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id int64, in Jargo
 		if content == "" {
 			return nil, ErrJargonContentEmpty
 		}
-		row.Content = content
-		changed = true
+		if content != row.Content {
+			return nil, ErrJargonContentImmutable
+		}
 	}
 	if in.Meaning != nil || in.HasMeaning {
 		if in.Meaning == nil {
@@ -1005,11 +1001,17 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id int64, in Jargo
 	}
 	if in.CreatedBy != nil {
 		row.CreatedBy = *in.CreatedBy
+		if in.AllowUpdate == nil {
+			row.AllowUpdate = row.CreatedBy != JargonCreatedByManual
+		}
 		changed = true
 	}
 	if in.AllowUpdate != nil {
 		row.AllowUpdate = *in.AllowUpdate
 		changed = true
+	}
+	if row.ScopeKind == "global" && row.AllowUpdate {
+		row.IsComplete = false
 	}
 	if changed {
 		row.UpdatedTimestamp = time.Now()

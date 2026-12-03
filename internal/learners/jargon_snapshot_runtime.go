@@ -154,15 +154,15 @@ func updateMaterializedJargonTx(tx *gorm.DB, id int64, input JargonUpdateInput) 
 		return ErrJargonRevisionConflict
 	}
 	if input.Content != nil && strings.TrimSpace(*input.Content) != row.Content {
-		return fmt.Errorf("词条名称无法修改，请新建词条")
+		return ErrJargonContentImmutable
+	}
+	if input.HasSessionIDs || input.HasSessionID || (input.IsGlobal != nil && *input.IsGlobal != row.IsGlobal) {
+		return ErrJargonScopeChangeRequired
 	}
 	if input.Meaning != nil || input.HasMeaning {
 		row.Meaning = ""
 		if input.Meaning != nil {
 			row.Meaning = strings.TrimSpace(*input.Meaning)
-		}
-		if row.CreatedBy != JargonCreatedByManual {
-			row.CreatedBy = JargonCreatedByManual
 		}
 	}
 	if input.IsJargon != nil || input.HasIsJargon {
@@ -173,14 +173,24 @@ func updateMaterializedJargonTx(tx *gorm.DB, id int64, input JargonUpdateInput) 
 			row.IsJargon = &value
 		}
 	}
+	if input.CreatedBy != nil {
+		row.CreatedBy = *input.CreatedBy
+		if input.AllowUpdate == nil {
+			row.AllowUpdate = row.CreatedBy != JargonCreatedByManual
+		}
+	}
 	if input.AllowUpdate != nil {
 		row.AllowUpdate = *input.AllowUpdate
+	}
+	if row.ScopeKind == "global" && row.AllowUpdate {
+		row.IsComplete = false
 	}
 	row.Revision++
 	row.UpdatedTimestamp = time.Now()
 	result := tx.Model(&Jargon{}).Where("id=? AND archived=FALSE AND revision=?", id, row.Revision-1).Updates(map[string]any{
 		"meaning": row.Meaning, "is_jargon": row.IsJargon, "allow_update": row.AllowUpdate,
-		"created_by": row.CreatedBy, "revision": row.Revision, "updated_timestamp": row.UpdatedTimestamp,
+		"created_by": row.CreatedBy, "is_complete": row.IsComplete,
+		"revision": row.Revision, "updated_timestamp": row.UpdatedTimestamp,
 	})
 	if result.Error != nil {
 		return result.Error
