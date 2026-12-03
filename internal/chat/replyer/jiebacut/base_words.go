@@ -34,36 +34,27 @@ func VisitDefaultWords(visit func(string, float64)) error {
 
 // BaseFrequency 返回加载用户词典之前的词频。
 func (d *Dictionary) BaseFrequency(word string) float64 {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.baseFrequencyLocked(word)
-}
-
-func (d *Dictionary) baseFrequencyLocked(word string) float64 {
-	if n, changed := d.baseOverrides[word]; changed {
-		return n
-	}
-	return d.freq[word]
+	frequency, _ := d.base.frequency(word)
+	return frequency
 }
 
 // MatchBaseWords 以每个位置的候选顺序遍历词典，提前淘汰不在词典中的前缀。
 func (d *Dictionary) MatchBaseWords(ctx context.Context, positions [][]rune, visit func(string, float64)) error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
 	var walk func(int, []byte) error
 	walk = func(i int, prefix []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if i == len(positions) {
-			if word := string(prefix); d.baseFrequencyLocked(word) > 0 {
-				visit(word, d.baseFrequencyLocked(word))
+			word := string(prefix)
+			if frequency := d.BaseFrequency(word); frequency > 0 {
+				visit(word, frequency)
 			}
 			return nil
 		}
 		for _, char := range positions[i] {
 			candidate := append(prefix, string(char)...)
-			if _, exists := d.freq[string(candidate)]; exists {
+			if _, exists := d.base.frequency(string(candidate)); exists {
 				if err := walk(i+1, candidate); err != nil {
 					return err
 				}

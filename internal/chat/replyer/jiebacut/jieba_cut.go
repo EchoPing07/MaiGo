@@ -22,9 +22,12 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/wangbin/jiebago/finalseg"
 )
@@ -41,19 +44,57 @@ var (
 
 // Dictionary 对应 jieba.Tokenizer 的 FREQ 与 total
 //
-// mu 保护 freq/total/logTotal：词典是进程级共享对象，用户词典加载会写入，
-// 而分词在多个请求 goroutine 上并发读，Python 靠 GIL 保证一致，Go 必须显式加锁。
+// 基础词表只读共享，mu 保护用户词条及总词频。
 type Dictionary struct {
-	mu            sync.RWMutex
-	freq          map[string]float64
-	baseOverrides map[string]float64
-	total         float64
-	logTotal      float64
+	base     packedDictionary
+	mu       sync.RWMutex
+	user     map[string]float64
+	total    float64
+	logTotal float64
+}
+
+type packedDictionary struct {
+	words       string
+	ends        []uint32
+	frequencies []float64
+	first       [257]uint32
+	second      [1<<16 + 1]uint32
+}
+
+func (d *packedDictionary) frequency(word string) (float64, bool) {
+	if word == "" {
+		return 0, false
+	}
+	start, end := d.first[word[0]], d.first[int(word[0])+1]
+	if len(word) > 1 {
+		bucket := int(word[0])<<8 | int(word[1])
+		start, end = d.second[bucket], d.second[bucket+1]
+	}
+	i := start + uint32(sort.Search(int(end-start), func(i int) bool {
+		row := start + uint32(i)
+		return d.words[d.ends[row]:d.ends[row+1]] >= word
+	}))
+	if i == end {
+		return 0, false
+	}
+	candidate := d.words[d.ends[i]:d.ends[i+1]]
+	if candidate == word {
+		return d.frequencies[i], true
+	}
+	return 0, strings.HasPrefix(candidate, word) && utf8.ValidString(word)
+}
+
+func (d *Dictionary) frequencyLocked(word string) (float64, bool) {
+	if frequency, ok := d.user[word]; ok {
+		return frequency, true
+	}
+	return d.base.frequency(word)
 }
 
 // NewDictionary 从 jieba dict.txt 结构（每行 词语 频次 [词性]）加载词典
 func NewDictionary(r io.Reader) (*Dictionary, error) {
-	d := &Dictionary{freq: make(map[string]float64, 400000)}
+	d := &Dictionary{}
+	frequencies := make(map[string]float64)
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -73,14 +114,16 @@ func NewDictionary(r io.Reader) (*Dictionary, error) {
 		if word == "" || freq <= 0 {
 			continue
 		}
-		d.freq[word] += freq
+		frequencies[word] += freq
 		d.total += freq
-		// jieba gen_pfdict：把词的全部前缀补成 0 频次，供 get_DAG 向前探词
-		runes := []rune(word)
-		for i := 1; i < len(runes); i++ {
-			prefix := string(runes[:i])
-			if _, ok := d.freq[prefix]; !ok {
-				d.freq[prefix] = 0
+		// UTF-8 异常词条的前缀按解码后的字符匹配。
+		if !utf8.ValidString(word) {
+			runes := []rune(word)
+			for i := 1; i < len(runes); i++ {
+				prefix := string(runes[:i])
+				if _, ok := frequencies[prefix]; !ok {
+					frequencies[prefix] = 0
+				}
 			}
 		}
 	}
@@ -90,6 +133,38 @@ func NewDictionary(r io.Reader) (*Dictionary, error) {
 	if d.total <= 0 {
 		return nil, io.ErrUnexpectedEOF
 	}
+	words := make([]string, 0, len(frequencies))
+	bytesNeeded := uint64(0)
+	for word := range frequencies {
+		words = append(words, word)
+		bytesNeeded += uint64(len(word))
+	}
+	if bytesNeeded > math.MaxUint32 || bytesNeeded > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("jieba 词表过大")
+	}
+	slices.Sort(words)
+	var packed strings.Builder
+	packed.Grow(int(bytesNeeded))
+	d.base.ends = make([]uint32, len(words)+1)
+	d.base.frequencies = make([]float64, len(words))
+	for i, word := range words {
+		packed.WriteString(word)
+		d.base.ends[i+1] = uint32(packed.Len())
+		d.base.frequencies[i] = frequencies[word]
+		d.base.first[int(word[0])+1]++
+		bucket := int(word[0]) << 8
+		if len(word) > 1 {
+			bucket |= int(word[1])
+		}
+		d.base.second[bucket+1]++
+	}
+	for i := 1; i < len(d.base.first); i++ {
+		d.base.first[i] += d.base.first[i-1]
+	}
+	for i := 1; i < len(d.base.second); i++ {
+		d.base.second[i] += d.base.second[i-1]
+	}
+	d.base.words = packed.String()
 	d.logTotal = math.Log(d.total)
 	return d, nil
 }
@@ -123,8 +198,7 @@ func DefaultDictionary() (*Dictionary, error) {
 func (d *Dictionary) Frequency(word string) (float64, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	freq, ok := d.freq[word]
-	return freq, ok
+	return d.frequencyLocked(word)
 }
 
 // Total 返回词频总和
@@ -146,11 +220,8 @@ func (d *Dictionary) AddWord(word string, freq *float64) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.baseOverrides == nil {
-		d.baseOverrides = make(map[string]float64)
-	}
-	if _, replaced := d.baseOverrides[word]; !replaced {
-		d.baseOverrides[word] = d.freq[word]
+	if d.user == nil {
+		d.user = make(map[string]float64)
 	}
 
 	value := 0.0
@@ -159,12 +230,19 @@ func (d *Dictionary) AddWord(word string, freq *float64) error {
 	} else {
 		value = d.suggestFreqLocked(word)
 	}
-	d.freq[word] = value
+	d.user[word] = value
 	d.total += value
-	for i := 1; i < len([]rune(word)); i++ {
-		prefix := string([]rune(word)[:i])
-		if _, ok := d.freq[prefix]; !ok {
-			d.freq[prefix] = 0
+	prefixSource := word
+	if !utf8.ValidString(word) {
+		prefixSource = string([]rune(word))
+	}
+	for i := range prefixSource {
+		if i == 0 {
+			continue
+		}
+		prefix := prefixSource[:i]
+		if _, ok := d.frequencyLocked(prefix); !ok {
+			d.user[prefix] = 0
 		}
 	}
 	if d.total > 0 {
@@ -180,14 +258,14 @@ func (d *Dictionary) suggestFreqLocked(word string) float64 {
 	ftotal := d.total
 	freq := 1.0
 	for _, seg := range d.cutLocked(word) {
-		segFreq, ok := d.freq[seg]
+		segFreq, ok := d.frequencyLocked(seg)
 		if !ok || segFreq == 0 {
 			segFreq = 1
 		}
 		freq *= segFreq / ftotal
 	}
 	computed := float64(int(freq*d.total) + 1)
-	if existing, ok := d.freq[word]; ok && existing > computed {
+	if existing, ok := d.frequencyLocked(word); ok && existing > computed {
 		return existing
 	}
 	return computed
@@ -241,7 +319,7 @@ func (d *Dictionary) cutForSearch(sentence string, tokenize bool) []string {
 		if len(runes) > 2 {
 			for i := 0; i < len(runes)-1; i++ {
 				gram := string(runes[i : i+2])
-				if freq, ok := d.freq[gram]; ok && freq > 0 {
+				if freq, ok := d.frequencyLocked(gram); ok && freq > 0 {
 					out = append(out, gram)
 				}
 			}
@@ -249,7 +327,7 @@ func (d *Dictionary) cutForSearch(sentence string, tokenize bool) []string {
 		if len(runes) > 3 {
 			for i := 0; i < len(runes)-2; i++ {
 				gram := string(runes[i : i+3])
-				if freq, ok := d.freq[gram]; ok && freq > 0 {
+				if freq, ok := d.frequencyLocked(gram); ok && freq > 0 {
 					out = append(out, gram)
 				}
 			}
@@ -285,12 +363,17 @@ type dagRoute struct {
 func (d *Dictionary) cutDAG(sentence string) []string {
 	runes := []rune(sentence)
 	n := len(runes)
+	offsets := make([]int, 0, n+1)
+	for i := range sentence {
+		offsets = append(offsets, i)
+	}
+	offsets = append(offsets, len(sentence))
 	routes := make([]dagRoute, n+1)
 	for idx := n - 1; idx >= 0; idx-- {
 		best := dagRoute{frequency: math.Inf(-1), index: idx}
 		for x := idx; x < n; x++ {
-			frag := string(runes[idx : x+1])
-			freq, ok := d.freq[frag]
+			frag := sentence[offsets[idx]:offsets[x+1]]
+			freq, ok := d.frequencyLocked(frag)
 			if !ok {
 				break
 			}
@@ -336,7 +419,7 @@ func (d *Dictionary) flushBuffer(buf []rune) []string {
 		return []string{string(buf)}
 	}
 	word := string(buf)
-	if freq, ok := d.freq[word]; !ok || freq == 0 {
+	if freq, ok := d.frequencyLocked(word); !ok || freq == 0 {
 		return finalsegCut(word)
 	}
 	out := make([]string, len(buf))
