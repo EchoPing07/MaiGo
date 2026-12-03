@@ -87,6 +87,7 @@ type IngestService interface {
 // SearchService 对齐 MemorySearchService
 type SearchService interface {
 	SearchMemory(ctx context.Context, request KernelSearchRequest) (map[string]any, error)
+	RetrieveRecentChatContext(ctx context.Context, request KernelRecentChatContextRequest) (map[string]any, error)
 	AggregateSearch(ctx context.Context, query string, limit int, request KernelSearchRequest) (map[string]any, error)
 	AggregateTime(ctx context.Context, query string, limit int, request KernelSearchRequest, window NormalizedSearchTimeWindow) (map[string]any, error)
 	AggregateEpisode(ctx context.Context, query string, limit int, request KernelSearchRequest, window NormalizedSearchTimeWindow) (map[string]any, error)

@@ -39,6 +39,18 @@ func (a *searchAdapter) SearchMemory(ctx context.Context, request memruntime.Ker
 	})
 }
 
+func (a *searchAdapter) RetrieveRecentChatContext(ctx context.Context, request memruntime.KernelRecentChatContextRequest) (map[string]any, error) {
+	return a.inner.RetrieveRecentChatContext(ctx, services.SearchMemoryRecentChatContextRequest{
+		Messages:      request.Messages,
+		ChatID:        request.ChatID,
+		GroupID:       request.GroupID,
+		Limit:         request.Limit,
+		WindowSize:    request.WindowSize,
+		SharedChatIDs: request.SharedChatIDs,
+		RespectFilter: respectFilterBool(request.RespectFilter),
+	})
+}
+
 // AggregateSearch 对齐 _aggregate_search
 func (a *searchAdapter) AggregateSearch(ctx context.Context, query string, limit int, request memruntime.KernelSearchRequest) (map[string]any, error) {
 	payload, err := a.inner.SearchExecutionOnce(ctx, a.aggregateParams("search", query, limit, request, nil, nil))

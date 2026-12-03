@@ -42,6 +42,16 @@ type SearchRequest struct {
 	GroupID          string
 }
 
+// RecentChatContextRequest 对应 retrieve_recent_chat_context
+type RecentChatContextRequest struct {
+	Messages   []string
+	ChatID     string
+	GroupID    string
+	Limit      int
+	WindowSize int
+	CrossChat  bool
+}
+
 // ReadRequest 读单条记忆；id 可能是 episode/paragraph id
 type ReadRequest struct {
 	ID        uint

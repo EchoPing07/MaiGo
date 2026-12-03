@@ -16,6 +16,7 @@ import "context"
 type Host interface {
 	IngestMessage(ctx context.Context, req IngestMessageRequest) (IngestResult, error)
 	Search(ctx context.Context, req SearchRequest) (SearchResult, error)
+	RetrieveRecentChatContext(ctx context.Context, req RecentChatContextRequest) (SearchResult, error)
 	Read(ctx context.Context, req ReadRequest) (ReadResult, error)
 	AdminList(ctx context.Context, req AdminListRequest) (AdminListResult, error)
 	Health(ctx context.Context) (HealthResult, error)
@@ -36,6 +37,13 @@ func (DisabledHost) Search(context.Context, SearchRequest) (SearchResult, error)
 	return SearchResult{
 		Success: true, Disabled: true, Reason: reasonDisabled,
 		Summary: "", Hits: nil, Filtered: false,
+	}, nil
+}
+
+func (DisabledHost) RetrieveRecentChatContext(context.Context, RecentChatContextRequest) (SearchResult, error) {
+	return SearchResult{
+		Success: true, Disabled: true, Reason: reasonDisabled,
+		Summary: "", Hits: []Hit{}, Filtered: false, RetrievalStatus: "unavailable",
 	}, nil
 }
 

@@ -94,6 +94,15 @@ func (k *Kernel) SearchMemory(ctx context.Context, request KernelSearchRequest) 
 	return k.services.Search.SearchMemory(ctx, request)
 }
 
+// RetrieveRecentChatContext 对齐群聊近期上下文检索
+func (k *Kernel) RetrieveRecentChatContext(ctx context.Context, request KernelRecentChatContextRequest) (map[string]any, error) {
+	if k.services.Search == nil {
+		return map[string]any{}, nil
+	}
+	request.RespectFilter = boolPtrValue(respectFilterOrDefault(request.RespectFilter))
+	return k.services.Search.RetrieveRecentChatContext(ctx, request)
+}
+
 // EmptyPersonProfileResponse 对齐 _empty_person_profile_response
 func EmptyPersonProfileResponse(personID string, personName string) map[string]any {
 	return map[string]any{

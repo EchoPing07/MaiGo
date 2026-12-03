@@ -18,6 +18,17 @@ type KernelSearchRequest struct {
 	GroupID       string
 }
 
+// KernelRecentChatContextRequest 对应 TopicGraphRetriever 群聊请求
+type KernelRecentChatContextRequest struct {
+	Messages      []string
+	ChatID        string
+	GroupID       string
+	Limit         int
+	WindowSize    int
+	SharedChatIDs []string
+	RespectFilter *bool
+}
+
 // NewKernelSearchRequest 返回与 Python dataclass 默认值一致的请求
 func NewKernelSearchRequest() KernelSearchRequest {
 	enabled := true

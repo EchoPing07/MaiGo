@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -20,7 +19,6 @@ import (
 	"MaiGo/internal/maisaka"
 	maisakamemory "MaiGo/internal/maisaka/memory"
 	"MaiGo/internal/prompt"
-	"MaiGo/internal/services"
 
 	"github.com/bytedance/sonic"
 	"github.com/cloudwego/eino/components/model"
@@ -246,41 +244,38 @@ func (s *agentHeuristicMemoryService) SearchRecentGroupMemory(ctx context.Contex
 		return nil, fmt.Errorf("群聊记忆召回缺少真实会话 ID")
 	}
 	groupID := strconv.FormatInt(s.session.targetID, 10)
-	sharedChatIDs := []string{}
-	if instance.Bot.AMemorix.Integration.HeuristicMemoryCrossChatEnabled {
-		scope, _, err := services.ResolveSharingScope(chatID, "memory")
-		if err != nil {
-			return nil, err
-		}
-		sharedChatIDs = make([]string, 0, len(scope))
-		for sessionID := range scope {
-			sharedChatIDs = append(sharedChatIDs, sessionID)
-		}
-		sort.Strings(sharedChatIDs)
-	}
 	if limit <= 0 {
 		limit = firstPositiveInt(instance.Bot.AMemorix.Integration.HeuristicMemoryRecallLimit, defaultHeuristicLimit)
 	}
 	requestLimit := min(20, limit*4)
 	recent := messages[len(messages)-windowSize:]
-	query := heuristicMessageWindow(recent)
-	if query == "no text messages available" {
+	recentTexts := make([]string, 0, len(recent))
+	for _, message := range recent {
+		if text := strings.TrimSpace(message.Content); text != "" {
+			recentTexts = append(recentTexts, text)
+		}
+	}
+	if len(recentTexts) == 0 {
 		return nil, nil
 	}
-	result, err := memorix.DefaultRegistry().Host().Search(ctx, memorix.SearchRequest{
-		Query:            query,
-		Limit:            requestLimit,
-		Mode:             "search",
-		ChatID:           chatID,
-		GroupID:          groupID,
-		RespectFilter:    true,
-		SharedChatIDs:    sharedChatIDs,
-		UseExplicitScope: true,
+	result, err := memorix.DefaultRegistry().Host().RetrieveRecentChatContext(ctx, memorix.RecentChatContextRequest{
+		Messages:   recentTexts,
+		ChatID:     chatID,
+		GroupID:    groupID,
+		Limit:      requestLimit,
+		WindowSize: windowSize,
+		CrossChat:  instance.Bot.AMemorix.Integration.HeuristicMemoryCrossChatEnabled,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if !result.Success || result.Filtered {
+	if result.Success && result.RetrievalStatus == "unavailable" {
+		return nil, nil
+	}
+	if !result.Success {
+		return nil, fmt.Errorf("群聊近期记忆召回失败: %s", result.Error)
+	}
+	if result.Filtered {
 		return nil, nil
 	}
 	hits := make([]maisakamemory.MemoryHit, 0, len(result.Hits))

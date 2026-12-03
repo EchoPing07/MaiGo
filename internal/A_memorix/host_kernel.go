@@ -27,6 +27,7 @@ type HostKernel interface {
 	Close()
 
 	SearchMemory(ctx context.Context, req HostKernelSearchRequest) (map[string]any, error)
+	RetrieveRecentChatContext(ctx context.Context, req HostKernelRecentChatContextRequest) (map[string]any, error)
 	IngestSummary(ctx context.Context, params HostIngestSummaryParams) (map[string]any, error)
 	IngestText(ctx context.Context, params HostIngestTextParams) (map[string]any, error)
 	GetPersonProfile(ctx context.Context, personID, chatID string, limit int) (map[string]any, error)
@@ -67,6 +68,17 @@ type HostKernelSearchRequest struct {
 	RespectFilter bool
 	UserID        string
 	GroupID       string
+}
+
+// HostKernelRecentChatContextRequest 对照 TopicGraphRetriever 的群聊请求
+type HostKernelRecentChatContextRequest struct {
+	Messages      []string
+	ChatID        string
+	GroupID       string
+	Limit         int
+	WindowSize    int
+	SharedChatIDs []string
+	RespectFilter bool
 }
 
 // HostIngestSummaryParams 对照 core/runtime.IngestSummaryParams

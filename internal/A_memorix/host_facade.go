@@ -56,6 +56,28 @@ func (s *AMemorixHostService) Search(ctx context.Context, req SearchRequest) (Se
 	return coerceSearchResult(result), nil
 }
 
+// RetrieveRecentChatContext 对齐 memory_service.retrieve_recent_chat_context
+func (s *AMemorixHostService) RetrieveRecentChatContext(ctx context.Context, req RecentChatContextRequest) (SearchResult, error) {
+	if strings.TrimSpace(req.ChatID) == "" || strings.TrimSpace(req.GroupID) == "" {
+		return SearchResult{Success: false, Error: "群聊召回需要真实会话 ID 和群 ID", Hits: []Hit{}}, nil
+	}
+	if req.Limit <= 0 || len(req.Messages) == 0 {
+		return SearchResult{Success: true, Hits: []Hit{}}, nil
+	}
+	result, err := s.Invoke(ctx, "retrieve_recent_chat_context", map[string]any{
+		"messages":    req.Messages,
+		"chat_id":     req.ChatID,
+		"group_id":    req.GroupID,
+		"limit":       req.Limit,
+		"window_size": req.WindowSize,
+		"cross_chat":  req.CrossChat,
+	}, nil)
+	if err != nil {
+		return SearchResult{Success: false, Error: err.Error(), Hits: []Hit{}}, nil
+	}
+	return coerceSearchResult(result), nil
+}
+
 // Read 读取单条记忆；A_memorix 侧只支持 episode_id，其余显式报错不伪造
 func (s *AMemorixHostService) Read(ctx context.Context, req ReadRequest) (ReadResult, error) {
 	episodeID := strings.TrimSpace(req.EpisodeID)

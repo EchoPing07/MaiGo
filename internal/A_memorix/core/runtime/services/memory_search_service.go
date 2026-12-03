@@ -39,6 +39,18 @@ type SearchMemoryRequest struct {
 	RespectFilter bool
 	TimeStart     any
 	TimeEnd       any
+	Scope         *RetrievalScope
+}
+
+// SearchMemoryRecentChatContextRequest carries recent group messages and their visibility scope.
+type SearchMemoryRecentChatContextRequest struct {
+	Messages      []string
+	ChatID        string
+	GroupID       string
+	Limit         int
+	WindowSize    int
+	SharedChatIDs []string
+	RespectFilter bool
 }
 
 // SearchExecutionRequest 对齐 SearchExecutionRequest
@@ -92,6 +104,8 @@ type SearchDeps struct {
 	ResolveRetrievalScope func(ctx context.Context, chatID string, sharedChatIDs []string) (*RetrievalScope, error)
 	// ExecuteSearch 执行单次检索
 	ExecuteSearch func(ctx context.Context, request SearchExecutionRequest) (SearchExecutionResult, error)
+	// ExecuteRecentChatContext 用近期消息执行图增强召回
+	ExecuteRecentChatContext func(ctx context.Context, messages []string, windowSize int, topK int, scope *RetrievalScope) ([]map[string]any, error)
 	// EpisodeQueryForChatScope 按聊天范围查询 episode
 	EpisodeQueryForChatScope func(ctx context.Context, params map[string]any) (any, error)
 	// AggregateExecute 执行聚合查询
@@ -150,8 +164,8 @@ func (s *MemorySearchService) SearchMemory(ctx context.Context, request SearchMe
 			sharedChatIDs = append(sharedChatIDs, trimmed)
 		}
 	}
-	var scope *RetrievalScope
-	if s.deps.ResolveRetrievalScope != nil {
+	scope := request.Scope
+	if scope == nil && s.deps.ResolveRetrievalScope != nil {
 		var scopeErr error
 		scope, scopeErr = s.deps.ResolveRetrievalScope(ctx, request.ChatID, sharedChatIDs)
 		if scopeErr != nil {
@@ -267,6 +281,74 @@ func (s *MemorySearchService) SearchMemory(ctx context.Context, request SearchMe
 		filtered = s.filterHitsByRetrievalTypeScope(filtered, request.ChatID, request.GroupID, request.UserID)
 	}
 	return s.finalizeSearchResponse(ctx, limitHits(filtered, limit))
+}
+
+// RetrieveRecentChatContext implements the grouped-chat retrieval component.
+func (s *MemorySearchService) RetrieveRecentChatContext(ctx context.Context, request SearchMemoryRecentChatContextRequest) (map[string]any, error) {
+	chatID := strings.TrimSpace(request.ChatID)
+	groupID := strings.TrimSpace(request.GroupID)
+	if chatID == "" || groupID == "" {
+		return nil, fmt.Errorf("群聊召回需要真实会话 ID 和群 ID")
+	}
+	limit := request.Limit
+	if limit <= 0 || len(request.Messages) == 0 {
+		return s.withStatus(map[string]any{"summary": "", "hits": []map[string]any{}, "filtered": false}), nil
+	}
+	if s.deps.IsChatFiltered != nil && s.deps.IsChatFiltered(request.RespectFilter, chatID, groupID, "") {
+		return s.withStatus(map[string]any{"summary": "", "hits": []map[string]any{}, "filtered": true}), nil
+	}
+	if s.deps.Initialize != nil {
+		if err := s.deps.Initialize(ctx); err != nil {
+			return nil, err
+		}
+	}
+	status := map[string]any{}
+	if s.deps.RuntimeCapabilityStatus != nil {
+		status = s.deps.RuntimeCapabilityStatus()
+	}
+	available := map[string]struct{}{}
+	for _, channel := range asStringList(status["available_channels"]) {
+		available[channel] = struct{}{}
+	}
+	for _, required := range []string{"embedding", "vector_read", "graph", "metadata"} {
+		if _, ok := available[required]; !ok {
+			return map[string]any{
+				"success": false, "summary": "", "hits": []map[string]any{},
+				"error": "topic_graph_unavailable", "retrieval_status": "unavailable",
+			}, nil
+		}
+	}
+	var scope *RetrievalScope
+	if s.deps.ResolveRetrievalScope != nil {
+		resolved, err := s.deps.ResolveRetrievalScope(ctx, chatID, request.SharedChatIDs)
+		if err != nil {
+			return nil, err
+		}
+		scope = resolved
+	}
+	if scope == nil || len(scope.ParagraphIDs) == 0 {
+		return s.withStatus(map[string]any{"summary": "", "hits": []map[string]any{}, "filtered": false}), nil
+	}
+	if s.deps.ExecuteRecentChatContext == nil {
+		return map[string]any{
+			"success": false, "summary": "", "hits": []map[string]any{},
+			"error": "topic_graph_unavailable", "retrieval_status": "unavailable",
+		}, nil
+	}
+	windowSize := request.WindowSize
+	if windowSize < 1 {
+		windowSize = 20
+	}
+	hits, err := s.deps.ExecuteRecentChatContext(ctx, request.Messages, windowSize, limit, scope)
+	if err != nil {
+		return nil, err
+	}
+	hits = filterHitsByRetrievalScope(hits, scope)
+	hits = s.filterHits(hits, "")
+	hits = s.filterUserVisibleHits(hits)
+	hits = s.filterHitsByRetrievalTypeScope(hits, chatID, groupID, "")
+	hits = limitHits(hits, limit)
+	return s.finalizeSearchResponse(ctx, hits)
 }
 
 // retrievalScopeFromValue 安全地把 payload 值还原为检索范围，缺失或类型不符返回 nil

@@ -87,10 +87,11 @@ func (h FailedHost) response(component string) map[string]any {
 		"message": h.failureMessage(),
 	}, status)
 	switch component {
-	case "search_memory":
+	case "search_memory", "retrieve_recent_chat_context":
 		base["summary"] = ""
 		base["hits"] = []any{}
 		base["filtered"] = false
+		base["retrieval_status"] = "unavailable"
 	case "ingest_summary", "ingest_text":
 		base["success"] = false
 		base["queued"] = false
@@ -117,6 +118,10 @@ func (h FailedHost) Search(_ context.Context, req SearchRequest) (SearchResult, 
 		return SearchResult{Success: true, Hits: []Hit{}}, nil
 	}
 	return coerceSearchResult(h.response("search_memory")), nil
+}
+
+func (h FailedHost) RetrieveRecentChatContext(context.Context, RecentChatContextRequest) (SearchResult, error) {
+	return coerceSearchResult(h.response("retrieve_recent_chat_context")), nil
 }
 
 func (h FailedHost) Read(context.Context, ReadRequest) (ReadResult, error) {

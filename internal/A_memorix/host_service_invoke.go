@@ -100,6 +100,8 @@ func (s *AMemorixHostService) invokeWithoutGate(ctx context.Context, component s
 		return migrator.ChatMemoryMigration(action, args)
 	case "search_memory":
 		return s.invokeSearchMemory(ctx, kernel, payload)
+	case "retrieve_recent_chat_context":
+		return s.invokeRecentChatContext(ctx, kernel, payload)
 	case "enqueue_feedback_task":
 		return kernel.EnqueueFeedbackTask(ctx, map[string]any{
 			"query_tool_id":      payloadString(payload, "query_tool_id"),
@@ -189,6 +191,28 @@ func (s *AMemorixHostService) invokeSearchMemory(ctx context.Context, kernel Hos
 	return kernel.SearchMemory(ctx, req)
 }
 
+func (s *AMemorixHostService) invokeRecentChatContext(ctx context.Context, kernel HostKernel, payload map[string]any) (any, error) {
+	chatID := strings.TrimSpace(payloadString(payload, "chat_id"))
+	groupID := strings.TrimSpace(payloadString(payload, "group_id"))
+	if chatID == "" || groupID == "" {
+		return nil, errors.New("群聊召回需要真实会话 ID 和群 ID")
+	}
+	sharedChatIDs := []string{}
+	if payloadBool(payload, "cross_chat", false) {
+		sharedChatIDs, _ = s.sharedMemoryScope(chatID)
+		sort.Strings(sharedChatIDs)
+	}
+	return kernel.RetrieveRecentChatContext(ctx, HostKernelRecentChatContextRequest{
+		Messages:      payloadStrings(payload, "messages"),
+		ChatID:        chatID,
+		GroupID:       groupID,
+		Limit:         payloadInt(payload, "limit", 10),
+		WindowSize:    payloadInt(payload, "window_size", 20),
+		SharedChatIDs: sharedChatIDs,
+		RespectFilter: payloadBool(payload, "respect_filter", true),
+	})
+}
+
 func (s *AMemorixHostService) invokeImageMemory(ctx context.Context, kernel HostKernel, payload map[string]any) (any, error) {
 	action := trimLower(payloadString(payload, "action"))
 	scoped := cloneMap(payload)
@@ -243,10 +267,11 @@ func disabledComponentResponse(component string) map[string]any {
 	reason := reasonDisabled
 	message := "A_Memorix 未启用，请在长期记忆配置中开启后再使用。"
 	switch component {
-	case "search_memory":
+	case "search_memory", "retrieve_recent_chat_context":
 		return map[string]any{
 			"success": true, "disabled": true, "reason": reason,
 			"summary": "", "hits": []any{}, "filtered": false,
+			"retrieval_status": "unavailable",
 		}
 	case "ingest_summary", "ingest_text":
 		return map[string]any{
@@ -305,17 +330,18 @@ func (s *AMemorixHostService) unavailableResponse(ctx context.Context, component
 	}
 
 	success := component == "memory_runtime_admin" ||
-		(!failed && (component == "search_memory" || component == "get_person_profile" || component == "memory_stats"))
+		(!failed && (component == "search_memory" || component == "retrieve_recent_chat_context" || component == "get_person_profile" || component == "memory_stats"))
 	base := map[string]any{"success": success, "reason": reason, "message": message}
 	for key, value := range status {
 		base[key] = value
 	}
 
 	switch {
-	case component == "search_memory":
+	case component == "search_memory" || component == "retrieve_recent_chat_context":
 		base["summary"] = ""
 		base["hits"] = []any{}
 		base["filtered"] = false
+		base["retrieval_status"] = "unavailable"
 	case component == "get_person_profile":
 		base["summary"] = ""
 		base["traits"] = []any{}

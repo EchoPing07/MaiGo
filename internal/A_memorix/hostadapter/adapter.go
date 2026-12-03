@@ -104,6 +104,22 @@ func (r *RuntimeKernel) SearchMemory(ctx context.Context, req memorix.HostKernel
 	})
 }
 
+// RetrieveRecentChatContext 对齐 TopicGraphRetriever 群聊检索
+func (r *RuntimeKernel) RetrieveRecentChatContext(ctx context.Context, req memorix.HostKernelRecentChatContextRequest) (map[string]any, error) {
+	if r == nil || r.kernel == nil {
+		return nil, errors.New("A_Memorix 运行时内核未初始化")
+	}
+	return r.kernel.RetrieveRecentChatContext(ctx, memruntime.KernelRecentChatContextRequest{
+		Messages:      append([]string(nil), req.Messages...),
+		ChatID:        req.ChatID,
+		GroupID:       req.GroupID,
+		Limit:         req.Limit,
+		WindowSize:    req.WindowSize,
+		SharedChatIDs: append([]string(nil), req.SharedChatIDs...),
+		RespectFilter: hostadapterBoolPtr(req.RespectFilter),
+	})
+}
+
 // IngestSummary 对齐内核 ingest_summary
 func (r *RuntimeKernel) IngestSummary(ctx context.Context, params memorix.HostIngestSummaryParams) (map[string]any, error) {
 	if r == nil || r.kernel == nil {
