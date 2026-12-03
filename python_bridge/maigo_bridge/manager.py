@@ -17,7 +17,7 @@ from .config import BridgeConfig
 from .env_manager import DependencyError, DependencyManager
 from .log_bridge import BridgeLogHandler
 from .manifest import Manifest, ManifestError, go_native_binary, load_manifest
-from .sdk_compat import config_schema, loader
+from .sdk_compat import MaiBotPlugin, config_schema, loader
 from .sdk_compat.context import FileScope, PluginContext, current_file_scope, ensure_paths
 
 LOGGER = logging.getLogger("maigo_bridge.manager")
@@ -57,7 +57,7 @@ class PluginPackage:
 @dataclass(slots=True)
 class LoadedPlugin:
     package: PluginPackage
-    plugin: Any
+    plugin: MaiBotPlugin
     context: PluginContext
     components: list[dict[str, Any]] = field(default_factory=list)
     handlers: dict[str, tuple[str, Any]] = field(default_factory=dict)
@@ -340,15 +340,15 @@ class PluginManager:
             LOGGER.exception("加载插件 %s 源码失败", package.plugin_id)
             await self._report(package.plugin_id, "failed", f"加载失败: {exc}")
             return None
-        raw, normalized, config_error, enabled = self._load_config_with(plugin, package)
         paths = ensure_paths(
             self._data_dir(package.plugin_id),
             self._runtime_dir(package.plugin_id),
             package.source_dir,
         )
-        context = PluginContext(package.plugin_id, paths, _PluginCaller(self, package.plugin_id), normalized)
+        context = PluginContext(package.plugin_id, paths, _PluginCaller(self, package.plugin_id), {})
         plugin.set_context(context)
-        plugin.set_config(raw)
+        raw, normalized, config_error, enabled = self._load_config_with(plugin, package)
+        context.update_config(normalized)
         components, handlers, providers, provider_handlers = loader.inspect_plugin(plugin)
         loaded = LoadedPlugin(
             package=package,
@@ -366,18 +366,17 @@ class PluginManager:
         self.loaded[package.plugin_id] = loaded
         return loaded
 
-    def _load_config_with(self, plugin: Any, package: PluginPackage) -> tuple[dict[str, Any], dict[str, Any], str, bool]:
+    def _load_config_with(
+        self, plugin: MaiBotPlugin, package: PluginPackage,
+    ) -> tuple[dict[str, Any], dict[str, Any], str, bool]:
         raw: dict[str, Any] = {}
         file_error = ""
         try:
             raw = _read_toml(package.config_path)
         except ValueError as exc:
             file_error = str(exc)
-        model = getattr(type(plugin), "config_model", None)
-        normalized, error = config_schema.parse_config(model, raw)
-        if file_error:
-            error = file_error
-        return raw, normalized, error, _enabled_from_raw(raw) if raw else True
+        error = plugin.set_config(raw)
+        return raw, plugin.config_data(), file_error or error, _enabled_from_raw(raw)
 
     def _data_dir(self, plugin_id: str) -> Path:
         return self.config.resolved_data_dir() / plugin_id
@@ -389,16 +388,19 @@ class PluginManager:
 
     # ---- 注册与激活 ----
 
+    @staticmethod
+    def _webui_config_schema(loaded: LoadedPlugin) -> dict[str, Any]:
+        manifest = loaded.package.manifest
+        return loaded.plugin.get_webui_config_schema(
+            plugin_id=manifest.plugin_id,
+            plugin_name=manifest.name,
+            plugin_version=manifest.version,
+            plugin_description=manifest.description,
+            plugin_author=manifest.author,
+        )
+
     def _registration_payload(self, loaded: LoadedPlugin, include_components: bool) -> dict[str, Any]:
         manifest = loaded.package.manifest
-        model = getattr(type(loaded.plugin), "config_model", None)
-        plugin_info = {
-            "id": manifest.plugin_id,
-            "name": manifest.name,
-            "version": manifest.version,
-            "description": manifest.description,
-            "author": manifest.author,
-        }
         return {
             "plugin_id": manifest.plugin_id,
             "display_name": manifest.name,
@@ -409,8 +411,8 @@ class PluginManager:
             "capabilities_required": list(manifest.capabilities),
             "dependencies": manifest.python_requirements(),
             "config_reload_subscriptions": list(manifest.config_reload_subscriptions),
-            "default_config": config_schema.default_config(model),
-            "config_schema": config_schema.build_config_schema(model, manifest.plugin_id, plugin_info),
+            "default_config": loaded.plugin.get_default_config(),
+            "config_schema": self._webui_config_schema(loaded),
             "config_error": loaded.config_error,
             "desktop_pet_buttons": [],
         }
@@ -526,7 +528,7 @@ class PluginManager:
             return self._registration_payload(loaded, include_components=True)
         loaded = await self._require_loaded(plugin_id)
         if action == "validate_config":
-            model = getattr(type(loaded.plugin), "config_model", None)
+            model = type(loaded.plugin).get_config_model()
             normalized, error = config_schema.parse_config(model, args.get("config_data") or {})
             if error:
                 raise sdk_compat_error("E_CONFIG_INVALID", error)
@@ -554,7 +556,7 @@ class PluginManager:
         raise sdk_compat_error("E_METHOD_NOT_ALLOWED", f"未知生命周期动作: {action}")
 
     def _inspect(self, loaded: LoadedPlugin, args: dict[str, Any]) -> dict[str, Any]:
-        model = getattr(type(loaded.plugin), "config_model", None)
+        model = type(loaded.plugin).get_config_model()
         if args.get("use_provided_config"):
             raw = args.get("config_data") or {}
             error = ""
@@ -567,18 +569,11 @@ class PluginManager:
                 error = str(exc)
         normalized, normalize_error = config_schema.parse_config(model, raw)
         config_error = error or normalize_error
-        plugin_info = {
-            "id": loaded.plugin_id,
-            "name": loaded.package.manifest.name,
-            "version": loaded.package.manifest.version,
-            "description": loaded.package.manifest.description,
-            "author": loaded.package.manifest.author,
-        }
         return {
             "success": True,
             "config_error": config_error,
-            "default_config": config_schema.default_config(model),
-            "config_schema": config_schema.build_config_schema(model, loaded.plugin_id, plugin_info),
+            "default_config": loaded.plugin.get_default_config(),
+            "config_schema": self._webui_config_schema(loaded),
             "normalized_config": normalized,
             "changed": False,
             "enabled": _enabled_from_raw(raw) if raw else loaded.enabled,
@@ -590,8 +585,7 @@ class PluginManager:
             loaded.config_data = config_data
             error = loaded.plugin.set_config(config_data)
             loaded.config_error = error
-            model = getattr(type(loaded.plugin), "config_model", None)
-            loaded.normalized, _ = config_schema.parse_config(model, config_data)
+            loaded.normalized = loaded.plugin.config_data()
             loaded.context.update_config(loaded.normalized)
         source = args.get("source_dir")
         if isinstance(source, str) and source:
@@ -607,7 +601,6 @@ class PluginManager:
         loaded.normalized = normalized
         loaded.config_error = error
         loaded.enabled = enabled
-        loaded.plugin.set_config(raw)
         loaded.context.update_config(normalized)
         result = {
             "success": True,
@@ -667,9 +660,8 @@ class PluginManager:
         if scope == "self":
             error = loaded.plugin.set_config(data)
             loaded.config_data = data
-            model = getattr(type(loaded.plugin), "config_model", None)
-            loaded.normalized, normalize_error = config_schema.parse_config(model, data)
-            loaded.config_error = error or normalize_error
+            loaded.normalized = loaded.plugin.config_data()
+            loaded.config_error = error
             loaded.context.update_config(loaded.normalized)
             payload = loaded.normalized
         else:

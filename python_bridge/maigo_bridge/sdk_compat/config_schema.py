@@ -238,20 +238,27 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
     return merged
 
 
-def parse_config(
+def validate_config(
     config_model: type[PluginConfigBase] | None,
     data: dict[str, Any] | None,
-) -> tuple[dict[str, Any], str]:
-    """校验并规范化配置；返回（规范化配置, 错误文本）。"""
+) -> tuple[PluginConfigBase | dict[str, Any], dict[str, Any], str]:
     raw = data or {}
     if config_model is None:
-        return normalize_toml_value(raw), ""
+        return raw, normalize_toml_value(raw), ""
     merged = deep_merge(defaults_for_model(config_model), raw)
     try:
         instance = config_model.model_validate(merged)
     except Exception as exc:  # noqa: BLE001 - 校验错误原文回传给 WebUI
-        return normalize_toml_value(raw), str(exc)
-    return normalize_toml_value(instance.model_dump(mode="python")), ""
+        return raw, normalize_toml_value(raw), str(exc)
+    return instance, normalize_toml_value(instance.model_dump(mode="python")), ""
+
+
+def parse_config(
+    config_model: type[PluginConfigBase] | None,
+    data: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str]:
+    _, normalized, error = validate_config(config_model, data)
+    return normalized, error
 
 
 def resolve_enabled(normalized: dict[str, Any]) -> bool:
