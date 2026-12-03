@@ -42,14 +42,14 @@ func ShouldInferRecord(rec *JargonRecord) bool {
 	if rec == nil || rec.ID == 0 {
 		return false
 	}
-	if rec.CreatedBy == JargonCreatedByManual {
-		return false
-	}
-	if rec.IsComplete {
+	if !rec.AllowUpdate || (rec.IsComplete && rec.ScopeKind != "global") {
 		return false
 	}
 	count := rec.Count
 	last := rec.LastInferenceCount
+	if rec.ScopeKind == "global" && last >= 100 {
+		return count-last >= 100
+	}
 	if count < inferenceThresholds[0] || count <= last {
 		return false
 	}
@@ -187,6 +187,7 @@ func (inf *MeaningInferencer) InferMeaning(ctx context.Context, svc *JargonServi
 	}
 	rec.Meaning = state.Meaning
 	rec.IsJargon = state.IsJargon
+	rec.IsJargonSet = true
 	rec.LastInferenceCount = state.LastInferenceCount
 	rec.IsComplete = state.IsComplete
 	if err = svc.UpdateInference(ctx, *rec); err != nil {

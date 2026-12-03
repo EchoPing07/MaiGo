@@ -75,23 +75,23 @@ func newStrptimePattern(format string) *strptimePattern {
 		}
 		i++
 		directives = append(directives, format[i])
-switch format[i] {
-			case 'Y':
-				// CPython strptime 的 %Y 接受 Unicode Nd；%m/%d/%H/%M/%S 仍只要 ASCII
-				b.WriteString("((?:[0-9]|\\p{Nd}){4})")
-			case 'm':
-				b.WriteString("(1[0-2]|0[1-9]|[1-9])")
-			case 'd':
-				b.WriteString("(3[01]|[12][0-9]|0[1-9]|[1-9])")
-			case 'H':
-				b.WriteString("(2[0-3]|[0-1][0-9]|[0-9])")
-			case 'M':
-				b.WriteString("([0-5][0-9]|[0-9])")
-			case 'S':
-				b.WriteString("(6[01]|[0-5][0-9]|[0-9])")
-			default:
-				b.WriteString(regexp.QuoteMeta(string(format[i])))
-			}
+		switch format[i] {
+		case 'Y':
+			// CPython strptime 的 %Y 接受 Unicode Nd；%m/%d/%H/%M/%S 仍只要 ASCII
+			b.WriteString("((?:[0-9]|\\p{Nd}){4})")
+		case 'm':
+			b.WriteString("(1[0-2]|0[1-9]|[1-9])")
+		case 'd':
+			b.WriteString("(3[01]|[12][0-9]|0[1-9]|[1-9])")
+		case 'H':
+			b.WriteString("(2[0-3]|[0-1][0-9]|[0-9])")
+		case 'M':
+			b.WriteString("([0-5][0-9]|[0-9])")
+		case 'S':
+			b.WriteString("(6[01]|[0-5][0-9]|[0-9])")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(format[i])))
+		}
 	}
 	return &strptimePattern{regex: regexp.MustCompile(b.String()), directives: directives}
 }
@@ -539,24 +539,24 @@ func pyFloat64(value any) (float64, error) {
 		return float64(v), nil
 	case float32:
 		return float64(v), nil
-case float64:
-			return v, nil
-		case json.Number:
-			number, err := v.Float64()
-			if err != nil {
-				return 0, fmt.Errorf("could not convert %s to float", string(v))
-			}
-			return number, nil
-		case string:
-			number, err := strconv.ParseFloat(pyStrip(v), 64)
-			if err != nil {
-				return 0, fmt.Errorf("could not convert string to float: '%s'", v)
-			}
-			return number, nil
-		default:
-			return 0, fmt.Errorf("could not convert %s to float", pyStr(value))
+	case float64:
+		return v, nil
+	case json.Number:
+		number, err := v.Float64()
+		if err != nil {
+			return 0, fmt.Errorf("could not convert %s to float", string(v))
 		}
+		return number, nil
+	case string:
+		number, err := strconv.ParseFloat(pyStrip(v), 64)
+		if err != nil {
+			return 0, fmt.Errorf("could not convert string to float: '%s'", v)
+		}
+		return number, nil
+	default:
+		return 0, fmt.Errorf("could not convert %s to float", pyStr(value))
 	}
+}
 
 // pyDigitsToASCII 把 Unicode 十进制数字映射为 ASCII 数字
 // Python 的 \d 与 int()/float() 都接受任意 Nd 数字，所以先归一化再匹配

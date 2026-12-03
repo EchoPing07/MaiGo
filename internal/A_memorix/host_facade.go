@@ -36,16 +36,18 @@ func (s *AMemorixHostService) Search(ctx context.Context, req SearchRequest) (Se
 		mode = "search"
 	}
 	payload := map[string]any{
-		"query":          query,
-		"limit":          limit,
-		"mode":           mode,
-		"chat_id":        req.ChatID,
-		"person_id":      req.PersonID,
-		"time_start":     req.TimeStart,
-		"time_end":       req.TimeEnd,
-		"respect_filter": req.RespectFilter,
-		"user_id":        req.UserID,
-		"group_id":       req.GroupID,
+		"query":              query,
+		"limit":              limit,
+		"mode":               mode,
+		"chat_id":            req.ChatID,
+		"person_id":          req.PersonID,
+		"time_start":         req.TimeStart,
+		"time_end":           req.TimeEnd,
+		"respect_filter":     req.RespectFilter,
+		"user_id":            req.UserID,
+		"group_id":           req.GroupID,
+		"shared_chat_ids":    req.SharedChatIDs,
+		"use_explicit_scope": req.UseExplicitScope,
 	}
 	result, err := s.Invoke(ctx, "search_memory", payload, nil)
 	if err != nil {

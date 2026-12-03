@@ -41,6 +41,13 @@ type Jargon struct {
 	ID                 uint            `gorm:"primaryKey"`
 	Content            string          `gorm:"type:text;not null;index"`
 	EvidenceMessages   *string         `gorm:"column:evidence_messages;type:text"`
+	ScopeKind          string          `gorm:"column:scope_kind;type:text;not null;default:chat"`
+	ScopeID            string          `gorm:"column:scope_id;type:text;not null;default:''"`
+	BaselineID         *uint           `gorm:"column:baseline_id"`
+	Archived           bool            `gorm:"column:archived;not null;default:false"`
+	Revision           int             `gorm:"column:revision;not null;default:0"`
+	ContributingChats  *string         `gorm:"column:contributing_chats;type:text"`
+	AllowUpdate        bool            `gorm:"column:allow_update;not null;default:true"`
 	Meaning            string          `gorm:"type:text;not null"`
 	SessionIDDict      string          `gorm:"column:session_id_dict;type:text;not null"`
 	Count              int             `gorm:"not null;default:0"`
@@ -54,6 +61,26 @@ type Jargon struct {
 }
 
 func (Jargon) TableName() string { return "jargons" }
+
+type JargonLearningRecord struct {
+	ID         uint   `gorm:"primaryKey"`
+	Content    string `gorm:"not null"`
+	SessionID  *string
+	ScopeKind  string `gorm:"not null"`
+	ScopeID    string `gorm:"not null"`
+	Evidence   *string
+	Excerpt    string `gorm:"not null;default:''"`
+	RecordedAt *time.Time
+}
+
+func (JargonLearningRecord) TableName() string { return "jargon_learning_records" }
+
+type JargonEvidenceLink struct {
+	JargonID uint `gorm:"primaryKey"`
+	RecordID uint `gorm:"primaryKey"`
+}
+
+func (JargonEvidenceLink) TableName() string { return "jargon_evidence_links" }
 
 // HighFrequencyTerm 对应 MaiBot high_frequency_terms 表，黑话上下文匹配加权用
 type HighFrequencyTerm struct {

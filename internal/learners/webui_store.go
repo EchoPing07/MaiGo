@@ -2,7 +2,13 @@ package learners
 
 import (
 	"context"
+	"errors"
 	"time"
+)
+
+var (
+	ErrJargonRevisionConflict    = errors.New("释义已变化，请刷新后重新选择")
+	ErrJargonScopeChangeRequired = errors.New("请使用管理作用域操作修改归属")
 )
 
 // WebUIStore Dashboard 学习/资源台查询与写入入口；GORM 实现见 webui_gorm.go，测试可注入内存实现
@@ -228,6 +234,9 @@ type JargonWebUIQuery struct {
 	Search       string
 	SessionID    string
 	SessionIDs   []string
+	GroupID      string
+	Grouped      bool
+	Compact      bool
 	JargonStatus string // confirmed_jargon / confirmed_not_jargon / manual_jargon / pending / ""
 	IsJargon     *bool
 	IsComplete   *bool
@@ -244,10 +253,23 @@ type JargonWebUIRow struct {
 	ChatNames            []string
 	ChatName             string
 	Count                int
-	IsJargon             bool
+	IsJargon             *bool
 	IsLegacyEmptyMeaning bool
+	JargonStatus         string
 	IsComplete           bool
 	IsGlobal             bool
+	ScopeKind            string
+	ScopeID              string
+	ScopeName            string
+	BaselineID           *uint
+	Archived             bool
+	Revision             int
+	LastInferenceCount   int
+	AllowUpdate          bool
+	ContributingChats    []string
+	ScopeIDs             []uint
+	ScopeVersions        []JargonWebUIRow
+	MeaningCount         int
 	CreatedBy            JargonCreatedBy
 	CreatedTimestamp     time.Time
 	UpdatedTimestamp     time.Time
@@ -279,6 +301,7 @@ type JargonChat struct {
 
 // JargonCreateInput 新建黑话
 type JargonCreateInput struct {
+	GroupID    string
 	Content    string
 	Meaning    string
 	SessionIDs []string
@@ -287,27 +310,31 @@ type JargonCreateInput struct {
 
 // JargonUpdateInput 增量更新黑话
 type JargonUpdateInput struct {
-	Content       *string
-	Meaning       *string
-	HasMeaning    bool
-	SessionIDs    []string
-	HasSessionIDs bool
-	SessionID     *string
-	HasSessionID  bool
-	IsGlobal      *bool
-	IsJargon      *bool
-	HasIsJargon   bool
-	CreatedBy     *JargonCreatedBy
+	Content           *string
+	Meaning           *string
+	HasMeaning        bool
+	SessionIDs        []string
+	HasSessionIDs     bool
+	SessionID         *string
+	HasSessionID      bool
+	IsGlobal          *bool
+	IsJargon          *bool
+	HasIsJargon       bool
+	CreatedBy         *JargonCreatedBy
+	AllowUpdate       *bool
+	ExpectedRevision  *int
+	AllScopeRevisions map[uint]int
 }
 
 // JargonImportItem 黑话导入条目
 type JargonImportItem struct {
-	Content    string
-	Meaning    string
-	Count      int
-	IsJargon   bool
-	IsComplete bool
-	IsGlobal   bool
+	Content     string
+	Meaning     string
+	Count       int
+	IsJargon    *bool
+	IsComplete  bool
+	IsGlobal    bool
+	AllowUpdate *bool
 }
 
 // JargonImportInput 黑话导入请求
@@ -329,14 +356,16 @@ type JargonExportQuery struct {
 
 // JargonExportRow 黑话导出条目
 type JargonExportRow struct {
-	Content    string
-	Meaning    string
-	Count      int
-	IsJargon   bool
-	IsComplete bool
-	IsGlobal   bool
-	CreatedBy  JargonCreatedBy
-	Targets    []JargonTarget
+	Content     string
+	Meaning     string
+	Count       int
+	IsJargon    *bool
+	IsComplete  bool
+	IsGlobal    bool
+	CreatedBy   JargonCreatedBy
+	ScopeKind   string
+	AllowUpdate bool
+	Targets     []JargonTarget
 }
 
 // JargonTarget 导出聊天目标，对齐 JargonTargetInfo

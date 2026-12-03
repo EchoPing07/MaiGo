@@ -78,12 +78,20 @@ type JargonRecord struct {
 	SessionCounts      map[string]int
 	Count              int
 	IsJargon           bool
+	IsJargonSet        bool
 	IsComplete         bool
 	IsGlobal           bool
 	LastInferenceCount int
 	CreatedBy          JargonCreatedBy
 	CreatedTimestamp   time.Time
 	UpdatedTimestamp   time.Time
+	ScopeKind          string
+	ScopeID            string
+	BaselineID         *uint
+	Archived           bool
+	Revision           int
+	ContributingChats  []string
+	AllowUpdate        bool
 }
 
 // JargonEvidenceRef 黑话证据消息引用，对齐 evidence_messages 内的 {platform,message_id}

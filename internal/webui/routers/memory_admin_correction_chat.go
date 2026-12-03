@@ -11,8 +11,8 @@ import (
 
 	"gorm.io/gorm"
 
-	"MaiGo/internal/webui/routers/chat"
 	"MaiGo/internal/chat/session"
+	"MaiGo/internal/webui/routers/chat"
 )
 
 func normalizeMemoryCorrectionChatLookup(value any) string {

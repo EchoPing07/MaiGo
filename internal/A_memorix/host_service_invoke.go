@@ -155,6 +155,10 @@ func (s *AMemorixHostService) invokeWithoutGate(ctx context.Context, component s
 func (s *AMemorixHostService) invokeSearchMemory(ctx context.Context, kernel HostKernel, payload map[string]any) (any, error) {
 	chatID := strings.TrimSpace(payloadString(payload, "chat_id"))
 	sharedChatIDs, global := s.sharedMemoryScope(chatID)
+	if payloadBool(payload, "use_explicit_scope", false) {
+		sharedChatIDs = anyToStringSliceOrEmpty(payload["shared_chat_ids"])
+		global = false
+	}
 
 	searchChatID := chatID
 	if global {
@@ -481,12 +485,13 @@ func coerceSearchResult(result any) SearchResult {
 		success = payloadBool(payload, "success", false)
 	}
 	out := SearchResult{
-		Success:  success,
-		Error:    errorText,
-		Summary:  anyToString(payload["summary"]),
-		Filtered: payloadBool(payload, "filtered", false),
-		Disabled: payloadBool(payload, "disabled", false),
-		Reason:   anyToString(payload["reason"]),
+		Success:         success,
+		Error:           errorText,
+		Summary:         anyToString(payload["summary"]),
+		Filtered:        payloadBool(payload, "filtered", false),
+		Disabled:        payloadBool(payload, "disabled", false),
+		Reason:          anyToString(payload["reason"]),
+		RetrievalStatus: anyToString(payload["retrieval_status"]),
 	}
 	for _, item := range anySlice(payload["hits"]) {
 		mapped := anyToMap(item)

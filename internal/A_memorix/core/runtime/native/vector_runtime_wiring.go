@@ -22,10 +22,10 @@ func (r *Runtime) recoverEmbeddingOnce(ctx context.Context, sampleText string) (
 // vectorRuntimeDeps 绑定向量重建、回填与运行时管理动作
 func (r *Runtime) vectorRuntimeDeps() services.VectorRuntimeDeps {
 	return services.VectorRuntimeDeps{
-		Metadata: func() *storage.Store { return r.metadataStore },
+		Metadata:   func() *storage.Store { return r.metadataStore },
 		Cfg:        r.kernel.Cfg,
 		FullConfig: r.kernel.Config,
-		Persist:  r.persistKernel,
+		Persist:    r.persistKernel,
 		StoredVectorDimension: func() *int {
 			return r.kernel.StoredVectorDimension(r.vectorStore)
 		},

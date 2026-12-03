@@ -3,13 +3,13 @@ package webuiapi
 // WebUI 导入、Bundle、图片记忆与检索调优路由
 
 import (
+	"MaiGo/internal/webui/routers/chat"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"MaiGo/internal/webui/routers/chat"
 	"net/http"
 	"os"
 	"path/filepath"

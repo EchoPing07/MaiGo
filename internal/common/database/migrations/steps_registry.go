@@ -1,6 +1,6 @@
 package migration
 
-// migrationSteps 按版本升序注册 v18..v58
+// migrationSteps 按版本升序注册。
 // v19..v27 的行为学习表在 Python v42 被全部删除，Go v17 合并 schema 从未建模
 // 这里保留版本号与空实现，保证版本链连续且不创建最终不存在的表
 var migrationSteps = []migrationStep{
@@ -46,4 +46,8 @@ var migrationSteps = []migrationStep{
 	{57, "chat_migration", "建立在线聊天流迁移任务与复制账本", migrateV57},
 	{58, "individual_profiles", "统一人物资料并建立身份合并审计", migrateV58},
 	{59, "binary_data", "建立语音等二进制原件索引表", migrateV59},
+	{60, "emoji_lock", "为表情包添加自动替换锁定标记", migrateV60},
+	{61, "jargon_pending", "区分待推断词条与已判定的非黑话", migrateV61},
+	{62, "jargon_scopes", "建立黑话作用域、学习证据与版本迁移结构", migrateV62},
+	{63, "jargon_scope_inheritance", "按相通组规则继承黑话释义与证据", migrateV63},
 }

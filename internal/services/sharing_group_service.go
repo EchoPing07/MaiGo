@@ -182,6 +182,33 @@ func ResolveSharingScope(sessionID string, capability string) (map[string]struct
 	return result, globalScope, nil
 }
 
+// ResolveSharingGroupIDs returns enabled groups that provide a capability for a chat.
+func ResolveSharingGroupIDs(sessionID, capability string) ([]string, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil
+	}
+	sharingGroupsMu.RLock()
+	snapshot := sharingSnapshot
+	sharingGroupsMu.RUnlock()
+	if snapshot == nil {
+		return nil, errors.New("相通组服务尚未初始化")
+	}
+	ctx := context.Background()
+	groups := make([]string, 0, 1)
+	for _, group := range snapshot {
+		if !group.Enabled || !group.Capabilities[capability] {
+			continue
+		}
+		members := SharingResolvedMembers(ctx, group)
+		if _, ok := members[sessionID]; ok || SharingGroupIsGlobal(group) {
+			groups = append(groups, group.ID)
+		}
+	}
+	sort.Strings(groups)
+	return groups, nil
+}
+
 // SharingGroupIsGlobal 判断组是否命中全平台全目标通配
 func SharingGroupIsGlobal(group SharingGroupSnapshot) bool {
 	for _, rule := range group.Rules {

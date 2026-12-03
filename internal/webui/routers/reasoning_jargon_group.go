@@ -9,15 +9,15 @@ import (
 // 对齐 MaiBot reasoning_process.py 的 JARGON_UPDATE_STAGE_ORDER 与 _group_jargon_learning_update_records
 
 var jargonUpdateStageOrder = map[string]int{
-	"with_context":  0,
-	"content_only":  1,
-	"compare":       2,
+	"with_context": 0,
+	"content_only": 1,
+	"compare":      2,
 }
 
 type jargonGroupScratch struct {
-	record          *reasoningPromptFile
-	jargonName      string
-	inferenceStage  string
+	record         *reasoningPromptFile
+	jargonName     string
+	inferenceStage string
 }
 
 func isLegacyJargonLearningUpdateFile(path string) bool {

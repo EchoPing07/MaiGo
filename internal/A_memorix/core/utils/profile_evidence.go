@@ -14,7 +14,7 @@ func ProfileEvidenceTypeFromSource(source string, metadata map[string]any) strin
 	if sourceType == "person_fact" || sourceType == "chat_summary" {
 		return sourceType
 	}
-// 对齐 Python str(source or meta.get("source","") or "").strip()：
+	// 对齐 Python str(source or meta.get("source","") or "").strip()：
 	// 非空 source（含纯空白）为真值，strip 后不再回落 meta。
 	token := ""
 	if source != "" {

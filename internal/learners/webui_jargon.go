@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"MaiGo/internal/chat/session"
+	"MaiGo/internal/services"
 
 	"gorm.io/gorm"
 )
@@ -110,25 +111,66 @@ func (s *gormWebUIStore) jargonRow(ctx context.Context, row Jargon) JargonWebUIR
 		}
 	}
 	item := JargonWebUIRow{
-		ID:               row.ID,
-		Content:          row.Content,
-		Meaning:          row.Meaning,
-		SessionIDs:       order,
-		ChatNames:        chatNames,
-		Count:            row.Count,
-		IsComplete:       row.IsComplete,
-		IsGlobal:         row.IsGlobal,
-		CreatedBy:        normalizeJargonCreatedBy(row.CreatedBy),
-		CreatedTimestamp: row.CreatedTimestamp,
-		UpdatedTimestamp: row.UpdatedTimestamp,
+		ID:                 row.ID,
+		Content:            row.Content,
+		Meaning:            row.Meaning,
+		SessionIDs:         order,
+		ChatNames:          chatNames,
+		Count:              row.Count,
+		IsComplete:         row.IsComplete,
+		IsGlobal:           row.IsGlobal,
+		CreatedBy:          normalizeJargonCreatedBy(row.CreatedBy),
+		CreatedTimestamp:   row.CreatedTimestamp,
+		UpdatedTimestamp:   row.UpdatedTimestamp,
+		ScopeKind:          row.ScopeKind,
+		ScopeID:            row.ScopeID,
+		BaselineID:         row.BaselineID,
+		Archived:           row.Archived,
+		Revision:           row.Revision,
+		LastInferenceCount: row.LastInferenceCount,
+		AllowUpdate:        row.AllowUpdate,
+		ContributingChats:  ParseJargonContributingChats(row.ContributingChats),
+	}
+	switch row.ScopeKind {
+	case "chat":
+		item.ScopeName = s.ChatName(ctx, row.ScopeID)
+	case "group":
+		item.ScopeName = "已删除共享组"
+		for _, group := range services.ListSharingGroups(ctx) {
+			if group.ID == row.ScopeID {
+				item.ScopeName = group.Name
+				break
+			}
+		}
+	case "global":
+		item.ScopeName = "通用词库"
+	default:
+		item.ScopeName = fmt.Sprintf("旧记录 #%d", row.ID)
 	}
 	if len(chatNames) > 0 {
 		item.ChatName = chatNames[0]
 	}
 	isJargon := row.IsJargon != nil && *row.IsJargon
 	item.IsLegacyEmptyMeaning = isJargon && strings.TrimSpace(row.Meaning) == ""
-	item.IsJargon = isJargon && !item.IsLegacyEmptyMeaning
+	item.JargonStatus = jargonStatus(row)
+	if row.IsJargon != nil {
+		value := isJargon && !item.IsLegacyEmptyMeaning
+		item.IsJargon = &value
+	}
 	return item
+}
+
+func jargonStatus(row Jargon) string {
+	switch {
+	case row.IsJargon == nil:
+		return "pending"
+	case *row.IsJargon && strings.TrimSpace(row.Meaning) == "":
+		return "pending"
+	case *row.IsJargon:
+		return "confirmed_jargon"
+	default:
+		return "confirmed_not_jargon"
+	}
 }
 
 // jargonListScope 组装黑话列表过滤条件
@@ -152,11 +194,11 @@ func applyJargonListFilters(query *gorm.DB, q JargonWebUIQuery) *gorm.DB {
 	case "confirmed_jargon":
 		query = query.Where(effectiveJargonCondition())
 	case "confirmed_not_jargon":
-		query = query.Where(noJargonCondition())
+		query = query.Where("is_jargon IS FALSE")
 	case "manual_jargon":
 		query = query.Where("created_by = ?", JargonCreatedByManual)
 	case "pending":
-		query = query.Where(noJargonCondition())
+		query = query.Where("is_jargon IS NULL OR (is_jargon IS TRUE AND trim(coalesce(meaning, '')) = '')")
 	case "":
 		if q.IsJargon != nil {
 			if *q.IsJargon {
@@ -169,6 +211,10 @@ func applyJargonListFilters(query *gorm.DB, q JargonWebUIQuery) *gorm.DB {
 	if q.IsComplete != nil {
 		query = query.Where("is_complete = ?", *q.IsComplete)
 	}
+	if q.GroupID != "" {
+		query = query.Where("scope_kind = ? AND scope_id = ?", "group", strings.TrimSpace(q.GroupID))
+	}
+	query = query.Where("archived = ?", false)
 	if q.IsGlobal != nil {
 		query = query.Where("is_global = ?", *q.IsGlobal)
 	}
@@ -253,10 +299,6 @@ func (s *gormWebUIStore) ListJargonRows(ctx context.Context, q JargonWebUIQuery)
 		}
 		query = scoped
 	}
-	var total int64
-	if err := query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
 	page, size := normalizePage(q.Page, q.PageSize)
 	sortColumn := "updated_timestamp"
 	if strings.HasPrefix(q.SortBy, "created") {
@@ -268,51 +310,69 @@ func (s *gormWebUIStore) ListJargonRows(ctx context.Context, q JargonWebUIQuery)
 		direction = "ASC"
 	}
 	query = query.Order(sortColumn + " IS NULL").Order(sortColumn + " " + direction).Order("id " + direction)
+	if q.Grouped {
+		var allRows []Jargon
+		if err := query.Find(&allRows).Error; err != nil {
+			return nil, 0, err
+		}
+		versions := s.jargonRows(ctx, allRows)
+		grouped := make([]JargonWebUIRow, 0, len(versions))
+		indices := make(map[string]int, len(versions))
+		for _, row := range versions {
+			key := strings.ToLower(strings.TrimSpace(row.Content))
+			if index, exists := indices[key]; exists {
+				grouped[index].ScopeIDs = append(grouped[index].ScopeIDs, row.ID)
+				grouped[index].ScopeVersions = append(grouped[index].ScopeVersions, row)
+				grouped[index].MeaningCount++
+				continue
+			}
+			indices[key] = len(grouped)
+			row.ScopeIDs = []uint{row.ID}
+			row.ScopeVersions = []JargonWebUIRow{row}
+			row.MeaningCount = 1
+			grouped = append(grouped, row)
+		}
+		start := min((page-1)*size, len(grouped))
+		end := min(start+size, len(grouped))
+		return grouped[start:end], len(grouped), nil
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
 	var rows []Jargon
 	if err := query.Offset((page - 1) * size).Limit(size).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
-	out := make([]JargonWebUIRow, 0, len(rows))
+	return s.jargonRows(ctx, rows), int(total), nil
+}
+
+func (s *gormWebUIStore) jargonRows(ctx context.Context, rows []Jargon) []JargonWebUIRow {
 	sessionIDs := make([]string, 0, len(rows))
-	parsed := make([][]string, len(rows))
-	for i, row := range rows {
-		order, _, _ := parseSessionCountsOrdered(row.SessionIDDict)
-		parsed[i] = order
-		sessionIDs = append(sessionIDs, order...)
+	orderedIDs := make([][]string, len(rows))
+	for index, row := range rows {
+		orderedIDs[index], _, _ = parseSessionCountsOrdered(row.SessionIDDict)
+		sessionIDs = append(sessionIDs, orderedIDs[index]...)
 	}
 	names := s.ChatNames(ctx, sessionIDs)
-	for i, row := range rows {
-		order := parsed[i]
-		item := JargonWebUIRow{
-			ID:               row.ID,
-			Content:          row.Content,
-			Meaning:          row.Meaning,
-			SessionIDs:       order,
-			Count:            row.Count,
-			IsComplete:       row.IsComplete,
-			IsGlobal:         row.IsGlobal,
-			CreatedBy:        normalizeJargonCreatedBy(row.CreatedBy),
-			CreatedTimestamp: row.CreatedTimestamp,
-			UpdatedTimestamp: row.UpdatedTimestamp,
-		}
-		chatNames := make([]string, 0, len(order))
-		for _, id := range order {
+	items := make([]JargonWebUIRow, 0, len(rows))
+	for index, row := range rows {
+		item := s.jargonRow(ctx, row)
+		item.SessionIDs = orderedIDs[index]
+		item.ChatNames = make([]string, 0, len(item.SessionIDs))
+		for _, id := range item.SessionIDs {
 			if name := names[id]; name != "" {
-				chatNames = append(chatNames, name)
+				item.ChatNames = append(item.ChatNames, name)
 			} else {
-				chatNames = append(chatNames, truncateSessionID(id))
+				item.ChatNames = append(item.ChatNames, truncateSessionID(id))
 			}
 		}
-		item.ChatNames = chatNames
-		if len(chatNames) > 0 {
-			item.ChatName = chatNames[0]
+		if len(item.ChatNames) > 0 {
+			item.ChatName = item.ChatNames[0]
 		}
-		isJargon := row.IsJargon != nil && *row.IsJargon
-		item.IsLegacyEmptyMeaning = isJargon && strings.TrimSpace(row.Meaning) == ""
-		item.IsJargon = isJargon && !item.IsLegacyEmptyMeaning
-		out = append(out, item)
+		items = append(items, item)
 	}
-	return out, int(total), nil
+	return items
 }
 
 func (s *gormWebUIStore) GetJargonRow(ctx context.Context, id uint) (*JargonWebUIRow, error) {
@@ -329,15 +389,15 @@ func (s *gormWebUIStore) GetJargonRow(ctx context.Context, id uint) (*JargonWebU
 
 func (s *gormWebUIStore) JargonStats(ctx context.Context) (JargonStats, error) {
 	stats := JargonStats{TopChats: map[string]int{}}
-	db := s.db.WithContext(ctx)
+	db := s.db.WithContext(ctx).Model(&Jargon{}).Where("archived = ?", false)
 	var total int64
-	if err := db.Model(&Jargon{}).Count(&total).Error; err != nil {
+	if err := db.Count(&total).Error; err != nil {
 		return stats, err
 	}
 	stats.Total = int(total)
 	countWhere := func(where string, args ...any) (int, error) {
 		var n int64
-		q := db.Model(&Jargon{})
+		q := db
 		if where != "" {
 			q = q.Where(where, args...)
 		}
@@ -350,10 +410,10 @@ func (s *gormWebUIStore) JargonStats(ctx context.Context) (JargonStats, error) {
 	if stats.ConfirmedJargon, err = countWhere(effectiveJargonCondition()); err != nil {
 		return stats, err
 	}
-	if stats.ConfirmedNotJargon, err = countWhere(noJargonCondition()); err != nil {
+	if stats.ConfirmedNotJargon, err = countWhere("is_jargon IS FALSE"); err != nil {
 		return stats, err
 	}
-	if stats.Pending, err = countWhere("is_jargon IS NULL"); err != nil {
+	if stats.Pending, err = countWhere("is_jargon IS NULL OR (is_jargon IS TRUE AND trim(coalesce(meaning, '')) = '')"); err != nil {
 		return stats, err
 	}
 	if stats.ManualJargon, err = countWhere("created_by = ?", JargonCreatedByManual); err != nil {
@@ -366,7 +426,7 @@ func (s *gormWebUIStore) JargonStats(ctx context.Context) (JargonStats, error) {
 		return stats, err
 	}
 	var dicts []string
-	if err := db.Model(&Jargon{}).Pluck("session_id_dict", &dicts).Error; err != nil {
+	if err := db.Pluck("session_id_dict", &dicts).Error; err != nil {
 		return stats, err
 	}
 	counter := map[string]int{}
@@ -386,7 +446,7 @@ func (s *gormWebUIStore) JargonStats(ctx context.Context) (JargonStats, error) {
 
 func (s *gormWebUIStore) JargonChats(ctx context.Context, includeEmpty bool) ([]JargonChat, error) {
 	var rows []Jargon
-	if err := s.db.WithContext(ctx).Model(&Jargon{}).Select("session_id_dict, is_global").Find(&rows).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&Jargon{}).Select("session_id_dict, is_global").Where("archived = ?", false).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	counts := map[string]int{}
@@ -475,21 +535,36 @@ func (s *gormWebUIStore) CreateJargonRow(ctx context.Context, in JargonCreateInp
 		return nil, ErrJargonContentEmpty
 	}
 	meaning := strings.TrimSpace(in.Meaning)
-	target := make(map[string]struct{}, len(in.SessionIDs))
-	for _, id := range in.SessionIDs {
-		target[id] = struct{}{}
+	scopeKind, scopeID := "chat", ""
+	if in.IsGlobal {
+		scopeKind = "global"
+	} else if strings.TrimSpace(in.GroupID) != "" {
+		scopeKind, scopeID = "group", strings.TrimSpace(in.GroupID)
+		valid := false
+		for _, group := range services.ListSharingGroups(ctx) {
+			if group.ID == scopeID && group.Enabled && group.Capabilities["jargon"] {
+				valid = true
+				break
+			}
+		}
+		if !valid || len(in.SessionIDs) != 0 {
+			return nil, fmt.Errorf("请选择启用黑话的共享组")
+		}
+	}
+	if scopeKind == "chat" {
+		if len(in.SessionIDs) != 1 {
+			return nil, fmt.Errorf("聊天释义必须属于一个聊天")
+		}
+		scopeID = in.SessionIDs[0]
 	}
 	var created Jargon
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var same []Jargon
-		if err := tx.Where("content = ?", content).Find(&same).Error; err != nil {
+		if err := tx.Where("lower(trim(content)) = lower(trim(?)) AND scope_kind = ? AND scope_id = ? AND archived = ?", content, scopeKind, scopeID, false).Find(&same).Error; err != nil {
 			return err
 		}
 		for _, row := range same {
-			if normalizeJargonCreatedBy(row.CreatedBy) != JargonCreatedByManual {
-				continue
-			}
-			if jargonScopesOverlap(row, target, in.IsGlobal) {
+			if normalizeJargonCreatedBy(row.CreatedBy) == JargonCreatedByManual || !row.AllowUpdate {
 				return ErrJargonConflict
 			}
 		}
@@ -498,10 +573,12 @@ func (s *gormWebUIStore) CreateJargonRow(ctx context.Context, in JargonCreateInp
 			if normalizeJargonCreatedBy(row.CreatedBy) != JargonCreatedByAI {
 				continue
 			}
-			if !jargonScopesOverlap(row, target, in.IsGlobal) {
+			if row.ScopeKind != scopeKind || row.ScopeID != scopeID || row.Archived {
 				continue
 			}
-			if err := tx.Delete(&Jargon{}, row.ID).Error; err != nil {
+			row.Archived = true
+			row.Revision++
+			if err := tx.Save(&row).Error; err != nil {
 				return err
 			}
 		}
@@ -515,17 +592,24 @@ func (s *gormWebUIStore) CreateJargonRow(ctx context.Context, in JargonCreateInp
 			return err
 		}
 		isJargon := meaning != ""
+		var decision *bool
+		if isJargon {
+			decision = &isJargon
+		}
 		created = Jargon{
 			Content:          content,
 			Meaning:          meaning,
 			SessionIDDict:    raw,
 			Count:            0,
-			IsJargon:         &isJargon,
+			IsJargon:         decision,
 			IsComplete:       false,
 			IsGlobal:         in.IsGlobal,
 			CreatedBy:        JargonCreatedByManual,
 			CreatedTimestamp: now,
 			UpdatedTimestamp: now,
+			ScopeKind:        scopeKind,
+			ScopeID:          scopeID,
+			AllowUpdate:      in.IsGlobal,
 		}
 		return tx.Create(&created).Error
 	})
@@ -553,6 +637,59 @@ func jargonScopesOverlap(row Jargon, targetSessionIDs map[string]struct{}, targe
 }
 
 func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id uint, in JargonUpdateInput) (*JargonWebUIRow, error) {
+	if len(in.AllScopeRevisions) > 0 {
+		if _, ok := in.AllScopeRevisions[id]; !ok {
+			return nil, ErrJargonRevisionConflict
+		}
+		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			ids := make([]uint, 0, len(in.AllScopeRevisions))
+			for versionID := range in.AllScopeRevisions {
+				ids = append(ids, versionID)
+			}
+			var rows []Jargon
+			if err := tx.Where("id IN ? AND archived = ?", ids, false).Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) != len(ids) {
+				return ErrJargonRevisionConflict
+			}
+			for _, row := range rows {
+				if row.Revision != in.AllScopeRevisions[row.ID] {
+					return ErrJargonRevisionConflict
+				}
+				if in.Meaning != nil || in.HasMeaning {
+					row.Meaning = ""
+					if in.Meaning != nil {
+						row.Meaning = strings.TrimSpace(*in.Meaning)
+					}
+				}
+				if in.IsJargon != nil || in.HasIsJargon {
+					if in.IsJargon == nil {
+						row.IsJargon = nil
+					} else {
+						value := *in.IsJargon
+						row.IsJargon = &value
+					}
+				}
+				if in.AllowUpdate != nil {
+					row.AllowUpdate = *in.AllowUpdate
+				}
+				if row.CreatedBy != JargonCreatedByManual && (in.Meaning != nil || in.HasMeaning) {
+					row.CreatedBy = JargonCreatedByManual
+				}
+				row.Revision++
+				row.UpdatedTimestamp = time.Now()
+				if err := tx.Save(&row).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return s.GetJargonRow(ctx, id)
+	}
 	var row Jargon
 	if err := s.db.WithContext(ctx).First(&row, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -561,6 +698,12 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id uint, in Jargon
 		return nil, err
 	}
 	changed := false
+	if in.ExpectedRevision != nil && row.Revision != *in.ExpectedRevision {
+		return nil, ErrJargonRevisionConflict
+	}
+	if row.ScopeKind != "" && (in.HasSessionIDs || in.HasSessionID || (in.IsGlobal != nil && *in.IsGlobal != row.IsGlobal)) {
+		return nil, ErrJargonScopeChangeRequired
+	}
 	setSessionCount := func(ids []string) error {
 		countValue := row.Count
 		if countValue < 1 {
@@ -607,6 +750,12 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id uint, in Jargon
 	}
 	if in.IsGlobal != nil {
 		row.IsGlobal = *in.IsGlobal
+		if row.IsGlobal {
+			row.ScopeKind = "global"
+			row.ScopeID = ""
+			row.AllowUpdate = true
+			row.IsComplete = false
+		}
 		changed = true
 	}
 	if in.IsJargon != nil || in.HasIsJargon {
@@ -622,10 +771,27 @@ func (s *gormWebUIStore) UpdateJargonRow(ctx context.Context, id uint, in Jargon
 		row.CreatedBy = *in.CreatedBy
 		changed = true
 	}
+	if in.AllowUpdate != nil {
+		row.AllowUpdate = *in.AllowUpdate
+		changed = true
+	}
 	if changed {
 		row.UpdatedTimestamp = time.Now()
-		if err := s.db.WithContext(ctx).Save(&row).Error; err != nil {
-			return nil, err
+		previousRevision := row.Revision
+		row.Revision++
+		result := s.db.WithContext(ctx).Model(&Jargon{}).
+			Where("id = ? AND archived = ? AND revision = ?", row.ID, false, previousRevision).
+			Updates(map[string]any{
+				"content": row.Content, "meaning": row.Meaning, "session_id_dict": row.SessionIDDict,
+				"is_global": row.IsGlobal, "scope_kind": row.ScopeKind, "scope_id": row.ScopeID,
+				"is_jargon": row.IsJargon, "created_by": row.CreatedBy, "allow_update": row.AllowUpdate,
+				"is_complete": row.IsComplete, "revision": row.Revision, "updated_timestamp": row.UpdatedTimestamp,
+			})
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected == 0 {
+			return nil, ErrJargonRevisionConflict
 		}
 	}
 	item := s.jargonRow(ctx, row)
@@ -647,8 +813,8 @@ func (s *gormWebUIStore) SetJargonStatus(ctx context.Context, ids []uint, isJarg
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	res := s.db.WithContext(ctx).Model(&Jargon{}).Where("id IN ?", ids).
-		Updates(map[string]any{"is_jargon": isJargon, "updated_timestamp": time.Now()})
+	res := s.db.WithContext(ctx).Model(&Jargon{}).Where("id IN ? AND archived = ?", ids, false).
+		Updates(map[string]any{"is_jargon": isJargon, "revision": gorm.Expr("revision + 1"), "updated_timestamp": time.Now()})
 	if res.Error != nil {
 		return 0, res.Error
 	}
@@ -711,18 +877,37 @@ func (s *gormWebUIStore) ImportJargons(ctx context.Context, in JargonImportInput
 				count = 0
 			}
 			now := time.Now()
-			isJargon := item.IsJargon && meaning != ""
+			var isJargon *bool
+			if item.IsJargon != nil && *item.IsJargon && meaning != "" {
+				value := true
+				isJargon = &value
+			}
+			if item.IsJargon != nil && !*item.IsJargon {
+				value := false
+				isJargon = &value
+			}
 			row := Jargon{
 				Content:          content,
 				Meaning:          meaning,
 				SessionIDDict:    raw,
 				Count:            count,
-				IsJargon:         &isJargon,
+				IsJargon:         isJargon,
 				IsComplete:       item.IsComplete,
 				IsGlobal:         in.IsGlobal,
 				CreatedBy:        JargonCreatedByManual,
 				CreatedTimestamp: now,
 				UpdatedTimestamp: now,
+				ScopeKind:        "chat",
+				AllowUpdate:      item.AllowUpdate == nil || *item.AllowUpdate,
+			}
+			if in.IsGlobal {
+				row.ScopeKind = "global"
+				row.ScopeID = ""
+			} else if len(in.TargetSessionIDs) == 1 {
+				row.ScopeID = in.TargetSessionIDs[0]
+			} else {
+				row.ScopeKind = "import"
+				row.ScopeID = strings.Join(in.TargetSessionIDs, ",")
 			}
 			if err := tx.Create(&row).Error; err != nil {
 				return err
@@ -766,13 +951,15 @@ func (s *gormWebUIStore) ExportJargons(ctx context.Context, q JargonExportQuery)
 	out := make([]JargonExportRow, 0, len(rows))
 	for _, row := range rows {
 		item := JargonExportRow{
-			Content:    row.Content,
-			Meaning:    row.Meaning,
-			Count:      row.Count,
-			IsJargon:   row.IsJargon != nil && *row.IsJargon,
-			IsComplete: row.IsComplete,
-			IsGlobal:   row.IsGlobal,
-			CreatedBy:  normalizeJargonCreatedBy(row.CreatedBy),
+			Content:     row.Content,
+			Meaning:     row.Meaning,
+			Count:       row.Count,
+			IsJargon:    row.IsJargon,
+			IsComplete:  row.IsComplete,
+			IsGlobal:    row.IsGlobal,
+			CreatedBy:   normalizeJargonCreatedBy(row.CreatedBy),
+			ScopeKind:   row.ScopeKind,
+			AllowUpdate: row.AllowUpdate,
 		}
 		if q.IncludeChatInfo {
 			order, counts, err := parseSessionCountsOrdered(row.SessionIDDict)
@@ -795,7 +982,7 @@ func (s *gormWebUIStore) ExportJargons(ctx context.Context, q JargonExportQuery)
 }
 
 func (s *gormWebUIStore) jargonExportBase(ctx context.Context, q JargonExportQuery) (*gorm.DB, bool) {
-	query := s.db.WithContext(ctx).Model(&Jargon{})
+	query := s.db.WithContext(ctx).Model(&Jargon{}).Where("archived = ?", false)
 	if q.HasSessionIDs {
 		scoped, ok := applyJargonScopeFilter(query, q.SessionIDs)
 		if !ok {

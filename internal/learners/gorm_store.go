@@ -195,7 +195,7 @@ func (s *GORMStore) UpdateJargon(ctx context.Context, rec JargonRecord) (*Jargon
 	if rec.ID == 0 {
 		return nil, fmt.Errorf("缺少黑话 ID")
 	}
-	if rec.CreatedBy == JargonCreatedByManual {
+	if rec.CreatedBy == JargonCreatedByManual && !rec.AllowUpdate {
 		return s.GetJargon(ctx, rec.ID)
 	}
 	dict, err := encodeSessionCounts(rec.SessionCounts)
@@ -225,6 +225,7 @@ func jargonUpdateValues(rec JargonRecord, sessionIDDict string, now time.Time) m
 		"evidence_messages": evidence,
 		"session_id_dict":   sessionIDDict,
 		"is_global":         rec.IsGlobal,
+		"revision":          rec.Revision + 1,
 		"updated_timestamp": now,
 	}
 }
@@ -234,7 +235,10 @@ func (s *GORMStore) UpdateJargonInference(ctx context.Context, rec JargonRecord)
 	if rec.ID == 0 {
 		return fmt.Errorf("缺少黑话 ID")
 	}
-	result := s.db.WithContext(ctx).Model(&Jargon{}).Where("id = ?", rec.ID).
+	if !rec.AllowUpdate {
+		return nil
+	}
+	result := s.db.WithContext(ctx).Model(&Jargon{}).Where("id = ? AND archived = ? AND allow_update = ?", rec.ID, false, true).
 		Updates(jargonInferenceUpdateValues(rec, time.Now()))
 	if result.Error != nil {
 		return result.Error
@@ -251,6 +255,7 @@ func jargonInferenceUpdateValues(rec JargonRecord, now time.Time) map[string]any
 		"is_jargon":            rec.IsJargon,
 		"is_complete":          rec.IsComplete,
 		"last_inference_count": rec.LastInferenceCount,
+		"revision":             rec.Revision + 1,
 		"updated_timestamp":    now,
 	}
 }
@@ -268,7 +273,7 @@ func (s *GORMStore) GetJargon(ctx context.Context, id uint) (*JargonRecord, erro
 }
 
 func (s *GORMStore) ListJargons(ctx context.Context, filter JargonFilter) ([]JargonRecord, int, error) {
-	q := s.db.WithContext(ctx).Model(&Jargon{})
+	q := s.db.WithContext(ctx).Model(&Jargon{}).Where("archived = ?", false)
 	if filter.IsJargon != nil {
 		q = q.Where("is_jargon = ?", *filter.IsJargon)
 	}
@@ -294,7 +299,8 @@ func (s *GORMStore) ListJargons(ctx context.Context, filter JargonFilter) ([]Jar
 }
 
 func (s *GORMStore) SetJargonIsJargon(ctx context.Context, id uint, isJargon bool) error {
-	res := s.db.WithContext(ctx).Model(&Jargon{}).Where("id = ?", id).Update("is_jargon", isJargon)
+	res := s.db.WithContext(ctx).Model(&Jargon{}).Where("id = ? AND archived = ?", id, false).
+		Updates(map[string]any{"is_jargon": isJargon, "revision": gorm.Expr("revision + 1"), "updated_timestamp": time.Now()})
 	if res.Error != nil {
 		return res.Error
 	}
@@ -326,92 +332,118 @@ func (s *GORMStore) UpsertJargonEntry(ctx context.Context, sessionID, content st
 	if content == "" {
 		return nil, false, fmt.Errorf("词条为空")
 	}
-	related := ResolveRelatedSessionIDs(sessionID)
-	var rows []Jargon
-	if err := s.db.WithContext(ctx).Where("content = ?", content).Find(&rows).Error; err != nil {
-		return nil, false, err
-	}
-
-	var matched *Jargon
-	for i := range rows {
-		row := &rows[i]
-		rec := jargonToRecord(*row)
-		if !row.IsGlobal && !jargonInScope(rec.SessionCounts, related) {
-			continue
-		}
-		if row.CreatedBy == JargonCreatedByManual {
-			matched = row
-			break
-		}
-		if matched == nil {
-			matched = row
-		}
-	}
-
+	scopeKind, scopeID, _ := resolveJargonStorageScope(sessionID)
 	now := time.Now()
-	if matched != nil {
-		if matched.CreatedBy == JargonCreatedByManual {
-			out := jargonToRecord(*matched)
-			return &out, false, nil
-		}
-		counts, err := parseSessionCounts(matched.SessionIDDict)
-		if err != nil {
-			return nil, false, err
-		}
-		if counts == nil {
-			counts = map[string]int{}
-		}
-		if sessionID != "" {
-			counts[sessionID] = counts[sessionID] + 1
-		}
-		dict, err := encodeSessionCounts(counts)
-		if err != nil {
-			return nil, false, err
-		}
-		matched.Count++
-		matched.SessionIDDict = dict
-		matched.UpdatedTimestamp = now
-		matched.EvidenceMessages = mergeJargonEvidenceForUpdate(matched.EvidenceMessages, evidence)
-		updated, err := s.UpdateJargon(ctx, jargonToRecord(*matched))
-		if err != nil {
-			return nil, false, err
-		}
-		return updated, false, nil
-	}
-
-	counts := map[string]int{}
+	evidenceJSON := EncodeJargonEvidenceGroups(evidence)
+	var sessionValue *string
 	if sessionID != "" {
-		counts[sessionID] = 1
+		sessionCopy := sessionID
+		sessionValue = &sessionCopy
 	}
-	dict, err := encodeSessionCounts(counts)
-	if err != nil {
-		return nil, false, err
-	}
-	isJargon := false
-	row := Jargon{
-		Content:            content,
-		EvidenceMessages:   EncodeJargonEvidenceGroups(evidence),
-		Meaning:            "",
-		SessionIDDict:      dict,
-		Count:              1,
-		IsJargon:           &isJargon,
-		IsComplete:         false,
-		IsGlobal:           false,
-		LastInferenceCount: 0,
-		CreatedBy:          JargonCreatedByAI,
-		CreatedTimestamp:   now,
-		UpdatedTimestamp:   now,
-	}
-	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
-		return nil, false, err
-	}
-	out := jargonToRecord(row)
-	return &out, true, nil
+	var result JargonRecord
+	created := false
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		record := JargonLearningRecord{
+			Content: content, SessionID: sessionValue, ScopeKind: scopeKind, ScopeID: scopeID,
+			Evidence: evidenceJSON, RecordedAt: &now,
+		}
+		if err := tx.Create(&record).Error; err != nil {
+			return err
+		}
+		var row Jargon
+		findErr := tx.Where("lower(trim(content)) = lower(trim(?)) AND scope_kind = ? AND scope_id = ? AND archived = ?", content, scopeKind, scopeID, false).
+			Order("id DESC").First(&row).Error
+		if errorsIsNotFound(findErr) {
+			counts := map[string]int{}
+			if sessionID != "" {
+				counts[sessionID] = 1
+			}
+			dict, err := encodeSessionCounts(counts)
+			if err != nil {
+				return err
+			}
+			row = Jargon{
+				Content: content, EvidenceMessages: EncodeJargonEvidenceGroups(evidence), Meaning: "",
+				SessionIDDict: dict, Count: 1, IsComplete: false, IsGlobal: false,
+				LastInferenceCount: 0, CreatedBy: JargonCreatedByAI, CreatedTimestamp: now,
+				UpdatedTimestamp: now, ScopeKind: scopeKind, ScopeID: scopeID, AllowUpdate: true,
+			}
+			if scopeKind == "group" && sessionID != "" {
+				row.ContributingChats = encodeContributingChats([]string{sessionID})
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+			created = true
+		} else if findErr != nil {
+			return findErr
+		} else {
+			counts, err := parseSessionCounts(row.SessionIDDict)
+			if err != nil {
+				return err
+			}
+			if counts == nil {
+				counts = map[string]int{}
+			}
+			if sessionID != "" {
+				counts[sessionID]++
+			}
+			row.SessionIDDict, err = encodeSessionCounts(counts)
+			if err != nil {
+				return err
+			}
+			row.Count++
+			row.UpdatedTimestamp = now
+			row.EvidenceMessages = mergeJargonEvidenceForUpdate(row.EvidenceMessages, evidence)
+			if scopeKind == "group" && sessionID != "" {
+				row.ContributingChats = encodeContributingChats(append(parseContributingChats(row.ContributingChats), sessionID))
+			}
+			if err := tx.Save(&row).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Create(&JargonEvidenceLink{JargonID: row.ID, RecordID: record.ID}).Error; err != nil {
+			return err
+		}
+		var common Jargon
+		commonErr := tx.Where("lower(trim(content)) = lower(trim(?)) AND scope_kind = ? AND archived = ?", content, "global", false).First(&common).Error
+		if commonErr == nil && common.ID != row.ID {
+			common.Count++
+			common.Revision++
+			common.UpdatedTimestamp = now
+			if sessionID != "" {
+				counts, err := parseSessionCounts(common.SessionIDDict)
+				if err != nil {
+					return err
+				}
+				if counts == nil {
+					counts = map[string]int{}
+				}
+				counts[sessionID]++
+				common.SessionIDDict, err = encodeSessionCounts(counts)
+				if err != nil {
+					return err
+				}
+				common.ContributingChats = encodeContributingChats(append(parseContributingChats(common.ContributingChats), sessionID))
+			}
+			if err := tx.Save(&common).Error; err != nil {
+				return err
+			}
+			if err := tx.Create(&JargonEvidenceLink{JargonID: common.ID, RecordID: record.ID}).Error; err != nil {
+				return err
+			}
+		} else if commonErr != nil && !errorsIsNotFound(commonErr) {
+			return commonErr
+		}
+		result = jargonToRecord(row)
+		return nil
+	})
+	return &result, created, err
 }
 
 func (s *GORMStore) ListJargonCandidates(ctx context.Context, relatedSessionIDs []string, includeGlobalShare bool) ([]JargonCandidate, error) {
 	var rows []Jargon
-	q := s.db.WithContext(ctx).Where("is_jargon = ? AND meaning <> ''", true).Order("count DESC, id DESC")
+	q := s.db.WithContext(ctx).Where("is_jargon = ? AND meaning <> '' AND archived = ?", true, false).Order("count DESC, id DESC")
 	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -523,12 +555,20 @@ func jargonToRecord(row Jargon) JargonRecord {
 		SessionCounts:      counts,
 		Count:              row.Count,
 		IsJargon:           isJargon,
+		IsJargonSet:        row.IsJargon != nil,
 		IsComplete:         row.IsComplete,
 		IsGlobal:           row.IsGlobal,
 		LastInferenceCount: row.LastInferenceCount,
 		CreatedBy:          row.CreatedBy,
 		CreatedTimestamp:   row.CreatedTimestamp,
 		UpdatedTimestamp:   row.UpdatedTimestamp,
+		ScopeKind:          row.ScopeKind,
+		ScopeID:            row.ScopeID,
+		BaselineID:         row.BaselineID,
+		Archived:           row.Archived,
+		Revision:           row.Revision,
+		ContributingChats:  parseContributingChats(row.ContributingChats),
+		AllowUpdate:        row.AllowUpdate,
 	}
 }
 
@@ -542,7 +582,11 @@ func jargonRecordToModel(rec JargonRecord) (Jargon, error) {
 	if err != nil {
 		return Jargon{}, err
 	}
-	isJargon := rec.IsJargon
+	var isJargon *bool
+	if rec.IsJargonSet || rec.CreatedBy == JargonCreatedByManual {
+		value := rec.IsJargon
+		isJargon = &value
+	}
 	var evidence *string
 	if rec.EvidenceMessages != "" {
 		evidence = &rec.EvidenceMessages
@@ -554,14 +598,64 @@ func jargonRecordToModel(rec JargonRecord) (Jargon, error) {
 		EvidenceMessages:   evidence,
 		SessionIDDict:      dict,
 		Count:              rec.Count,
-		IsJargon:           &isJargon,
+		IsJargon:           isJargon,
 		IsComplete:         rec.IsComplete,
 		IsGlobal:           rec.IsGlobal,
 		LastInferenceCount: rec.LastInferenceCount,
 		CreatedBy:          rec.CreatedBy,
 		UpdatedTimestamp:   rec.UpdatedTimestamp,
 		CreatedTimestamp:   rec.CreatedTimestamp,
+		ScopeKind:          rec.ScopeKind,
+		ScopeID:            rec.ScopeID,
+		BaselineID:         rec.BaselineID,
+		Archived:           rec.Archived,
+		Revision:           rec.Revision,
+		AllowUpdate:        rec.AllowUpdate,
 	}, nil
+}
+
+func parseContributingChats(raw *string) []string {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil
+	}
+	var chats []string
+	if err := json.Unmarshal([]byte(*raw), &chats); err != nil {
+		return nil
+	}
+	return chats
+}
+
+func encodeContributingChats(chats []string) *string {
+	if len(chats) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(chats))
+	unique := make([]string, 0, len(chats))
+	for _, chat := range chats {
+		chat = strings.TrimSpace(chat)
+		if chat == "" {
+			continue
+		}
+		if _, exists := seen[chat]; exists {
+			continue
+		}
+		seen[chat] = struct{}{}
+		unique = append(unique, chat)
+	}
+	encoded, err := json.Marshal(unique)
+	if err != nil {
+		return nil
+	}
+	value := string(encoded)
+	return &value
+}
+
+func ParseJargonContributingChats(raw *string) []string {
+	return parseContributingChats(raw)
+}
+
+func EncodeJargonContributingChats(chats []string) *string {
+	return encodeContributingChats(chats)
 }
 
 func decodeContentList(raw string) ([]string, error) {

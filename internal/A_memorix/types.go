@@ -16,27 +16,30 @@ type Hit struct {
 
 // SearchResult 对齐 host_service search_memory / memory_service._coerce_search_result
 type SearchResult struct {
-	Success  bool   `json:"success"`
-	Error    string `json:"error,omitempty"`
-	Summary  string `json:"summary"`
-	Hits     []Hit  `json:"hits"`
-	Filtered bool   `json:"filtered"`
-	Disabled bool   `json:"disabled,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Success         bool   `json:"success"`
+	Error           string `json:"error,omitempty"`
+	Summary         string `json:"summary"`
+	Hits            []Hit  `json:"hits"`
+	Filtered        bool   `json:"filtered"`
+	Disabled        bool   `json:"disabled,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	RetrievalStatus string `json:"retrieval_status,omitempty"`
 }
 
 // SearchRequest 对齐 MemoryService.search → invoke("search_memory", …)
 type SearchRequest struct {
-	Query         string
-	Limit         int
-	Mode          string
-	ChatID        string
-	PersonID      string
-	TimeStart     any
-	TimeEnd       any
-	RespectFilter bool
-	UserID        string
-	GroupID       string
+	Query            string
+	Limit            int
+	Mode             string
+	ChatID           string
+	PersonID         string
+	TimeStart        any
+	TimeEnd          any
+	RespectFilter    bool
+	SharedChatIDs    []string
+	UseExplicitScope bool
+	UserID           string
+	GroupID          string
 }
 
 // ReadRequest 读单条记忆；id 可能是 episode/paragraph id

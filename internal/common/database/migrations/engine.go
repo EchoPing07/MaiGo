@@ -247,12 +247,21 @@ var latestTables = []string{
 	"llm_usage", "maisaka_reply_effects", "bot_platform_accounts", "model_task_usage",
 	"webui_help_sessions", "webui_help_turns", "sharing_groups", "sharing_group_members",
 	"sharing_group_capabilities", "sharing_group_rules", "sharing_group_migrations",
-	"chat_migration_jobs", "chat_migration_copies",
+	"chat_migration_jobs", "chat_migration_copies", "binary_data",
+	"jargon_learning_records", "jargon_evidence_links", "jargon_deferred_learning", "jargon_snapshot_members",
 }
 
 type columnRef struct{ table, name string }
 
 var latestColumns = []columnRef{
+	{"images", "is_locked"},
+	{"jargons", "scope_kind"},
+	{"jargons", "scope_id"},
+	{"jargons", "baseline_id"},
+	{"jargons", "archived"},
+	{"jargons", "revision"},
+	{"jargons", "contributing_chats"},
+	{"jargons", "allow_update"},
 	{"mai_messages", "account_id"},
 	{"mai_messages", "scope"},
 	{"mai_messages", "external_message_id"},

@@ -155,6 +155,14 @@ func (r *Registry) ResolveJargonRelatedSessionIDs(ctx context.Context, sessionID
 	return sharingRelatedSessionIDs(sessionID, "jargon")
 }
 
+func resolveJargonStorageScope(sessionID string) (string, string, []string) {
+	groups, err := services.ResolveSharingGroupIDs(sessionID, "jargon")
+	if err == nil && len(groups) == 1 {
+		return "group", groups[0], sharingRelatedSessionIDs(sessionID, "jargon")
+	}
+	return "chat", strings.TrimSpace(sessionID), []string{strings.TrimSpace(sessionID)}
+}
+
 // ResolveExpressionRelatedSessionIDs 对齐 _resolve_expression_group_scope
 func (r *Registry) ResolveExpressionRelatedSessionIDs(ctx context.Context, sessionID string) []string {
 	return sharingRelatedSessionIDs(sessionID, "expression")

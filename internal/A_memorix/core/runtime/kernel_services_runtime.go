@@ -36,19 +36,19 @@ type SummarizeChatStreamParams struct {
 
 // IngestTextParams 对齐 ingest_text 的关键字参数
 type IngestTextParams struct {
-	ExternalID    string
-	SourceType    string
-	Text          string
-	ChatID        string
-	PersonIDs     []string
-	Participants  []string
-	Timestamp     *float64
-	TimeStart     *float64
-	TimeEnd       *float64
-	Tags          []string
-	Metadata      map[string]any
-	Entities      []string
-	Relations     []map[string]any
+	ExternalID   string
+	SourceType   string
+	Text         string
+	ChatID       string
+	PersonIDs    []string
+	Participants []string
+	Timestamp    *float64
+	TimeStart    *float64
+	TimeEnd      *float64
+	Tags         []string
+	Metadata     map[string]any
+	Entities     []string
+	Relations    []map[string]any
 	// RespectFilter 为空表示未设置，按 Python 默认 true 处理
 	RespectFilter *bool
 	UserID        string
@@ -57,14 +57,14 @@ type IngestTextParams struct {
 
 // IngestSummaryParams 对齐 ingest_summary 的关键字参数
 type IngestSummaryParams struct {
-	ExternalID    string
-	ChatID        string
-	Text          string
-	Participants  []string
-	TimeStart     *float64
-	TimeEnd       *float64
-	Tags          []string
-	Metadata      map[string]any
+	ExternalID   string
+	ChatID       string
+	Text         string
+	Participants []string
+	TimeStart    *float64
+	TimeEnd      *float64
+	Tags         []string
+	Metadata     map[string]any
 	// RespectFilter 为空表示未设置，按 Python 默认 true 处理
 	RespectFilter *bool
 	UserID        string
