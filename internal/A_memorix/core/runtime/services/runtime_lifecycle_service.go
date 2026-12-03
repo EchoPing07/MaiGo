@@ -48,7 +48,7 @@ type RuntimeLifecycleDeps struct {
 	// ReadActiveVectorSpace 对齐 _vector_space_service._read_active_space
 	ReadActiveVectorSpace func() (string, error)
 	// ReadVectorSpaceInputs 对齐 _vector_space_service._read_inputs
-	ReadVectorSpaceInputs func() (map[string]string, error)
+	ReadVectorSpaceInputs func() error
 	// StoredVectorDimension 对齐 _stored_vector_dimension
 	StoredVectorDimension func() (dimension int, ok bool, err error)
 	// OpenMetadataStore 构造并连接元数据存储
@@ -275,7 +275,7 @@ func (s *RuntimeLifecycleOrchestrator) readVectorSpaceState() error {
 		}
 	}
 	if s.Deps.ReadVectorSpaceInputs != nil {
-		if _, err := s.Deps.ReadVectorSpaceInputs(); err != nil {
+		if err := s.Deps.ReadVectorSpaceInputs(); err != nil {
 			return err
 		}
 	}

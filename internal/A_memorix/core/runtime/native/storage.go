@@ -367,27 +367,8 @@ func (r *Runtime) readActiveVectorSpace() (string, error) {
 }
 
 // readVectorSpaceInputs 读取向量空间输入映射
-func (r *Runtime) readVectorSpaceInputs() (map[string]string, error) {
-	path := r.kernel.VectorSpaceInputsPath()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]string{}, nil
-		}
-		return nil, err
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("解析向量空间输入映射失败: %w", err)
-	}
-	out := make(map[string]string, len(payload))
-	for key, value := range payload {
-		if text, ok := value.(string); ok {
-			out[key] = text
-		}
-	}
-	r.kernel.SetVectorSpaceInputs(out)
-	return out, nil
+func (r *Runtime) readVectorSpaceInputs() error {
+	return r.kernel.LoadVectorSpaceInputs()
 }
 
 // ensureImageRuntime 构造图片记忆运行时，对齐 Python _ensure_image_runtime

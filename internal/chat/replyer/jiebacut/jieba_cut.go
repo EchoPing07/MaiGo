@@ -54,11 +54,12 @@ type Dictionary struct {
 }
 
 type packedDictionary struct {
-	words       string
-	ends        []uint32
-	frequencies []float64
-	first       [257]uint32
-	second      [1<<16 + 1]uint32
+	words              string
+	ends               []uint32
+	frequencies        []float64
+	integerFrequencies []uint32
+	first              [257]uint32
+	second             [1<<16 + 1]uint32
 }
 
 func (d *packedDictionary) frequency(word string) (float64, bool) {
@@ -79,6 +80,9 @@ func (d *packedDictionary) frequency(word string) (float64, bool) {
 	}
 	candidate := d.words[d.ends[i]:d.ends[i+1]]
 	if candidate == word {
+		if d.integerFrequencies != nil {
+			return float64(d.integerFrequencies[i]), true
+		}
 		return d.frequencies[i], true
 	}
 	return 0, strings.HasPrefix(candidate, word) && utf8.ValidString(word)
@@ -143,14 +147,30 @@ func NewDictionary(r io.Reader) (*Dictionary, error) {
 		return nil, fmt.Errorf("jieba 词表过大")
 	}
 	slices.Sort(words)
+	integerFrequencies := true
+	for _, word := range words {
+		frequency := frequencies[word]
+		if frequency > math.MaxUint32 || math.Trunc(frequency) != frequency {
+			integerFrequencies = false
+			break
+		}
+	}
 	var packed strings.Builder
 	packed.Grow(int(bytesNeeded))
 	d.base.ends = make([]uint32, len(words)+1)
-	d.base.frequencies = make([]float64, len(words))
+	if integerFrequencies {
+		d.base.integerFrequencies = make([]uint32, len(words))
+	} else {
+		d.base.frequencies = make([]float64, len(words))
+	}
 	for i, word := range words {
 		packed.WriteString(word)
 		d.base.ends[i+1] = uint32(packed.Len())
-		d.base.frequencies[i] = frequencies[word]
+		if integerFrequencies {
+			d.base.integerFrequencies[i] = uint32(frequencies[word])
+		} else {
+			d.base.frequencies[i] = frequencies[word]
+		}
 		d.base.first[int(word[0])+1]++
 		bucket := int(word[0]) << 8
 		if len(word) > 1 {

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,8 +46,15 @@ func (k *Kernel) SetVectorSpaceInputs(inputs map[string]string) {
 	for key, value := range inputs {
 		copied[key] = value
 	}
+	k.replaceVectorSpaceInputs(copied)
+}
+
+func (k *Kernel) replaceVectorSpaceInputs(inputs map[string]string) {
+	if inputs == nil {
+		inputs = make(map[string]string)
+	}
 	k.stateMu.Lock()
-	k.vectorSpaceInputs = copied
+	k.vectorSpaceInputs = inputs
 	k.vectorSpaceInputsRevision++
 	k.stateMu.Unlock()
 }
@@ -138,24 +146,27 @@ func (k *Kernel) LoadVectorSpaceInputs() error {
 	defer k.vectorSpaceInputsSaveMu.Unlock()
 
 	path := k.VectorSpaceInputsPath()
-	raw, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			k.SetVectorSpaceInputs(nil)
+			k.replaceVectorSpaceInputs(nil)
 			return nil
 		}
 		return fmt.Errorf("读取向量输入映射失败: %w", err)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	var inputs map[string]string
+	if err := decoder.Decode(&inputs); err != nil {
 		return fmt.Errorf("解析向量输入映射失败: %w", err)
 	}
-	inputs := make(map[string]string, len(payload))
-	for key, value := range payload {
-		if text, ok := value.(string); ok {
-			inputs[key] = text
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err != nil {
+			return fmt.Errorf("解析向量输入映射失败: %w", err)
 		}
+		return fmt.Errorf("解析向量输入映射失败: 存在多个 JSON 值")
 	}
-	k.SetVectorSpaceInputs(inputs)
+	k.replaceVectorSpaceInputs(inputs)
 	return nil
 }
