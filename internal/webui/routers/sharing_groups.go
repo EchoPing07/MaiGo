@@ -39,8 +39,9 @@ func (d Deps) handleSharingGroupList(w http.ResponseWriter, r *http.Request) {
 		groups[index].ResolvedIDs = resolved
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"data":         groups,
-		"capabilities": services.SharingCapabilities,
+		"data":             groups,
+		"capabilities":     services.SharingCapabilities,
+		"jargon_conflicts": services.JargonGroupConflicts(),
 	})
 }
 

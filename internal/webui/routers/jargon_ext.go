@@ -15,10 +15,39 @@ import (
 	memory "MaiGo/internal/common/database"
 	"MaiGo/internal/learners"
 	botservices "MaiGo/internal/services"
-	"MaiGo/internal/webui/httputil"
 
 	"gorm.io/gorm"
 )
+
+func parseJargonID(w http.ResponseWriter, raw string) (int64, bool) {
+	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || value == 0 {
+		writeValidationError(w, "黑话 ID 必须是非零整数")
+		return 0, false
+	}
+	return value, true
+}
+
+func uniqueInt64IDs(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	result := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		result = append(result, id)
+	}
+	return result
+}
+
+func formatInt64IDList(ids []int64) string {
+	values := make([]string, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, fmt.Sprint(id))
+	}
+	return strings.Join(values, ",")
+}
 
 // 黑话列表排序与状态筛选的合法取值，对齐 Python Literal 校验
 var (
@@ -134,12 +163,8 @@ func (d Deps) handleJargonVersions(w http.ResponseWriter, r *http.Request) {
 	} else if present {
 		includeHistory = value
 	}
-	query := d.Memory.GetDB().WithContext(r.Context()).Where("lower(trim(content)) = lower(trim(?))", content)
-	if !includeHistory {
-		query = query.Where("archived = ?", false)
-	}
-	var rows []learners.Jargon
-	if err := query.Order("archived ASC, id ASC").Find(&rows).Error; err != nil {
+	views, err := store.JargonVersions(r.Context(), content, includeHistory)
+	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "读取黑话释义失败")
 		return
 	}
@@ -148,18 +173,14 @@ func (d Deps) handleJargonVersions(w http.ResponseWriter, r *http.Request) {
 	for _, group := range groups {
 		groupNames[group.ID] = group.Name
 	}
-	items := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		view, err := store.GetJargonRow(r.Context(), row.ID)
-		if err != nil {
-			continue
-		}
-		item := jargonRowToWebUI(*view)
-		switch row.ScopeKind {
+	items := make([]map[string]any, 0, len(views))
+	for _, view := range views {
+		item := jargonRowToWebUI(view)
+		switch view.ScopeKind {
 		case "chat":
-			item["scope_name"] = store.ChatName(r.Context(), row.ScopeID)
+			item["scope_name"] = store.ChatName(r.Context(), view.ScopeID)
 		case "group":
-			name := groupNames[row.ScopeID]
+			name := groupNames[view.ScopeID]
 			if name == "" {
 				name = "已删除共享组"
 			}
@@ -167,10 +188,10 @@ func (d Deps) handleJargonVersions(w http.ResponseWriter, r *http.Request) {
 		case "global":
 			item["scope_name"] = "通用词库"
 		default:
-			item["scope_name"] = fmt.Sprintf("旧记录 #%d", row.ID)
+			item["scope_name"] = fmt.Sprintf("旧记录 #%d", view.ID)
 		}
-		item["baseline_id"] = row.BaselineID
-		item["last_inference_count"] = row.LastInferenceCount
+		item["baseline_id"] = view.BaselineID
+		item["last_inference_count"] = view.LastInferenceCount
 		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, items)
@@ -184,7 +205,7 @@ func (d Deps) handleJargonEvidence(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "记忆管理器未初始化")
 		return
 	}
-	id, ok := httputil.ParsePathID(w, chi.URLParam(r, "jargon_id"))
+	id, ok := parseJargonID(w, chi.URLParam(r, "jargon_id"))
 	if !ok {
 		return
 	}
@@ -198,13 +219,17 @@ func (d Deps) handleJargonEvidence(w http.ResponseWriter, r *http.Request) {
 		offset = parsed
 	}
 	db := d.Memory.GetDB().WithContext(r.Context())
+	linkID := id
+	if sourceID, ok := learners.JargonInheritedSourceID(db, id); ok {
+		linkID = sourceID
+	}
 	var links []learners.JargonEvidenceLink
-	if err := db.Where("jargon_id = ?", id).Order("record_id DESC").Offset(offset).Limit(20).Find(&links).Error; err != nil {
+	if err := db.Where("jargon_id = ?", linkID).Order("record_id DESC").Offset(offset).Limit(20).Find(&links).Error; err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "读取黑话学习证据失败")
 		return
 	}
-	if len(links) == 0 {
-		var baseline uint
+	if len(links) == 0 && linkID == id {
+		var baseline int64
 		if err := db.Model(&learners.Jargon{}).Select("baseline_id").Where("id = ?", id).Scan(&baseline).Error; err == nil && baseline != 0 {
 			_ = db.Where("jargon_id = ?", baseline).Order("record_id DESC").Limit(20).Find(&links).Error
 		}
@@ -320,7 +345,7 @@ type jargonScopeChangeRequest struct {
 	Kind     string         `json:"kind"`
 	Target   string         `json:"target"`
 	Versions map[string]int `json:"versions"`
-	Inherit  uint           `json:"inherit_id"`
+	Inherit  int64          `json:"inherit_id"`
 }
 
 func (d Deps) handleJargonScopeChange(w http.ResponseWriter, r *http.Request) {
@@ -380,19 +405,27 @@ func (d Deps) handleJargonScopeChange(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, "versions 与 inherit_id 为必填字段")
 		return
 	}
-	ids := make([]uint, 0, len(request.Versions))
-	revisions := make(map[uint]int, len(request.Versions))
+	ids := make([]int64, 0, len(request.Versions))
+	revisions := make(map[int64]int, len(request.Versions))
 	for rawID, revision := range request.Versions {
-		id, err := strconv.ParseUint(rawID, 10, 64)
+		id, err := strconv.ParseInt(rawID, 10, 64)
 		if err != nil || id == 0 {
 			writeValidationError(w, "versions 键必须是有效的黑话 ID")
 			return
 		}
-		ids = append(ids, uint(id))
-		revisions[uint(id)] = revision
+		ids = append(ids, id)
+		revisions[id] = revision
 	}
-	var created uint
+	var created int64
 	err := d.Memory.GetDB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := learners.MaterializeJargonIDsTx(tx, ids); err != nil {
+			return err
+		}
+		if request.Kind == "chat" {
+			if err := learners.MaterializeJargonScopeTx(tx, "chat", request.Target); err != nil {
+				return err
+			}
+		}
 		var sources []learners.Jargon
 		if err := tx.Where("id IN ? AND scope_kind <> ?", ids, "snapshot").Find(&sources).Error; err != nil {
 			return err
@@ -427,6 +460,9 @@ func (d Deps) handleJargonScopeChange(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Kind == "global" && (request.Action != "move" || len(sources) != 1) {
 			return fmt.Errorf("请选择一个普通词条转为通用词条")
+		}
+		if request.Action != "merge" && len(sources) != 1 {
+			return fmt.Errorf("请选择一个来源")
 		}
 		var target learners.Jargon
 		targetErr := tx.Where("lower(trim(content)) = ? AND scope_kind = ? AND scope_id = ? AND archived = ?", term, request.Kind, request.Target, false).First(&target).Error
@@ -665,11 +701,13 @@ func (d Deps) handleJargonStats(w http.ResponseWriter, r *http.Request) {
 }
 
 type jargonExportRequestBody struct {
-	IDs             []uint   `json:"ids"`
+	GroupID         string   `json:"group_id"`
+	IDs             []int64  `json:"ids"`
 	SessionIDs      []string `json:"session_ids"`
 	IncludeChatInfo bool     `json:"include_chat_info"`
 	idsPresent      bool
 	sessionPresent  bool
+	groupPresent    bool
 }
 
 func (d Deps) handleJargonExport(w http.ResponseWriter, r *http.Request) {
@@ -694,9 +732,12 @@ func (d Deps) handleJargonExport(w http.ResponseWriter, r *http.Request) {
 	}
 	req.idsPresent = bodyHasKey(raw, "ids")
 	req.sessionPresent = bodyHasKey(raw, "session_ids")
+	req.groupPresent = bodyHasKey(raw, "group_id") && strings.TrimSpace(req.GroupID) != ""
 	query := learners.JargonExportQuery{
 		IDs:             req.IDs,
 		HasIDs:          req.idsPresent,
+		GroupID:         strings.TrimSpace(req.GroupID),
+		HasGroupID:      req.groupPresent,
 		SessionIDs:      req.SessionIDs,
 		HasSessionIDs:   req.sessionPresent,
 		IncludeChatInfo: req.IncludeChatInfo,
@@ -707,20 +748,21 @@ func (d Deps) handleJargonExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if query.HasIDs {
-		unique := uniqueUintIDs(query.IDs)
+		unique := uniqueInt64IDs(query.IDs)
 		if len(rows) != len(unique) {
 			missing, err := store.MissingJargonIDs(r.Context(), query)
 			if err != nil {
 				writeAPIError(w, http.StatusInternalServerError, "导出黑话失败: "+err.Error())
 				return
 			}
-			writeAPIError(w, http.StatusBadRequest, "部分黑话不存在: "+formatIDList(missing))
+			writeAPIError(w, http.StatusBadRequest, "部分黑话不存在: "+formatInt64IDList(missing))
 			return
 		}
 	}
 	items := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := map[string]any{
+			"group_name":   row.GroupName,
 			"content":      row.Content,
 			"meaning":      row.Meaning,
 			"count":        row.Count,
@@ -750,7 +792,7 @@ func (d Deps) handleJargonExport(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":           true,
-		"version":           1,
+		"version":           2,
 		"type":              "maibot.jargon.export",
 		"exported_at":       time.Now().Format(time.RFC3339),
 		"include_chat_info": query.IncludeChatInfo,
@@ -759,19 +801,152 @@ func (d Deps) handleJargonExport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type jargonConflictPayload struct {
+	GroupName  *string  `json:"group_name"`
+	ID         int64    `json:"id"`
+	Meaning    string   `json:"meaning"`
+	IsGlobal   bool     `json:"is_global"`
+	SessionIDs []string `json:"session_ids"`
+}
+
+type jargonImportItem struct {
+	Content     *string `json:"content"`
+	Meaning     string  `json:"meaning"`
+	Count       int     `json:"count"`
+	IsJargon    *bool   `json:"is_jargon"`
+	IsComplete  bool    `json:"is_complete"`
+	IsGlobal    bool    `json:"is_global"`
+	AllowUpdate *bool   `json:"allow_update"`
+	Excerpt     string  `json:"excerpt"`
+}
+
 type jargonImportBody struct {
-	TargetSessionIDs []string `json:"target_session_ids"`
-	IsGlobal         bool     `json:"is_global"`
-	ConflictStrategy string   `json:"conflict_strategy"`
-	Jargons          *[]struct {
-		Content     *string `json:"content"`
-		Meaning     string  `json:"meaning"`
-		Count       int     `json:"count"`
-		IsJargon    *bool   `json:"is_jargon"`
-		IsComplete  bool    `json:"is_complete"`
-		IsGlobal    bool    `json:"is_global"`
-		AllowUpdate *bool   `json:"allow_update"`
-	} `json:"jargons"`
+	TargetSessionIDs []string                           `json:"target_session_ids"`
+	IsGlobal         bool                               `json:"is_global"`
+	ConflictStrategy string                             `json:"conflict_strategy"`
+	Replacements     map[string][]jargonConflictPayload `json:"replacements"`
+	Merges           map[string][]jargonConflictPayload `json:"merges"`
+	ReviewedSkips    []string                           `json:"reviewed_skips"`
+	Jargons          *[]jargonImportItem                `json:"jargons"`
+}
+
+func convertJargonConflicts(source map[string][]jargonConflictPayload) map[string][]learners.JargonConflictRecord {
+	if source == nil {
+		return nil
+	}
+	result := make(map[string][]learners.JargonConflictRecord, len(source))
+	for content, records := range source {
+		converted := make([]learners.JargonConflictRecord, 0, len(records))
+		for _, record := range records {
+			converted = append(converted, learners.JargonConflictRecord{
+				GroupName: record.GroupName, ID: record.ID, Meaning: record.Meaning,
+				IsGlobal: record.IsGlobal, SessionIDs: record.SessionIDs,
+			})
+		}
+		result[content] = converted
+	}
+	return result
+}
+
+func (d Deps) parseJargonImportRequest(w http.ResponseWriter, r *http.Request, store learners.WebUIStore) (learners.JargonImportInput, bool) {
+	var body jargonImportBody
+	if err := sonic.ConfigDefault.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeValidationError(w, "请求格式错误")
+		return learners.JargonImportInput{}, false
+	}
+	if body.ConflictStrategy == "" {
+		body.ConflictStrategy = "skip"
+	}
+	if body.ConflictStrategy != "skip" && body.ConflictStrategy != "overwrite" {
+		writeValidationError(w, "conflict_strategy 仅支持 skip 或 overwrite")
+		return learners.JargonImportInput{}, false
+	}
+	if body.IsGlobal && len(body.TargetSessionIDs) > 0 {
+		writeAPIError(w, http.StatusBadRequest, "全局导入不能同时指定聊天")
+		return learners.JargonImportInput{}, false
+	}
+	var targets []string
+	if !body.IsGlobal {
+		normalized, ok := requireExistingSessionIDs(store, w, r, body.TargetSessionIDs)
+		if !ok {
+			return learners.JargonImportInput{}, false
+		}
+		targets = normalized
+	}
+	if body.Jargons == nil {
+		writeValidationError(w, "jargons 为必填字段")
+		return learners.JargonImportInput{}, false
+	}
+	if len(*body.Jargons) == 0 {
+		writeAPIError(w, http.StatusBadRequest, "导入文件中没有黑话")
+		return learners.JargonImportInput{}, false
+	}
+	items := make([]learners.JargonImportItem, 0, len(*body.Jargons))
+	for _, item := range *body.Jargons {
+		if item.Content == nil {
+			writeValidationError(w, "jargons.content 为必填字段")
+			return learners.JargonImportInput{}, false
+		}
+		items = append(items, learners.JargonImportItem{
+			Content: *item.Content, Meaning: item.Meaning, Count: item.Count,
+			IsJargon: item.IsJargon, IsComplete: item.IsComplete, IsGlobal: item.IsGlobal,
+			AllowUpdate: item.AllowUpdate, Excerpt: item.Excerpt,
+		})
+	}
+	skips := make(map[string]struct{}, len(body.ReviewedSkips))
+	for _, content := range body.ReviewedSkips {
+		skips[content] = struct{}{}
+	}
+	return learners.JargonImportInput{
+		TargetSessionIDs: targets,
+		IsGlobal:         body.IsGlobal,
+		Items:            items,
+		ConflictStrategy: body.ConflictStrategy,
+		Replacements:     convertJargonConflicts(body.Replacements),
+		Merges:           convertJargonConflicts(body.Merges),
+		ReviewedSkips:    skips,
+		Reviewed:         body.Replacements != nil || len(body.Merges) > 0,
+	}, true
+}
+
+func (d Deps) handleJargonImportPreview(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/webui/jargon/import/preview"
+	if !d.requireAuth(w, r) {
+		return
+	}
+	store, ok := d.requireLearnerStore(w, path, "记忆管理器未初始化")
+	if !ok {
+		return
+	}
+	input, ok := d.parseJargonImportRequest(w, r, store)
+	if !ok {
+		return
+	}
+	conflicts, err := store.PreviewJargonImport(r.Context(), input)
+	if err != nil {
+		if errors.Is(err, learners.ErrJargonImportConflict) {
+			writeAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "预览黑话导入失败: "+err.Error())
+		return
+	}
+	output := make([]map[string]any, 0, len(conflicts))
+	for _, conflict := range conflicts {
+		records := make([]map[string]any, 0, len(conflict.Records))
+		for _, record := range conflict.Records {
+			sessionIDs := record.SessionIDs
+			if sessionIDs == nil {
+				sessionIDs = []string{}
+			}
+			records = append(records, map[string]any{
+				"group_name": record.GroupName, "id": record.ID, "meaning": record.Meaning,
+				"is_global": record.IsGlobal, "session_ids": sessionIDs,
+			})
+		}
+		output = append(output, map[string]any{"content": conflict.Content, "records": records})
+	}
+	writeJSON(w, http.StatusOK, output)
 }
 
 func (d Deps) handleJargonImport(w http.ResponseWriter, r *http.Request) {
@@ -783,61 +958,16 @@ func (d Deps) handleJargonImport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body jargonImportBody
-	if err := sonic.ConfigDefault.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeValidationError(w, "请求格式错误")
+	input, ok := d.parseJargonImportRequest(w, r, store)
+	if !ok {
 		return
 	}
-	if body.ConflictStrategy == "" {
-		body.ConflictStrategy = "skip"
-	}
-	if body.ConflictStrategy != "skip" && body.ConflictStrategy != "overwrite" {
-		writeValidationError(w, "conflict_strategy 仅支持 skip 或 overwrite")
-		return
-	}
-	if body.IsGlobal && len(body.TargetSessionIDs) > 0 {
-		writeAPIError(w, http.StatusBadRequest, "全局导入不能同时指定聊天")
-		return
-	}
-	var targets []string
-	if !body.IsGlobal {
-		normalized, ok := requireExistingSessionIDs(store, w, r, body.TargetSessionIDs)
-		if !ok {
-			return
-		}
-		targets = normalized
-	}
-	if body.Jargons == nil {
-		writeValidationError(w, "jargons 为必填字段")
-		return
-	}
-	if len(*body.Jargons) == 0 {
-		writeAPIError(w, http.StatusBadRequest, "导入文件中没有黑话")
-		return
-	}
-	items := make([]learners.JargonImportItem, 0, len(*body.Jargons))
-	for _, item := range *body.Jargons {
-		if item.Content == nil {
-			writeValidationError(w, "jargons.content 为必填字段")
-			return
-		}
-		items = append(items, learners.JargonImportItem{
-			Content:     *item.Content,
-			Meaning:     item.Meaning,
-			Count:       item.Count,
-			IsJargon:    item.IsJargon,
-			IsComplete:  item.IsComplete,
-			IsGlobal:    item.IsGlobal,
-			AllowUpdate: item.AllowUpdate,
-		})
-	}
-	result, err := store.ImportJargons(r.Context(), learners.JargonImportInput{
-		TargetSessionIDs: targets,
-		IsGlobal:         body.IsGlobal,
-		Items:            items,
-		ConflictStrategy: body.ConflictStrategy,
-	})
+	result, err := store.ImportJargons(r.Context(), input)
 	if err != nil {
+		if errors.Is(err, learners.ErrJargonImportConflict) || errors.Is(err, learners.ErrJargonImportStale) {
+			writeAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeAPIError(w, http.StatusInternalServerError, "导入黑话失败: "+err.Error())
 		return
 	}
@@ -850,6 +980,23 @@ func (d Deps) handleJargonImport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (d Deps) handleJargonOverview(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/webui/jargon/stats/overview"
+	if !d.requireAuth(w, r) {
+		return
+	}
+	store, ok := d.requireLearnerStore(w, path, "记忆管理器未初始化")
+	if !ok {
+		return
+	}
+	overview, err := store.JargonOverview(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "获取黑话总览失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
+}
+
 func (d Deps) handleJargonDetail(w http.ResponseWriter, r *http.Request) {
 	const path = "/api/webui/jargon/{jargon_id}"
 	if !d.requireAuth(w, r) {
@@ -859,7 +1006,7 @@ func (d Deps) handleJargonDetail(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, ok := parsePathID(w, chi.URLParam(r, "jargon_id"))
+	id, ok := parseJargonID(w, chi.URLParam(r, "jargon_id"))
 	if !ok {
 		return
 	}
@@ -970,7 +1117,7 @@ func (d Deps) handleJargonUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, ok := parsePathID(w, chi.URLParam(r, "jargon_id"))
+	id, ok := parseJargonID(w, chi.URLParam(r, "jargon_id"))
 	if !ok {
 		return
 	}
@@ -996,15 +1143,15 @@ func (d Deps) handleJargonUpdate(w http.ResponseWriter, r *http.Request) {
 		HasIsJargon:       bodyHasKey(raw, "is_jargon"),
 		AllowUpdate:       body.AllowUpdate,
 		ExpectedRevision:  body.Revision,
-		AllScopeRevisions: make(map[uint]int, len(body.AllScopeRevisions)),
+		AllScopeRevisions: make(map[int64]int, len(body.AllScopeRevisions)),
 	}
 	for rawID, revision := range body.AllScopeRevisions {
-		parsed, err := strconv.ParseUint(rawID, 10, 64)
+		parsed, err := strconv.ParseInt(rawID, 10, 64)
 		if err != nil || parsed == 0 {
 			writeValidationError(w, "all_scope_revisions 键必须是有效的黑话 ID")
 			return
 		}
-		update.AllScopeRevisions[uint(parsed)] = revision
+		update.AllScopeRevisions[parsed] = revision
 	}
 	if len(update.AllScopeRevisions) == 0 {
 		update.AllScopeRevisions = nil
@@ -1064,7 +1211,7 @@ func (d Deps) handleJargonDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, ok := parsePathID(w, chi.URLParam(r, "jargon_id"))
+	id, ok := parseJargonID(w, chi.URLParam(r, "jargon_id"))
 	if !ok {
 		return
 	}
@@ -1076,7 +1223,7 @@ func (d Deps) handleJargonDelete(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "删除黑话失败: "+err.Error())
 		return
 	}
-	deleted, err := store.DeleteJargonRows(r.Context(), []uint{id})
+	deleted, err := store.DeleteJargonRows(r.Context(), []int64{id})
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "删除黑话失败: "+err.Error())
 		return
@@ -1098,7 +1245,7 @@ func (d Deps) handleJargonBatchDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		IDs *[]uint `json:"ids"`
+		IDs *[]int64 `json:"ids"`
 	}
 	if err := sonic.ConfigDefault.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeValidationError(w, "请求格式错误")
@@ -1142,14 +1289,14 @@ func (d Deps) handleJargonBatchSetJargon(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusBadRequest, "ID列表不能为空")
 		return
 	}
-	ids := make([]uint, 0, len(rawIDs))
+	ids := make([]int64, 0, len(rawIDs))
 	for _, raw := range rawIDs {
-		value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil || value == 0 {
-			writeValidationError(w, "ids 必须是正整数")
+			writeValidationError(w, "ids 必须是非零整数")
 			return
 		}
-		ids = append(ids, uint(value))
+		ids = append(ids, value)
 	}
 	isJargon, present, boolErr := optionalQueryBool(r, "is_jargon")
 	if boolErr != nil {

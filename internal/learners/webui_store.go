@@ -54,25 +54,31 @@ type WebUIStore interface {
 	// ListJargonRows 黑话列表，对齐 get_jargon_list
 	ListJargonRows(ctx context.Context, q JargonWebUIQuery) ([]JargonWebUIRow, int, error)
 	// GetJargonRow 黑话详情
-	GetJargonRow(ctx context.Context, id uint) (*JargonWebUIRow, error)
+	GetJargonRow(ctx context.Context, id int64) (*JargonWebUIRow, error)
 	// JargonStats 黑话统计，对齐 get_jargon_stats
 	JargonStats(ctx context.Context) (JargonStats, error)
+	// JargonOverview 首屏与侧栏词数，对齐 get_jargon_overview
+	JargonOverview(ctx context.Context) (map[string]int, error)
+	// JargonVersions 同名词条的全部作用域版本（含继承快照）
+	JargonVersions(ctx context.Context, content string, includeHistory bool) ([]JargonWebUIRow, error)
 	// JargonChats 黑话聊天流列表，对齐 get_chat_list
 	JargonChats(ctx context.Context, includeEmpty bool) ([]JargonChat, error)
 	// CreateJargonRow 新建手动黑话
 	CreateJargonRow(ctx context.Context, in JargonCreateInput) (*JargonWebUIRow, error)
 	// UpdateJargonRow 增量更新黑话
-	UpdateJargonRow(ctx context.Context, id uint, in JargonUpdateInput) (*JargonWebUIRow, error)
+	UpdateJargonRow(ctx context.Context, id int64, in JargonUpdateInput) (*JargonWebUIRow, error)
 	// DeleteJargonRows 删除黑话，返回实际删除行数
-	DeleteJargonRows(ctx context.Context, ids []uint) (int, error)
+	DeleteJargonRows(ctx context.Context, ids []int64) (int, error)
 	// SetJargonStatus 批量设置是否黑话，返回更新行数
-	SetJargonStatus(ctx context.Context, ids []uint, isJargon bool) (int, error)
+	SetJargonStatus(ctx context.Context, ids []int64, isJargon bool) (int, error)
 	// ImportJargons 导入黑话
 	ImportJargons(ctx context.Context, in JargonImportInput) (ImportResult, error)
+	// PreviewJargonImport 按导入范围返回同名记录
+	PreviewJargonImport(ctx context.Context, in JargonImportInput) ([]JargonImportConflict, error)
 	// ExportJargons 导出黑话
 	ExportJargons(ctx context.Context, q JargonExportQuery) ([]JargonExportRow, error)
 	// MissingJargonIDs 导出请求中不存在的 ID
-	MissingJargonIDs(ctx context.Context, q JargonExportQuery) ([]uint, error)
+	MissingJargonIDs(ctx context.Context, q JargonExportQuery) ([]int64, error)
 
 	// ChatName 聊天流显示名称，找不到时返回 session_id 截断值
 	ChatName(ctx context.Context, sessionID string) string
@@ -246,7 +252,7 @@ type JargonWebUIQuery struct {
 
 // JargonWebUIRow 黑话 WebUI 行
 type JargonWebUIRow struct {
-	ID                   uint
+	ID                   int64
 	Content              string
 	Meaning              string
 	SessionIDs           []string
@@ -261,13 +267,13 @@ type JargonWebUIRow struct {
 	ScopeKind            string
 	ScopeID              string
 	ScopeName            string
-	BaselineID           *uint
+	BaselineID           *int64
 	Archived             bool
 	Revision             int
 	LastInferenceCount   int
 	AllowUpdate          bool
 	ContributingChats    []string
-	ScopeIDs             []uint
+	ScopeIDs             []int64
 	ScopeVersions        []JargonWebUIRow
 	MeaningCount         int
 	CreatedBy            JargonCreatedBy
@@ -323,7 +329,7 @@ type JargonUpdateInput struct {
 	CreatedBy         *JargonCreatedBy
 	AllowUpdate       *bool
 	ExpectedRevision  *int
-	AllScopeRevisions map[uint]int
+	AllScopeRevisions map[int64]int
 }
 
 // JargonImportItem 黑话导入条目
@@ -335,6 +341,22 @@ type JargonImportItem struct {
 	IsComplete  bool
 	IsGlobal    bool
 	AllowUpdate *bool
+	Excerpt     string
+}
+
+// JargonConflictRecord 对齐 JargonConflictRecord
+type JargonConflictRecord struct {
+	GroupName  *string
+	ID         int64
+	Meaning    string
+	IsGlobal   bool
+	SessionIDs []string
+}
+
+// JargonImportConflict 对齐 JargonImportConflict
+type JargonImportConflict struct {
+	Content string
+	Records []JargonConflictRecord
 }
 
 // JargonImportInput 黑话导入请求
@@ -343,12 +365,18 @@ type JargonImportInput struct {
 	IsGlobal         bool
 	Items            []JargonImportItem
 	ConflictStrategy string // skip / overwrite
+	Replacements     map[string][]JargonConflictRecord
+	Merges           map[string][]JargonConflictRecord
+	ReviewedSkips    map[string]struct{}
+	Reviewed         bool
 }
 
 // JargonExportQuery 黑话导出条件
 type JargonExportQuery struct {
-	IDs             []uint
+	IDs             []int64
 	HasIDs          bool
+	GroupID         string
+	HasGroupID      bool
 	SessionIDs      []string
 	HasSessionIDs   bool
 	IncludeChatInfo bool
@@ -356,6 +384,7 @@ type JargonExportQuery struct {
 
 // JargonExportRow 黑话导出条目
 type JargonExportRow struct {
+	GroupName   *string
 	Content     string
 	Meaning     string
 	Count       int
@@ -433,30 +462,39 @@ func (NoopWebUIStore) BatchReviewExpressions(_ context.Context, items []ReviewBa
 func (NoopWebUIStore) ListJargonRows(context.Context, JargonWebUIQuery) ([]JargonWebUIRow, int, error) {
 	return nil, 0, nil
 }
-func (NoopWebUIStore) GetJargonRow(context.Context, uint) (*JargonWebUIRow, error) {
+func (NoopWebUIStore) GetJargonRow(context.Context, int64) (*JargonWebUIRow, error) {
 	return nil, ErrNotFound
 }
 func (NoopWebUIStore) JargonStats(context.Context) (JargonStats, error) {
 	return JargonStats{TopChats: map[string]int{}}, nil
 }
+func (NoopWebUIStore) JargonOverview(context.Context) (map[string]int, error) {
+	return map[string]int{"total": 0, "confirmed_jargon": 0, "complete_count": 0}, nil
+}
+func (NoopWebUIStore) JargonVersions(context.Context, string, bool) ([]JargonWebUIRow, error) {
+	return nil, nil
+}
 func (NoopWebUIStore) JargonChats(context.Context, bool) ([]JargonChat, error) { return nil, nil }
 func (NoopWebUIStore) CreateJargonRow(_ context.Context, in JargonCreateInput) (*JargonWebUIRow, error) {
 	return &JargonWebUIRow{Content: in.Content, Meaning: in.Meaning}, nil
 }
-func (NoopWebUIStore) UpdateJargonRow(_ context.Context, id uint, _ JargonUpdateInput) (*JargonWebUIRow, error) {
+func (NoopWebUIStore) UpdateJargonRow(_ context.Context, id int64, _ JargonUpdateInput) (*JargonWebUIRow, error) {
 	return &JargonWebUIRow{ID: id}, nil
 }
-func (NoopWebUIStore) DeleteJargonRows(context.Context, []uint) (int, error) { return 0, nil }
-func (NoopWebUIStore) SetJargonStatus(context.Context, []uint, bool) (int, error) {
+func (NoopWebUIStore) DeleteJargonRows(context.Context, []int64) (int, error) { return 0, nil }
+func (NoopWebUIStore) SetJargonStatus(context.Context, []int64, bool) (int, error) {
 	return 0, nil
 }
 func (NoopWebUIStore) ImportJargons(context.Context, JargonImportInput) (ImportResult, error) {
 	return ImportResult{}, nil
 }
+func (NoopWebUIStore) PreviewJargonImport(context.Context, JargonImportInput) ([]JargonImportConflict, error) {
+	return nil, nil
+}
 func (NoopWebUIStore) ExportJargons(context.Context, JargonExportQuery) ([]JargonExportRow, error) {
 	return nil, nil
 }
-func (NoopWebUIStore) MissingJargonIDs(context.Context, JargonExportQuery) ([]uint, error) {
+func (NoopWebUIStore) MissingJargonIDs(context.Context, JargonExportQuery) ([]int64, error) {
 	return nil, nil
 }
 
