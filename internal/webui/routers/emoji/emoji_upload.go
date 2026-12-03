@@ -1,9 +1,10 @@
 package emoji
 
 import (
+	"MaiGo/internal/webui/httputil"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"MaiGo/internal/webui/httputil"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -37,10 +38,12 @@ func (d Deps) handleEmojiUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, emojiUploadMaxBytes)
 	if err := r.ParseMultipartForm(emojiUploadMaxBytes); err != nil {
 		writeValidationError(w, "请求格式错误")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeValidationError(w, "缺少上传文件")
@@ -49,6 +52,11 @@ func (d Deps) handleEmojiUpload(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 	if _, ok := parseFormBool(r, "is_registered", true); !ok {
 		writeValidationError(w, "is_registered 必须是布尔值")
+		return
+	}
+	overwrite, ok := parseFormBool(r, "overwrite", false)
+	if !ok {
+		writeValidationError(w, "overwrite 必须是布尔值")
 		return
 	}
 	content, err := readMultipartFile(file, emojiUploadMaxBytes)
@@ -63,13 +71,34 @@ func (d Deps) handleEmojiUpload(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("不支持的文件类型: %s，支持: image/jpeg, image/png, image/gif, image/webp", mimeType))
 		return
 	}
+	var tags *emojisystem.EmojiTags
+	if _, present := r.MultipartForm.Value["tags_json"]; present {
+		var value emojisystem.EmojiTags
+		if err := json.Unmarshal([]byte(r.FormValue("tags_json")), &value); err != nil {
+			writeValidationError(w, "情绪标签和内容标签须为字符串数组")
+			return
+		}
+		value, err := value.ValidateUpload()
+		if err != nil {
+			writeValidationError(w, err.Error())
+			return
+		}
+		tags = &value
+	}
 	item, message, _, err := service.Upload(r.Context(), emojisystem.WebUIEmojiUpload{
 		Content:     content,
 		FileName:    header.Filename,
 		Description: r.FormValue("description"),
 		Emotion:     r.FormValue("emotion"),
+		IsLocked:    true,
+		Overwrite:   overwrite,
+		Tags:        tags,
 	})
 	if err != nil {
+		if errors.Is(err, emojisystem.ErrEmojiDuplicate) {
+			httputil.WriteAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, emojisystem.ErrEmojiInvalidImage) {
 			httputil.WriteAPIError(w, http.StatusBadRequest, err.Error())
 			return
@@ -84,6 +113,54 @@ func (d Deps) handleEmojiUpload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (d Deps) handleEmojiRecognitionModels(w http.ResponseWriter, r *http.Request) {
+	if !d.requireAuth(w, r) {
+		return
+	}
+	service, ok := d.requireEmojiService(w, "/api/webui/emoji/recognize/models", "表情包服务未初始化")
+	if ok {
+		httputil.WriteJSON(w, http.StatusOK, service.RecognitionModels())
+	}
+}
+
+func (d Deps) handleEmojiRecognize(w http.ResponseWriter, r *http.Request) {
+	if !d.requireAuth(w, r) {
+		return
+	}
+	service, ok := d.requireEmojiService(w, "/api/webui/emoji/recognize", "表情包服务未初始化")
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, emojiUploadMaxBytes)
+	if err := r.ParseMultipartForm(emojiUploadMaxBytes); err != nil {
+		writeValidationError(w, "请求格式错误")
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeValidationError(w, "缺少上传文件")
+		return
+	}
+	defer file.Close()
+	content, err := readMultipartFile(file, emojiUploadMaxBytes)
+	if err != nil || len(content) == 0 {
+		httputil.WriteAPIError(w, http.StatusBadRequest, "文件内容为空或超过大小上限")
+		return
+	}
+	tags, err := service.Recognize(r.Context(), content, strings.TrimSpace(r.FormValue("model_name")))
+	switch {
+	case err == nil:
+		httputil.WriteJSON(w, http.StatusOK, tags)
+	case errors.Is(err, emojisystem.ErrEmojiRecognitionModel):
+		httputil.WriteAPIError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, emojisystem.ErrEmojiInvalidImage):
+		httputil.WriteAPIError(w, http.StatusBadRequest, err.Error())
+	default:
+		httputil.WriteAPIError(w, http.StatusBadGateway, "视觉模型识别失败，请检查 VLM 配置和后端日志")
+	}
+}
+
 func (d Deps) handleEmojiBatchUpload(w http.ResponseWriter, r *http.Request) {
 	const path = "/api/webui/emoji/batch/upload"
 	if !d.requireAuth(w, r) {
@@ -93,20 +170,27 @@ func (d Deps) handleEmojiBatchUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, emojiUploadMaxBytes)
 	if err := r.ParseMultipartForm(emojiUploadMaxBytes); err != nil {
 		writeValidationError(w, "请求格式错误")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	files := r.MultipartForm.File["files"]
 	if _, ok := parseFormBool(r, "is_registered", true); !ok {
 		writeValidationError(w, "is_registered 必须是布尔值")
 		return
 	}
 	emotion := r.FormValue("emotion")
+	overwrite, ok := parseFormBool(r, "overwrite", false)
+	if !ok {
+		writeValidationError(w, "overwrite 必须是布尔值")
+		return
+	}
 	details := make([]map[string]any, 0, len(files))
 	uploaded, failed := 0, 0
 	for _, header := range files {
-		detail, ok := d.uploadOneBatchFile(r, service, header, emotion)
+		detail, ok := d.uploadOneBatchFile(r, service, header, emotion, overwrite)
 		if ok {
 			uploaded++
 		} else {
@@ -124,7 +208,7 @@ func (d Deps) handleEmojiBatchUpload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (d Deps) uploadOneBatchFile(r *http.Request, service *emojisystem.WebUIService, header *multipart.FileHeader, emotion string) (map[string]any, bool) {
+func (d Deps) uploadOneBatchFile(r *http.Request, service *emojisystem.WebUIService, header *multipart.FileHeader, emotion string, overwrite bool) (map[string]any, bool) {
 	detail := map[string]any{"filename": header.Filename}
 	fail := func(message string) (map[string]any, bool) {
 		detail["success"] = false
@@ -149,8 +233,14 @@ func (d Deps) uploadOneBatchFile(r *http.Request, service *emojisystem.WebUIServ
 		FileName:    header.Filename,
 		Description: "",
 		Emotion:     emotion,
+		IsLocked:    true,
+		Overwrite:   overwrite,
 	})
 	if err != nil {
+		if errors.Is(err, emojisystem.ErrEmojiDuplicate) {
+			detail["status"] = http.StatusConflict
+			return fail(err.Error())
+		}
 		if errors.Is(err, emojisystem.ErrEmojiInvalidImage) {
 			return fail("无效的图片: " + err.Error())
 		}

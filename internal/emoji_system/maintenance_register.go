@@ -46,9 +46,9 @@ func (r *Registry) registerEmojiByFilename(ctx context.Context, filename string,
 	r.mu.RLock()
 	mem := r.mem
 	mgr := r.manager
-	stickerDir := r.stickerDir
+	emojiDir := r.emojiDir
 	r.mu.RUnlock()
-	if mem == nil || mgr == nil || strings.TrimSpace(stickerDir) == "" {
+	if mem == nil || mgr == nil || strings.TrimSpace(emojiDir) == "" {
 		return emojiRegisterFailed, errMemoryUnavailable
 	}
 
@@ -71,7 +71,7 @@ func (r *Registry) registerEmojiByFilename(ctx context.Context, filename string,
 		zap.L().Error("[register_emoji] 无法识别表情包格式", zap.String("path", fullPath), zap.Error(err))
 		return emojiRegisterFailed, nil
 	}
-	fullPath, fileName, err := normalizeEmojiFilePath(stickerDir, fullPath, filepath.Base(fullPath), format, hash)
+	fullPath, fileName, err := normalizeEmojiFilePath(emojiDir, fullPath, filepath.Base(fullPath), format, hash)
 	if err != nil {
 		zap.L().Error("[register_emoji] 修正表情包文件名失败", zap.String("path", fullPath), zap.Error(err))
 		return emojiRegisterFailed, nil

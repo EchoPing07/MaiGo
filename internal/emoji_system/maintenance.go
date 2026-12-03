@@ -128,16 +128,16 @@ func (r *Registry) RunMaintenanceOnce(ctx context.Context, opts MaintenanceOptio
 	r.mu.RLock()
 	mem := r.mem
 	mgr := r.manager
-	stickerDir := r.stickerDir
+	emojiDir := r.emojiDir
 	r.mu.RUnlock()
-	if mem == nil || mgr == nil || strings.TrimSpace(stickerDir) == "" {
+	if mem == nil || mgr == nil || strings.TrimSpace(emojiDir) == "" {
 		return result, nil
 	}
 	scanEnabled := opts.StealEmoji && (opts.MaxRegNum <= 0 || mgr.Count() < opts.MaxRegNum || opts.DoReplace)
 	knownNames := map[string]struct{}{}
 	if scanEnabled {
 		var knownErr error
-		knownNames, knownErr = knownStickerFileNames(ctx, mem, stickerDir)
+		knownNames, knownErr = knownStickerFileNames(ctx, mem, emojiDir)
 		if knownErr != nil {
 			return result, fmt.Errorf("读取表情包记录失败: %w", knownErr)
 		}
@@ -146,7 +146,7 @@ func (r *Registry) RunMaintenanceOnce(ctx context.Context, opts MaintenanceOptio
 	var entries []os.DirEntry
 	if scanEnabled {
 		var readErr error
-		entries, readErr = os.ReadDir(stickerDir)
+		entries, readErr = os.ReadDir(emojiDir)
 		if readErr != nil {
 			return result, fmt.Errorf("读取表情包目录失败: %w", readErr)
 		}
@@ -177,7 +177,7 @@ func (r *Registry) RunMaintenanceOnce(ctx context.Context, opts MaintenanceOptio
 			result.Skipped++
 			continue
 		}
-		status, err := r.registerEmojiByFilename(ctx, filepath.Join(stickerDir, entry.Name()), opts)
+		status, err := r.registerEmojiByFilename(ctx, filepath.Join(emojiDir, entry.Name()), opts)
 		if err != nil {
 			zap.L().Warn("表情包注册失败", zap.String("file", entry.Name()), zap.Error(err))
 			status = emojiRegisterFailed
@@ -196,7 +196,7 @@ func (r *Registry) RunMaintenanceOnce(ctx context.Context, opts MaintenanceOptio
 	if err := mgr.ReloadFromDB(ctx); err != nil {
 		zap.L().Warn("表情包维护后刷新内存池失败", zap.Error(err))
 	}
-	removed, removeErr := checkStickerIntegrity(ctx, mem, stickerDir)
+	removed, removeErr := checkStickerIntegrity(ctx, mem, emojiDir)
 	result.Removed = removed
 	if removeErr != nil {
 		return result, removeErr
@@ -210,7 +210,7 @@ func (r *Registry) RunMaintenanceOnce(ctx context.Context, opts MaintenanceOptio
 }
 
 // knownStickerFileNames 返回已注册、封禁或已消耗 VLM 的文件名，对齐 _is_known_emoji_maintenance_record
-func knownStickerFileNames(ctx context.Context, mem *memory.Manager, stickerDir string) (map[string]struct{}, error) {
+func knownStickerFileNames(ctx context.Context, mem *memory.Manager, emojiDir string) (map[string]struct{}, error) {
 	rows, err := mem.ListEmojiRecords(ctx)
 	if err != nil {
 		return nil, err
@@ -241,7 +241,7 @@ func knownEmojiMaintenanceRecord(row memory.EmojiRecord) bool {
 
 // checkStickerIntegrity 对齐 check_emoji_file_integrity：
 // 已注册但文件缺失的记录删除，未注册的保留为描述缓存
-func checkStickerIntegrity(ctx context.Context, mem *memory.Manager, stickerDir string) (int, error) {
+func checkStickerIntegrity(ctx context.Context, mem *memory.Manager, emojiDir string) (int, error) {
 	rows, err := mem.ListEmojiRecords(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("读取表情包记录失败: %w", err)

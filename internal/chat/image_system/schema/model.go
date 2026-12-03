@@ -28,6 +28,7 @@ type ImageRecord struct {
 	QueryCount   int        `gorm:"column:query_count;not null;default:0" json:"query_count"`
 	IsRegistered bool       `gorm:"column:is_registered;not null;default:false" json:"is_registered"`
 	IsBanned     bool       `gorm:"column:is_banned;not null;default:false" json:"is_banned"`
+	IsLocked     bool       `gorm:"column:is_locked;not null;default:false" json:"is_locked"`
 	NoFileFlag   bool       `gorm:"column:no_file_flag;not null;default:false" json:"no_file_flag"`
 	RecordTime   time.Time  `gorm:"column:record_time;index;not null" json:"record_time"`
 	RegisterTime *time.Time `gorm:"column:register_time" json:"register_time,omitempty"`

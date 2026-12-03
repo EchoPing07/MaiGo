@@ -2,7 +2,7 @@ package hostports
 
 import (
 	"context"
-	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -61,6 +61,7 @@ func (a *EmojiAdmin) Register(ctx context.Context, _ string, req pluginruntime.P
 		Description:  strings.TrimSpace(req.Description),
 		Emotion:      strings.Join(req.Emotions, ","),
 		IsRegistered: true,
+		Overwrite:    req.Replace,
 	}
 	item, message, existed, err := service.Upload(ctx, upload)
 	if err != nil {
@@ -104,12 +105,12 @@ func (a *EmojiAdmin) Delete(ctx context.Context, _ string, emojiHash string, kee
 	}, nil
 }
 
-// findByHash 按图片内容的 md5 前缀定位已有表情包记录
+// findByHash 按图片内容的 SHA-256 定位已有表情包记录。
 func (a *EmojiAdmin) findByHash(ctx context.Context, content []byte) (*memory.EmojiRecord, error) {
 	if a.memory == nil || len(content) == 0 {
 		return nil, nil
 	}
-	sum := md5.Sum(content)
+	sum := sha256.Sum256(content)
 	return a.memory.GetEmojiRecordByHash(ctx, hex.EncodeToString(sum[:]))
 }
 

@@ -10,6 +10,10 @@ type Describer interface {
 	Describe(ctx context.Context, data []byte, format string) (string, error)
 }
 
+type PromptSuffixDescriber interface {
+	DescribeWithPromptSuffix(ctx context.Context, data []byte, format, suffix string) (string, error)
+}
+
 // MemorySync 图片描述写入 A_Memorix 的端口，对应 memory_service.image_memory(describe)
 type MemorySync interface {
 	SyncImageDescription(ctx context.Context, imageHash, text string) error

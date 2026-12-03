@@ -50,7 +50,10 @@ type EmojiTags struct {
 }
 
 func (t EmojiTags) embeddingTexts() map[string]string {
-	texts := map[string]string{"content": strings.Join(t.ContentTags, "、")}
+	texts := map[string]string{}
+	if len(t.ContentTags) > 0 {
+		texts["content"] = strings.Join(t.ContentTags, "、")
+	}
 	if len(t.EmotionTags) > 0 {
 		texts["emotion"] = strings.Join(t.EmotionTags, "、")
 	}
@@ -87,7 +90,7 @@ func validateEmojiTags(raw string) (EmojiTags, error) {
 	if len(tags.ContentTags) == 0 || len(tags.ContentTags) > 5 {
 		return tags, fmt.Errorf("表情分组标签的 content_tags 数量必须在 1 到 5 之间")
 	}
-	return tags, nil
+	return tags.ValidateUpload()
 }
 
 func emojiSemanticIndexPath() string {

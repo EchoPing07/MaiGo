@@ -13,7 +13,7 @@ type Bootstrap struct {
 	DatabaseDSN string
 	ServerPort  int
 	MediaDir    string
-	StickerDir  string
+	EmojiDir    string
 	LogLevel    string
 	Debug       bool
 	SecretKey   string
@@ -26,7 +26,6 @@ func LoadBootstrap() (Bootstrap, error) {
 	b := Bootstrap{
 		DatabaseDSN: strings.TrimSpace(os.Getenv("MAIBOT_DATABASE_DSN")),
 		MediaDir:    strings.TrimSpace(os.Getenv("MAIBOT_MEDIA_DIR")),
-		StickerDir:  strings.TrimSpace(os.Getenv("MAIBOT_STICKER_DIR")),
 		LogLevel:    strings.TrimSpace(os.Getenv("MAIBOT_LOG_LEVEL")),
 		SecretKey:   strings.TrimSpace(os.Getenv("MAIBOT_SECRET_KEY")),
 	}
@@ -40,9 +39,7 @@ func LoadBootstrap() (Bootstrap, error) {
 	if b.MediaDir == "" {
 		b.MediaDir = "./media"
 	}
-	if b.StickerDir == "" {
-		b.StickerDir = "./stickers"
-	}
+	b.EmojiDir = filepath.Join(InstanceRoot(), "data", "emoji")
 	if b.LogLevel == "" {
 		b.LogLevel = "info"
 	}

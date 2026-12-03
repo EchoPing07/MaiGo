@@ -24,7 +24,7 @@ type Options struct {
 	DB           *gorm.DB
 	InstanceRoot string
 	Writer       MessageLogWriter
-	ChatManager *messagereceive.ChatManager
+	ChatManager  *messagereceive.ChatManager
 
 	Broadcaster messagereceive.WebUIBroadcaster
 	Platform    *platformio.Manager

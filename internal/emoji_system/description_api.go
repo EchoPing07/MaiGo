@@ -43,7 +43,7 @@ func (r *Registry) GetEmojiDescriptionForSession(ctx context.Context, content []
 		return EmojiDescription{}, false, err
 	}
 	if found {
-		missingFile := !fileExists(stickerFilePath(mgr.stickerDirectory(), item.FileName))
+		missingFile := !fileExists(emojiFilePath(mgr.emojiDirectory(), item.FileName))
 		if len(content) > 0 && missingFile {
 			if _, _, ensureErr := r.EnsureEmojiSaved(ctx, content, hash); ensureErr != nil {
 				zap.L().Warn("表情包缓存命中但本地文件缺失，回填失败", zap.String("hash", hash), zap.Error(ensureErr))

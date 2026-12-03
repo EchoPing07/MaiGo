@@ -145,7 +145,7 @@ func fetchSegmentMedia(ctx context.Context, rawURL string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("媒体地址无效: %w", err)
 	}
-	response, err := AdapterMediaHTTPClient(15*time.Second).Do(request)
+	response, err := AdapterMediaHTTPClient(15 * time.Second).Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("下载媒体失败: %w", err)
 	}

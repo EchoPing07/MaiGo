@@ -3,8 +3,8 @@ package chatwiring
 import (
 	"fmt"
 
-	"MaiGo/internal/common/data_models/messagecomponent"
 	voicesystem "MaiGo/internal/chat/voice_system"
+	"MaiGo/internal/common/data_models/messagecomponent"
 
 	"gorm.io/gorm"
 )

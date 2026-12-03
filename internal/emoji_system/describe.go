@@ -28,7 +28,7 @@ func Describe(ctx context.Context, hash string) (DescribeResult, error) {
 
 // Describe 在指定 Registry 上生成并写入表情包描述
 func (r *Registry) Describe(ctx context.Context, hash string) (DescribeResult, error) {
-	mgr, stickerDir, prompts, router, err := r.describeDeps()
+	mgr, emojiDir, prompts, router, err := r.describeDeps()
 	if err != nil {
 		return DescribeResult{}, err
 	}
@@ -40,7 +40,7 @@ func (r *Registry) Describe(ctx context.Context, hash string) (DescribeResult, e
 	if err != nil {
 		return DescribeResult{}, fmt.Errorf("emojisystem: 查无表情 %s: %w", hash, err)
 	}
-	path := stickerFilePath(stickerDir, st.FileName)
+	path := emojiFilePath(emojiDir, st.FileName)
 	if path == "" {
 		return DescribeResult{}, errStickerFileMissing
 	}
@@ -149,7 +149,7 @@ func TryDescribeIfEmpty(ctx context.Context, hash string) {
 func (r *Registry) canDescribe() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.stickerDir != "" && r.prompts != nil && r.router != nil && r.router.HasTaskModels(llm.TaskVLM)
+	return r.emojiDir != "" && r.prompts != nil && r.router != nil && r.router.HasTaskModels(llm.TaskVLM)
 }
 
 func (r *Registry) describeDeps() (*Manager, string, *prompt.Manager, *llm.Router, error) {
@@ -158,8 +158,8 @@ func (r *Registry) describeDeps() (*Manager, string, *prompt.Manager, *llm.Route
 	if r.manager == nil {
 		return nil, "", nil, nil, errMemoryUnavailable
 	}
-	if strings.TrimSpace(r.stickerDir) == "" || r.prompts == nil || r.router == nil {
+	if strings.TrimSpace(r.emojiDir) == "" || r.prompts == nil || r.router == nil {
 		return nil, "", nil, nil, errDescribeDeps
 	}
-	return r.manager, r.stickerDir, r.prompts, r.router, nil
+	return r.manager, r.emojiDir, r.prompts, r.router, nil
 }

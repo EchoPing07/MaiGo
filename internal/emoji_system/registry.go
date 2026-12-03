@@ -14,10 +14,11 @@ import (
 
 // Registry 进程内 Emoji 子系统入口
 type Registry struct {
+	uploadMu         sync.Mutex
 	mu               sync.RWMutex
 	mem              *memory.Manager
 	manager          *Manager
-	stickerDir       string
+	emojiDir         string
 	prompts          *prompt.Manager
 	router           *llm.Router
 	filtration       bool
@@ -44,7 +45,7 @@ func (r *Registry) SetMemory(mem *memory.Manager) {
 	r.mu.Lock()
 	r.mem = mem
 	manager := NewManager(mem)
-	manager.SetStickerDir(r.stickerDir)
+	manager.SetEmojiDir(r.emojiDir)
 	r.manager = manager
 	r.mu.Unlock()
 }
@@ -57,8 +58,8 @@ func (r *Registry) SetManager(mgr *Manager) {
 	}
 	r.mu.Lock()
 	r.manager = mgr
-	if mgr != nil && r.stickerDir != "" {
-		mgr.SetStickerDir(r.stickerDir)
+	if mgr != nil && r.emojiDir != "" {
+		mgr.SetEmojiDir(r.emojiDir)
 	}
 	r.mu.Unlock()
 }
@@ -71,16 +72,16 @@ func (r *Registry) Manager() *Manager {
 }
 
 // SetDescribeDeps 注入 VLM 描述链依赖（sticker 目录、prompt、TaskVLM 路由器）
-func (r *Registry) SetDescribeDeps(stickerDir string, prompts *prompt.Manager, router *llm.Router) {
+func (r *Registry) SetDescribeDeps(emojiDir string, prompts *prompt.Manager, router *llm.Router) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	r.stickerDir = strings.TrimSpace(stickerDir)
+	r.emojiDir = strings.TrimSpace(emojiDir)
 	r.prompts = prompts
 	r.router = router
 	if r.manager != nil {
-		r.manager.SetStickerDir(r.stickerDir)
+		r.manager.SetEmojiDir(r.emojiDir)
 	}
 	r.mu.Unlock()
 	// 启动早期 Reload 时 sticker 目录尚未注入，这里补一次校验以清理破损注册记录

@@ -181,6 +181,10 @@ func RegisterHostCapabilities(host *Host, deps HostCapabilityDeps) ([]string, er
 		registration{capnames.CapAPIReplaceDynamic, makeAPIReplaceDynamicHandler(host)},
 		registration{capnames.CapRuntimeSetStatusBadges, makeRuntimeStatusBadgesHandler(host)},
 	)
+	mediaHandler := capnames.MakeMediaCatalogHandler(deps)
+	for _, capability := range capnames.MediaCatalogCapabilities {
+		reg = append(reg, registration{capability, mediaHandler})
+	}
 	reg = append(reg, registration{capnames.CapKnowledgeSearch, makeKnowledgeSearchHandler(deps.Knowledge)})
 	for _, capability := range []string{capnames.CapMarketSearch, capnames.CapMarketGetDetail, capnames.CapMarketGetReadme} {
 		reg = append(reg, registration{capability, makeMarketHandler(deps.Market, capability)})

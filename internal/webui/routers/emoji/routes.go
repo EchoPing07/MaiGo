@@ -11,6 +11,9 @@ import (
 // 路由表对齐 MaiBot src/webui/routers/emoji/routes.py。
 func Mount(er chi.Router, d Deps) {
 	er.Get("/list", d.handleEmojiList)
+	er.Get("/selection-ids", d.handleEmojiSelectionIDs)
+	er.Get("/recognize/models", d.handleEmojiRecognitionModels)
+	er.Post("/recognize", d.handleEmojiRecognize)
 	er.Post("/upload", d.handleEmojiUpload)
 	er.Post("/batch/upload", d.handleEmojiBatchUpload)
 	er.Post("/batch/delete", d.handleEmojiBatchDelete)

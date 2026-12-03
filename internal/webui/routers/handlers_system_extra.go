@@ -29,11 +29,11 @@ func (d Deps) handleSystemUpdateNotice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": "获取更新公告失败: " + err.Error()})
 		return
 	}
-		force := false
-		if raw := strings.TrimSpace(r.URL.Query().Get("force")); raw != "" {
-			force, _ = strconv.ParseBool(raw)
-		}
-		if notice == nil && force {
+	force := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("force")); raw != "" {
+		force, _ = strconv.ParseBool(raw)
+	}
+	if notice == nil && force {
 		debugNotice := buildDebugUpdateNotice(currentVersion, changelogPath(instanceDir))
 		notice = &debugNotice
 	}

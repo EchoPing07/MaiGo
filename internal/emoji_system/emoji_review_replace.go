@@ -115,6 +115,13 @@ func (r *Registry) chooseReplacement(ctx context.Context, description string, op
 		return nil, errPromptUnavailable
 	}
 	pool := mgr.pool()
+	unlocked := pool[:0]
+	for _, emoji := range pool {
+		if !emoji.IsLocked {
+			unlocked = append(unlocked, emoji)
+		}
+	}
+	pool = unlocked
 	if len(pool) == 0 {
 		return nil, nil
 	}

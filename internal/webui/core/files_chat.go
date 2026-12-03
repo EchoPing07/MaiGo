@@ -12,8 +12,8 @@ import (
 	"MaiGo/internal/files"
 	"MaiGo/internal/platform_io/drivers/onebot"
 
-	"go.uber.org/zap"
 	"MaiGo/internal/platform_io"
+	"go.uber.org/zap"
 )
 
 func (a *App) fileChatHooks() filesvc.ChatHooks {

@@ -26,6 +26,7 @@ type WebUIEmoji struct {
 	UsageCount   int
 	IsRegistered bool
 	IsBanned     bool
+	IsLocked     bool
 	Status       string
 	Emotion      string
 	RecordTime   float64
@@ -95,7 +96,7 @@ type WebUIService struct {
 func (r *Registry) WebUI() *WebUIService {
 	r.mu.RLock()
 	mem := r.mem
-	dir := r.stickerDir
+	dir := r.emojiDir
 	r.mu.RUnlock()
 	if mem == nil {
 		return nil
@@ -103,11 +104,11 @@ func (r *Registry) WebUI() *WebUIService {
 	return &WebUIService{registry: r, mem: mem, dir: dir}
 }
 
-// StickerDir 返回 sticker 目录
-func (r *Registry) StickerDir() string {
+// EmojiDir 返回 sticker 目录
+func (r *Registry) EmojiDir() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.stickerDir
+	return r.emojiDir
 }
 
 // Memory 返回记忆管理器
@@ -170,6 +171,7 @@ func (s *WebUIService) toWebUI(row memory.EmojiRecord) WebUIEmoji {
 		UsageCount:   row.QueryCount,
 		IsRegistered: row.IsRegistered,
 		IsBanned:     row.IsBanned,
+		IsLocked:     row.IsLocked,
 		Status:       emojiStatus(row.Description, row.IsRegistered, row.IsBanned),
 		RecordTime:   recordTime,
 	}
@@ -224,44 +226,11 @@ func (s *WebUIService) List(ctx context.Context, q WebUIEmojiQuery) (WebUIEmojiP
 	if q.Status != "" && !IsValidEmojiStatus(q.Status) {
 		return WebUIEmojiPage{}, ErrEmojiStatusInvalid
 	}
-	apply := func(query *gorm.DB) *gorm.DB {
-		query = emojiScopeQuery(query)
-		if search := strings.TrimSpace(q.Search); search != "" {
-			like := "%" + search + "%"
-			query = query.Where("description LIKE ? OR image_hash LIKE ?", like, like)
-		}
-		switch q.Status {
-		case "discarded":
-			query = query.Where("is_banned = ?", true)
-		case "adopted":
-			query = query.Where("is_registered = ? AND is_banned = ?", true, false)
-		case "known":
-			query = query.Where("is_registered = ? AND is_banned = ? AND length(trim(coalesce(description, ''))) > 0", false, false)
-		case "unknown":
-			query = query.Where("is_registered = ? AND is_banned = ? AND length(trim(coalesce(description, ''))) = 0", false, false)
-		default:
-			if q.IsRegistered != nil {
-				query = query.Where("is_registered = ?", *q.IsRegistered)
-			}
-			if q.IsBanned != nil {
-				query = query.Where("is_banned = ?", *q.IsBanned)
-			}
-		}
-		// 格式筛选按 full_path 后缀，对齐 _apply_emoji_format_filter
-		if format := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(q.Format), ".")); format != "" {
-			if format == "unknown" {
-				query = query.Where("full_path NOT LIKE '%.%'")
-			} else {
-				query = query.Where("lower(full_path) LIKE ?", "%."+format)
-			}
-		}
-		return query
-	}
+	apply := func(query *gorm.DB) *gorm.DB { return filterEmojiQuery(query, q) }
 	var total int64
 	if err := apply(s.db(ctx).Model(&memory.EmojiRecord{})).Count(&total).Error; err != nil {
 		return WebUIEmojiPage{}, err
 	}
-	// 排序字段映射对齐 sort_field_map，默认 register_time
 	column := "register_time"
 	switch q.SortBy {
 	case "usage_count", "query_count":
@@ -278,7 +247,7 @@ func (s *WebUIService) List(ctx context.Context, q WebUIEmojiQuery) (WebUIEmojiP
 	page, size := normalizeEmojiPage(q.Page, q.PageSize)
 	var rows []memory.EmojiRecord
 	if err := apply(s.db(ctx).Model(&memory.EmojiRecord{})).
-		Order(column + " " + direction).
+		Order(column + " " + direction + ", id ASC").
 		Offset((page - 1) * size).Limit(size).Find(&rows).Error; err != nil {
 		return WebUIEmojiPage{}, err
 	}
@@ -287,6 +256,51 @@ func (s *WebUIService) List(ctx context.Context, q WebUIEmojiQuery) (WebUIEmojiP
 		items = append(items, s.toWebUI(row))
 	}
 	return WebUIEmojiPage{Items: items, Total: int(total)}, nil
+}
+
+func (s *WebUIService) SelectionIDs(ctx context.Context, q WebUIEmojiQuery) ([]uint, error) {
+	if q.Status != "" && !IsValidEmojiStatus(q.Status) {
+		return nil, ErrEmojiStatusInvalid
+	}
+	ids := []uint{}
+	err := filterEmojiQuery(s.db(ctx).Model(&memory.EmojiRecord{}), q).Order("id ASC").Pluck("id", &ids).Error
+	return ids, err
+}
+
+func filterEmojiQuery(query *gorm.DB, q WebUIEmojiQuery) *gorm.DB {
+	query = emojiScopeQuery(query)
+	if search := strings.TrimSpace(q.Search); search != "" {
+		like := "%" + search + "%"
+		query = query.Where("description LIKE ? OR image_hash LIKE ?", like, like)
+	}
+	switch q.Status {
+	case "locked":
+		query = query.Where("is_locked = ?", true)
+	case "discarded":
+		query = query.Where("is_banned = ?", true)
+	case "adopted":
+		query = query.Where("is_registered = ? AND is_banned = ?", true, false)
+	case "known":
+		query = query.Where("is_registered = ? AND is_banned = ? AND length(trim(coalesce(description, ''))) > 0", false, false)
+	case "unknown":
+		query = query.Where("is_registered = ? AND is_banned = ? AND length(trim(coalesce(description, ''))) = 0", false, false)
+	default:
+		if q.IsRegistered != nil {
+			query = query.Where("is_registered = ?", *q.IsRegistered)
+		}
+		if q.IsBanned != nil {
+			query = query.Where("is_banned = ?", *q.IsBanned)
+		}
+	}
+	// 格式筛选按 full_path 后缀，对齐 _apply_emoji_format_filter
+	if format := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(q.Format), ".")); format != "" {
+		if format == "unknown" {
+			query = query.Where("full_path NOT LIKE '%.%'")
+		} else {
+			query = query.Where("lower(full_path) LIKE ?", "%."+format)
+		}
+	}
+	return query
 }
 
 func normalizeEmojiPage(page, size int) (int, int) {
@@ -408,7 +422,7 @@ func wrapEmojiFileError(err error) error {
 }
 
 // emojiStatusValues WebUI 表情包状态枚举，对齐 EmojiStatus Literal
-var emojiStatusValues = map[string]struct{}{"known": {}, "unknown": {}, "adopted": {}, "discarded": {}}
+var emojiStatusValues = map[string]struct{}{"known": {}, "unknown": {}, "adopted": {}, "discarded": {}, "locked": {}}
 
 // IsValidEmojiStatus 判断状态筛选值是否合法
 func IsValidEmojiStatus(status string) bool {

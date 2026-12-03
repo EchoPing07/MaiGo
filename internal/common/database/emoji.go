@@ -180,7 +180,7 @@ func (m *Manager) RegisterEmojiToDB(ctx context.Context, input EmojiRecordInput)
 
 // UnregisterEmoji 取消注册但保留文件与描述，对齐 unregister_emoji：只写 is_registered=false
 func (m *Manager) UnregisterEmoji(ctx context.Context, id uint) error {
-	return requireAffected(m.db.WithContext(ctx).Model(&EmojiRecord{}).Where("id = ?", id).Updates(map[string]any{
+	return requireAffected(emojiScope(m.db.WithContext(ctx).Model(&EmojiRecord{})).Where("id = ? AND is_locked = ?", id, false).Updates(map[string]any{
 		"is_registered": false,
 	}))
 }

@@ -34,6 +34,7 @@ type Emoji struct {
 	RegisterTime *time.Time `json:"register_time,omitempty"`
 	LastUsedTime *time.Time `json:"last_used_time,omitempty"`
 	IsRegistered bool       `json:"is_registered"`
+	IsLocked     bool       `json:"is_locked"`
 }
 
 // emojiFromRecord 对齐 MaiEmoji.from_db_instance
@@ -53,6 +54,7 @@ func emojiFromRecord(record memory.EmojiRecord) Emoji {
 		RegisterTime: record.RegisterTime,
 		LastUsedTime: record.LastUsedTime,
 		IsRegistered: record.IsRegistered,
+		IsLocked:     record.IsLocked,
 	}
 }
 
@@ -62,7 +64,7 @@ type Manager struct {
 	saveMu       sync.Mutex
 	mem          *memory.Manager
 	cached       []Emoji
-	stickerDir   string
+	emojiDir     string
 	recentHashes []string
 }
 
@@ -75,28 +77,28 @@ func NewManager(mem *memory.Manager) *Manager {
 }
 
 // NewManagerWithPool 用给定表情池构造 Manager，mem 可为 nil
-// 供测试与离线快照场景使用；表情文件仍由 SetStickerDir 指定的目录提供
+// 供测试与离线快照场景使用；表情文件仍由 SetEmojiDir 指定的目录提供
 func NewManagerWithPool(mem *memory.Manager, items []Emoji) *Manager {
 	return &Manager{mem: mem, cached: append([]Emoji(nil), items...)}
 }
 
-// SetStickerDir 记录表情目录，用于在 FullPath 缺失时兜底定位文件
-func (m *Manager) SetStickerDir(dir string) {
+// SetEmojiDir 记录表情目录，用于在 FullPath 缺失时兜底定位文件
+func (m *Manager) SetEmojiDir(dir string) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	m.stickerDir = stringsTrim(dir)
+	m.emojiDir = stringsTrim(dir)
 	m.mu.Unlock()
 }
 
-func (m *Manager) stickerDirectory() string {
+func (m *Manager) emojiDirectory() string {
 	if m == nil {
 		return ""
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.stickerDir
+	return m.emojiDir
 }
 
 // instanceRoot 返回实例根目录，full_path 的相对路径按它解析
@@ -200,7 +202,7 @@ func (m *Manager) EmojiFilePath(emoji *Emoji) string {
 			return resolution
 		}
 	}
-	return stickerFilePath(m.stickerDirectory(), emoji.FileName)
+	return emojiFilePath(m.emojiDirectory(), emoji.FileName)
 }
 
 // ReadEmojiBytes 读取表情文件字节

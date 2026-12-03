@@ -32,7 +32,7 @@ type NativeRuntimeState struct {
 
 // NativeRuntime 进程内适配器注册表：Register 不 Construct；StartRuntime 才接线
 type NativeRuntime struct {
-	mu           sync.RWMutex
+	mu            sync.RWMutex
 	registrations map[string]*NativeRegistration
 	states        map[string]*NativeRuntimeState
 }

@@ -14,13 +14,13 @@ import (
 	"MaiGo/internal/common/database"
 )
 
-func stickerFilePath(stickerDir, fileName string) string {
+func emojiFilePath(emojiDir, fileName string) string {
 	fileName = strings.TrimSpace(fileName)
-	stickerDir = strings.TrimSpace(stickerDir)
-	if fileName == "" || stickerDir == "" {
+	emojiDir = strings.TrimSpace(emojiDir)
+	if fileName == "" || emojiDir == "" {
 		return ""
 	}
-	return filepath.Join(stickerDir, filepath.Base(fileName))
+	return filepath.Join(emojiDir, filepath.Base(fileName))
 }
 
 // emojiFileName 从记录里取文件名，对齐 Python emoji.file_name（full_path 的 basename）

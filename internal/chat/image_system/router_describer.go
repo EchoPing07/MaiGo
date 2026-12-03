@@ -26,6 +26,10 @@ func (d *RouterDescriber) Available() bool {
 
 // Describe 渲染 image_description 并调用 TaskVLM
 func (d *RouterDescriber) Describe(ctx context.Context, data []byte, format string) (string, error) {
+	return d.DescribeWithPromptSuffix(ctx, data, format, "")
+}
+
+func (d *RouterDescriber) DescribeWithPromptSuffix(ctx context.Context, data []byte, format, suffix string) (string, error) {
 	if !d.Available() {
 		return "", fmt.Errorf("imagesystem: VLM 未配置")
 	}
@@ -36,6 +40,7 @@ func (d *RouterDescriber) Describe(ctx context.Context, data []byte, format stri
 	if err != nil {
 		return "", fmt.Errorf("imagesystem: 渲染图片描述提示词失败: %w", err)
 	}
+	promptText += strings.TrimSpace(suffix)
 	_, client, err := d.Router.NewClientForTaskWithFailover(ctx, llm.TaskVLM)
 	if err != nil {
 		return "", fmt.Errorf("imagesystem: VLM 路由失败: %w", err)

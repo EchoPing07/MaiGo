@@ -19,13 +19,17 @@ func generateEmojiDescription(ctx context.Context, router *llm.Router, prompts *
 }
 
 func generateEmojiVLM(ctx context.Context, router *llm.Router, prompts *prompt.Manager, promptName string, vars map[string]string, imageB64, mime string) (string, error) {
+	return generateEmojiVLMWithModel(ctx, router, prompts, promptName, vars, imageB64, mime, "")
+}
+
+func generateEmojiVLMWithModel(ctx context.Context, router *llm.Router, prompts *prompt.Manager, promptName string, vars map[string]string, imageB64, mime, modelName string) (string, error) {
 	if router == nil {
 		return "", errVLMUnavailable
 	}
-	if !router.HasTaskModels(llm.TaskVLM) {
+	if modelName == "" && !router.HasTaskModels(llm.TaskVLM) {
 		return "", errVLMNotConfigured
 	}
-	_, client, err := router.NewClientForTaskWithFailover(ctx, llm.TaskVLM)
+	_, client, err := router.NewClientForTaskWithFailoverAndModel(ctx, llm.TaskVLM, modelName)
 	if err != nil {
 		return "", fmt.Errorf("emojisystem: VLM 路由失败: %w", err)
 	}

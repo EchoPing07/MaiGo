@@ -412,6 +412,20 @@ func (m *Manager) BuildImageDescription(ctx context.Context, imageBytes []byte, 
 	return image, nil
 }
 
+// DescribeImageBytes creates an ephemeral image description without storing the image.
+func (m *Manager) DescribeImageBytes(ctx context.Context, imageBytes []byte, format, suffix string) (string, error) {
+	if m == nil || m.describer == nil || !m.describer.Available() {
+		return "", errors.New("未配置图片描述模型")
+	}
+	if len(imageBytes) == 0 {
+		return "", errors.New("图片字节数据为空")
+	}
+	if describer, ok := m.describer.(PromptSuffixDescriber); ok {
+		return describer.DescribeWithPromptSuffix(ctx, imageBytes, format, suffix)
+	}
+	return m.describer.Describe(ctx, imageBytes, format)
+}
+
 // SaveImageAndProcess 保存图片并生成描述
 func (m *Manager) SaveImageAndProcess(ctx context.Context, imageBytes []byte) (*ManagedImage, error) {
 	return m.BuildImageDescription(ctx, imageBytes, nil)

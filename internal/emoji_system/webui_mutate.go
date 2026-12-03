@@ -26,6 +26,7 @@ type WebUIEmojiUpdate struct {
 	Emotion      *string
 	IsRegistered *bool
 	IsBanned     *bool
+	IsLocked     *bool
 }
 
 // FiledCount 返回本次实际写入的字段数（对齐 Python len(update_data)）
@@ -40,6 +41,9 @@ func (u WebUIEmojiUpdate) FiledCount() int {
 	if u.IsBanned != nil {
 		fields["is_banned"] = struct{}{}
 	}
+	if u.IsLocked != nil {
+		fields["is_locked"] = struct{}{}
+	}
 	return len(fields)
 }
 
@@ -53,6 +57,9 @@ type WebUIEmojiUpload struct {
 	Description  string
 	Emotion      string
 	IsRegistered bool
+	IsLocked     bool
+	Overwrite    bool
+	Tags         *EmojiTags
 }
 
 // ReviewForRegistration 注册前内容审核；未启用内容过滤时直接通过
@@ -113,6 +120,9 @@ func (s *WebUIService) Update(ctx context.Context, id uint, update WebUIEmojiUpd
 	if update.IsBanned != nil {
 		updates["is_banned"] = *update.IsBanned
 	}
+	if update.IsLocked != nil {
+		updates["is_locked"] = *update.IsLocked
+	}
 	if err := s.db(ctx).Model(&memory.EmojiRecord{}).Where("id = ?", row.ID).Updates(updates).Error; err != nil {
 		return WebUIEmoji{}, 0, err
 	}
@@ -128,6 +138,9 @@ func (s *WebUIService) Update(ctx context.Context, id uint, update WebUIEmojiUpd
 	}
 	if update.Description != nil || update.IsRegistered != nil || update.IsBanned != nil {
 		scheduleWebUIIndexIfUsable(*current)
+	}
+	if update.IsLocked != nil {
+		s.registry.reloadQuietly(ctx)
 	}
 	return s.toWebUI(*current), fieldCount, nil
 }
@@ -259,6 +272,8 @@ func (s *WebUIService) deleteStoredFile(storedPath string) error {
 	return os.Remove(path)
 }
 
+var ErrEmojiDuplicate = errors.New("表情库中已有相同图片，请确认是否覆盖")
+
 // Upload 上传并注册表情包；existed 表示命中已有哈希记录
 func (s *WebUIService) Upload(ctx context.Context, upload WebUIEmojiUpload) (WebUIEmoji, string, bool, error) {
 	if len(upload.Content) == 0 {
@@ -270,13 +285,25 @@ func (s *WebUIService) Upload(ctx context.Context, upload WebUIEmojiUpload) (Web
 	}
 	hash := sha256Bytes(upload.Content)
 	description := NormalizeDescription(upload.Description, upload.Emotion)
+	if upload.Tags != nil {
+		tags := upload.Tags.EmotionTags
+		if len(tags) == 0 {
+			tags = upload.Tags.ContentTags
+		}
+		description = strings.Join(tags, ",")
+	}
 	now := time.Now()
 
+	s.registry.uploadMu.Lock()
+	defer s.registry.uploadMu.Unlock()
 	existing, err := s.mem.GetEmojiRecordByHash(ctx, hash)
 	if err != nil {
 		return WebUIEmoji{}, "", false, err
 	}
 	if existing != nil {
+		if !upload.Overwrite {
+			return WebUIEmoji{}, "", true, ErrEmojiDuplicate
+		}
 		storedPath := existing.FullPath
 		// 文件缺失或标记为无文件时重新落盘，对齐 _resolve_existing_emoji_file_path 分支
 		if existing.NoFileFlag || !s.mem.EmojiRecordFileExists(existing) {
@@ -292,6 +319,7 @@ func (s *WebUIService) Upload(ctx context.Context, upload WebUIEmojiUpload) (Web
 			"description":   description,
 			"is_registered": true,
 			"is_banned":     false,
+			"is_locked":     upload.IsLocked || existing.IsLocked,
 			"register_time": now,
 		}).Error; err != nil {
 			return WebUIEmoji{}, "", false, err
@@ -299,6 +327,11 @@ func (s *WebUIService) Upload(ctx context.Context, upload WebUIEmojiUpload) (Web
 		current, loadErr := s.mem.GetEmojiRecordByID(ctx, existing.ID)
 		if loadErr != nil {
 			return WebUIEmoji{}, "", false, loadErr
+		}
+		if upload.Tags != nil {
+			if err := saveEmojiTags(hash, *upload.Tags); err != nil {
+				return WebUIEmoji{}, "", true, err
+			}
 		}
 		s.registry.reloadQuietly(ctx)
 		scheduleWebUIIndexIfUsable(*current)
@@ -316,12 +349,18 @@ func (s *WebUIService) Upload(ctx context.Context, upload WebUIEmojiUpload) (Web
 		QueryCount:   0,
 		IsRegistered: true,
 		IsBanned:     false,
+		IsLocked:     upload.IsLocked,
 		NoFileFlag:   false,
 		RecordTime:   now,
 		RegisterTime: &now,
 	}
 	if err := s.db(ctx).Create(&row).Error; err != nil {
 		return WebUIEmoji{}, "", false, err
+	}
+	if upload.Tags != nil {
+		if err := saveEmojiTags(hash, *upload.Tags); err != nil {
+			return WebUIEmoji{}, "", false, err
+		}
 	}
 	s.registry.reloadQuietly(ctx)
 	scheduleWebUIIndexIfUsable(row)

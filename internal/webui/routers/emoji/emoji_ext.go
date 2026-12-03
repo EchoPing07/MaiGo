@@ -46,11 +46,34 @@ func emojiToWebUI(item emojisystem.WebUIEmoji) map[string]any {
 		"usage_count":    item.QueryCount,
 		"is_registered":  item.IsRegistered,
 		"is_banned":      item.IsBanned,
+		"is_locked":      item.IsLocked,
 		"status":         item.Status,
 		"emotion":        item.Emotion,
 		"record_time":    item.RecordTime,
 		"register_time":  item.RegisterTime,
 		"last_used_time": item.LastUsedTime,
+	}
+}
+
+func (d Deps) handleEmojiSelectionIDs(w http.ResponseWriter, r *http.Request) {
+	if !d.requireAuth(w, r) {
+		return
+	}
+	service, ok := d.requireEmojiService(w, "/api/webui/emoji/selection-ids", "表情包服务未初始化")
+	if !ok {
+		return
+	}
+	params := r.URL.Query()
+	ids, err := service.SelectionIDs(r.Context(), emojisystem.WebUIEmojiQuery{
+		Search: params.Get("search"), Status: params.Get("status"), Format: params.Get("format"),
+	})
+	switch {
+	case errors.Is(err, emojisystem.ErrEmojiStatusInvalid):
+		httputil.WriteAPIError(w, http.StatusBadRequest, "无效的表情包状态")
+	case err != nil:
+		httputil.WriteAPIError(w, http.StatusInternalServerError, "获取表情包 ID 失败")
+	default:
+		httputil.WriteJSON(w, http.StatusOK, ids)
 	}
 }
 
@@ -170,6 +193,7 @@ func (d Deps) handleEmojiUpdate(w http.ResponseWriter, r *http.Request) {
 		Description  *string `json:"description"`
 		IsRegistered *bool   `json:"is_registered"`
 		IsBanned     *bool   `json:"is_banned"`
+		IsLocked     *bool   `json:"is_locked"`
 		Emotion      *string `json:"emotion"`
 	}
 	if err := sonic.ConfigDefault.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -181,6 +205,7 @@ func (d Deps) handleEmojiUpdate(w http.ResponseWriter, r *http.Request) {
 		Emotion:      body.Emotion,
 		IsRegistered: body.IsRegistered,
 		IsBanned:     body.IsBanned,
+		IsLocked:     body.IsLocked,
 	}
 	if update.Empty() {
 		httputil.WriteAPIError(w, http.StatusBadRequest, "未提供任何需要更新的字段")

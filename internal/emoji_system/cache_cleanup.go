@@ -54,7 +54,7 @@ func (r *Registry) RunEmojiCacheCleanup(ctx context.Context) (EmojiCacheCleanupR
 	}
 	r.mu.RLock()
 	mem := r.mem
-	dir := r.stickerDir
+	dir := r.emojiDir
 	r.mu.RUnlock()
 	if mem == nil || strings.TrimSpace(dir) == "" {
 		return EmojiCacheCleanupResult{}, errMemoryUnavailable

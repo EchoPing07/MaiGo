@@ -89,7 +89,7 @@ func (m *Manager) ensureSaved(ctx context.Context, content []byte, hash string, 
 	if m == nil || m.mem == nil {
 		return nil, false, errMemoryUnavailable
 	}
-	dir := m.stickerDirectory()
+	dir := m.emojiDirectory()
 	if dir == "" {
 		return nil, false, errDescribeDeps
 	}
@@ -112,7 +112,7 @@ func (m *Manager) ensureSaved(ctx context.Context, content []byte, hash string, 
 		return nil, false, fmt.Errorf("emojisystem: 无法识别表情图片格式: %w", err)
 	}
 	fileName := hash + fileExtensionForFormat(format)
-	target := stickerFilePath(dir, fileName)
+	target := emojiFilePath(dir, fileName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, false, fmt.Errorf("emojisystem: 创建表情包目录失败: %w", err)
 	}

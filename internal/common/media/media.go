@@ -69,9 +69,9 @@ func (r *Refs) Scan(src any) error {
 }
 
 const (
-	imageDir   = "image"
-	stickerDir = "sticker"
-	tempDir    = "tmp"
+	imageDir = "image"
+	emojiDir = "sticker"
+	tempDir  = "tmp"
 
 	webpMime = "image/webp"
 )
@@ -235,7 +235,7 @@ func (m *Manager) resize(img image.Image) image.Image {
 // pathFor 缓存路径按类型分开，表情包不带扩展名，类型由文件内容判断
 func (m *Manager) pathFor(hash string, sticker bool) string {
 	if sticker {
-		return filepath.Join(m.opts.Dir, stickerDir, hash)
+		return filepath.Join(m.opts.Dir, emojiDir, hash)
 	}
 	return filepath.Join(m.opts.Dir, imageDir, hash+".webp")
 }
