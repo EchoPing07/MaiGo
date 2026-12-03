@@ -362,6 +362,7 @@ func resolveSessionPicture(session *Session, msgID string, index int) (string, s
 		}
 		return "", "", fmt.Errorf("目标图片数据不可读取：%s，index=%d", reference, index)
 	}
+	ref = strings.TrimPrefix(ref, maisaka.DeferredMediaMarkerPrefix)
 	lower := strings.ToLower(ref)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "base64://") {
 		return ref, image.Description, nil

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"MaiGo/internal/common/media"
 	"MaiGo/internal/maisaka"
 	maisakactx "MaiGo/internal/maisaka/context"
 
@@ -351,6 +352,13 @@ func readPluginContextImage(image maisaka.ImageComponent) ([]byte, string, error
 	ref := strings.TrimSpace(image.MediaRef)
 	if ref == "" {
 		return nil, "", fmt.Errorf("上下文图片缺少数据")
+	}
+	if strings.HasPrefix(ref, maisaka.DeferredMediaMarkerPrefix) {
+		if raw, ok := media.ReadDeferredImage(ref); ok {
+			sum := sha256.Sum256(raw)
+			return raw, hex.EncodeToString(sum[:]), nil
+		}
+		return nil, "", fmt.Errorf("读取上下文图片失败")
 	}
 	if strings.HasPrefix(ref, "data:") {
 		if idx := strings.Index(ref, ";base64,"); idx >= 0 {

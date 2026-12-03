@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"encoding/base64"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"MaiGo/internal/platform_io/drivers/onebot"
 
 	"github.com/bytedance/sonic"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -611,9 +611,8 @@ func resolveDeferredMediaBlocks(messages []*schema.AgenticMessage) []*schema.Age
 				blocks = append(blocks, block)
 				continue
 			}
-			path := strings.TrimPrefix(marker, maisaka.DeferredMediaMarkerPrefix)
-			raw, err := os.ReadFile(path)
-			if err != nil || len(raw) == 0 || len(raw) > 12<<20 {
+			raw, ok := media.ReadDeferredImage(marker)
+			if !ok {
 				changed = true
 				continue
 			}
@@ -636,6 +635,18 @@ func resolveDeferredMediaBlocks(messages []*schema.AgenticMessage) []*schema.Age
 		}
 	}
 	return resolved
+}
+
+type deferredMediaModel struct {
+	model.AgenticModel
+}
+
+func (m deferredMediaModel) Generate(ctx context.Context, messages []*schema.AgenticMessage, opts ...model.Option) (*schema.AgenticMessage, error) {
+	return m.AgenticModel.Generate(ctx, resolveDeferredMediaBlocks(messages), opts...)
+}
+
+func (m deferredMediaModel) Stream(ctx context.Context, messages []*schema.AgenticMessage, opts ...model.Option) (*schema.StreamReader[*schema.AgenticMessage], error) {
+	return m.AgenticModel.Stream(ctx, resolveDeferredMediaBlocks(messages), opts...)
 }
 
 // renderUserText 构造 Planner 可见的用户消息文本

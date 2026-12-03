@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"MaiGo/internal/common/media"
+
 	"go.uber.org/zap"
 )
 
@@ -112,9 +114,10 @@ type HistoryCompactor interface {
 
 // ChatLoopService 负责 Maisaka 主对话循环、系统提示词与请求构造
 type ChatLoopService struct {
-	SessionID     string
-	IsGroupChat   bool
-	ModelTaskName string
+	SessionID       string
+	IsGroupChat     bool
+	ModelTaskName   string
+	ContextImageDir string
 	// CustomSystemPrompt 外部指定的系统提示词
 	CustomSystemPrompt string
 	// Prompts Prompt 模板来源
@@ -929,7 +932,14 @@ func emojiPlaceholderText(emojis []ImageComponent, enableVisual bool) string {
 	parts := make([]string, 0, len(emojis))
 	for _, emoji := range emojis {
 		if enableVisual {
-			if _, _, ok := ImageComponentPayload(emoji); ok {
+			ref := strings.TrimSpace(emoji.MediaRef)
+			valid := false
+			if strings.HasPrefix(ref, DeferredMediaMarkerPrefix) {
+				valid = media.DeferredImageAvailable(ref)
+			} else {
+				_, _, valid = ImageComponentPayload(emoji)
+			}
+			if valid {
 				parts = append(parts, "[消息类型]表情包")
 				continue
 			}
@@ -1017,11 +1027,16 @@ func (s *ChatLoopService) ChatLoopStep(ctx context.Context, chatHistory []Contex
 		if requestClient == nil {
 			requestClient = client
 		}
+		prefix := cloneContextItems(items)
+		for i := range prefix {
+			prefix[i].Images = referenceContextImages(s.ContextImageDir, prefix[i].Images)
+			prefix[i].Emojis = referenceContextImages(s.ContextImageDir, prefix[i].Emojis)
+		}
 		s.setPlannerSnapshot(&PlannerRequestSnapshot{
 			RequestKind:    requestKind,
 			ModelTask:      request.ModelTaskName,
 			SystemPrompt:   systemPrompt,
-			Items:          cloneContextItems(items),
+			Items:          prefix,
 			Tools:          cloneToolSpecs(tools),
 			ToolNames:      toolNames(tools),
 			SessionID:      s.SessionID,

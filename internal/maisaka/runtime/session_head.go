@@ -58,8 +58,7 @@ func (a *Agent) assembleMessages(ctx context.Context, session *Session) ([]*sche
 	for _, message := range messages {
 		transcriptIDs = append(transcriptIDs, transcriptIDByMessage[message])
 	}
-	// 只编码最终保留的图片；被裁掉的惰性块不会读盘
-	return resolveDeferredMediaBlocks(messages), transcriptIDs, nil
+	return messages, transcriptIDs, nil
 }
 
 // headPriority 决定代头行在上下文里的固定位置，非代头返回 -1

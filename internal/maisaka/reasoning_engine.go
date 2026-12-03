@@ -1151,6 +1151,7 @@ func (e *ReasoningEngine) appendToolResultMediaMessages(call ToolCall, result To
 				}}
 			}
 		}
+		message = e.runtime.referenceHistoryMedia(message)
 		if len(message.Images) > 0 {
 			e.runtime.ScheduleToolResultMediaImageRecognition(message.Images, mediaIndex)
 		}

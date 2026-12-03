@@ -165,7 +165,7 @@ func (a *Agent) newChatAgent(generation *Generation, chatTools []tool.BaseTool, 
 		return nil, err
 	}
 	return adk.NewTypedChatModelAgent[*schema.AgenticMessage](a.ctx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{
-		Model:         generation.model,
+		Model:         deferredMediaModel{generation.model},
 		GenModelInput: genModelInput,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{

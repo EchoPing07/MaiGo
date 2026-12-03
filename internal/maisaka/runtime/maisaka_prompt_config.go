@@ -1,10 +1,12 @@
 package runtime
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"MaiGo/internal/chat/replyer"
+	"MaiGo/internal/config"
 	"MaiGo/internal/maisaka"
 	"MaiGo/internal/prompt"
 )
@@ -14,6 +16,7 @@ func (a *Agent) configureMaisakaChatLoop(loop *maisaka.ChatLoopService, isGroup 
 	if loop == nil {
 		return
 	}
+	loop.ContextImageDir = filepath.Join(config.Boot().MediaDir, ".context")
 	loop.Locale = prompt.InitialLocale()
 	loop.PlannerMessageSteering = !isGroup || a.plannerMessageSteeringEnabled()
 	loop.MaxImageSide = replyer.ContextImageMaxSide("")

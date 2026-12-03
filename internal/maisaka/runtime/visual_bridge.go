@@ -17,6 +17,7 @@ import (
 
 	"MaiGo/internal/chat/image_system"
 	"MaiGo/internal/chat/replyer"
+	"MaiGo/internal/common/media"
 	"MaiGo/internal/emoji_system"
 	"MaiGo/internal/maisaka"
 	"MaiGo/internal/maisaka/visual"
@@ -489,6 +490,7 @@ func agentVisualHash(ref string) string {
 	if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && len(decoded) > 0 {
 		return imageSHA256(decoded)
 	}
+	raw = strings.TrimPrefix(raw, maisaka.DeferredMediaMarkerPrefix)
 	if data, err := os.ReadFile(raw); err == nil && len(data) > 0 {
 		return imageSHA256(data)
 	}
@@ -503,6 +505,10 @@ func decodeAgentImageData(ref string) []byte {
 	raw := strings.TrimSpace(ref)
 	if raw == "" {
 		return nil
+	}
+	if strings.HasPrefix(raw, maisaka.DeferredMediaMarkerPrefix) {
+		data, _ := media.ReadDeferredImage(raw)
+		return data
 	}
 	if strings.HasPrefix(raw, "data:") {
 		if comma := strings.Index(raw, ","); comma >= 0 {

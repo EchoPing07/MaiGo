@@ -127,6 +127,8 @@ type QuoteContextProvider interface {
 type RuntimeOptions struct {
 	SessionID   string
 	SessionName string
+	// ContextImageDir 存放历史中内联图片的原始字节。
+	ContextImageDir string
 	// IsGroupSession 是否群聊会话
 	IsGroupSession bool
 	// PlannerSteering 是否启用快速反应模式（wait 期间新消息直接续接）
@@ -614,6 +616,7 @@ func (r *Runtime) HistoryRevision() uint64 {
 // AppendHistory 追加一条内部历史消息，返回写入位置
 // 不强制改写 CountInContext：真实聊天消息由构造点显式标记，模型输出、工具结果与引用按各自语义保留
 func (r *Runtime) AppendHistory(message ContextMessage) int {
+	message = r.referenceHistoryMedia(message)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if message.ReceivedAt == nil && message.Role != RoleAssistant {
@@ -626,6 +629,12 @@ func (r *Runtime) AppendHistory(message ContextMessage) int {
 		r.turnTranscript = append(r.turnTranscript, message)
 	}
 	return len(r.chatHistory) - 1
+}
+
+func (r *Runtime) referenceHistoryMedia(message ContextMessage) ContextMessage {
+	message.Images = referenceContextImages(r.opts.ContextImageDir, message.Images)
+	message.Emojis = referenceContextImages(r.opts.ContextImageDir, message.Emojis)
+	return message
 }
 
 // BeginTurnTranscript 开始记录本轮推理写入的内部历史
@@ -658,6 +667,12 @@ func (r *Runtime) IsTranscriptRecording() bool {
 
 // SetHistory 整体替换内部历史，供 Focus 组与恢复流程使用
 func (r *Runtime) SetHistory(messages []ContextMessage) {
+	if r.opts.ContextImageDir != "" {
+		messages = append([]ContextMessage(nil), messages...)
+		for i := range messages {
+			messages[i] = r.referenceHistoryMedia(messages[i])
+		}
+	}
 	r.mu.Lock()
 	r.chatHistory = messages
 	r.historyRevision++

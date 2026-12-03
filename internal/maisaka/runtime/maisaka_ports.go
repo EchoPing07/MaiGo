@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	messagereceive "MaiGo/internal/chat/message_receive"
 	chatutils "MaiGo/internal/chat/utils"
 	"MaiGo/internal/common/database"
+	"MaiGo/internal/config"
 	maibotcfg "MaiGo/internal/config/maibot"
 	"MaiGo/internal/core/announcement"
 	"MaiGo/internal/learners"
@@ -1008,6 +1010,7 @@ func (a *Agent) buildMaisakaRuntime(kind string, targetID int64, session *Sessio
 	opts := maisaka.RuntimeOptions{
 		SessionID:       sessionID,
 		SessionName:     sessionID,
+		ContextImageDir: filepath.Join(config.Boot().MediaDir, ".context"),
 		IsGroupSession:  isGroup,
 		PlannerSteering: !isGroup || a.plannerMessageSteeringEnabled(),
 		Debouncer:       NewAgentDebouncer(a, kind, targetID),

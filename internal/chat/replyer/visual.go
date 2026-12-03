@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"MaiGo/internal/common/media"
+
 	"github.com/disintegration/imaging"
 
 	_ "golang.org/x/image/bmp"
@@ -173,6 +175,13 @@ func TranscodeContextImage(base64Data string, maxSide int) (string, string, bool
 
 // transcodeImage 按 base64 内容编码单张图片
 func transcodeImage(base64Data string, maxSide int) (RequestImage, bool) {
+	if strings.HasPrefix(base64Data, media.DeferredImagePrefix) {
+		raw, ok := media.ReadDeferredImage(base64Data)
+		if !ok {
+			return RequestImage{}, false
+		}
+		return encodeImageForContext(raw, maxSide)
+	}
 	raw, err := decodeBase64Image(base64Data)
 	if err != nil {
 		return RequestImage{}, false

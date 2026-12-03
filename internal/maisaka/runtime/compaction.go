@@ -214,7 +214,7 @@ func (a *Agent) runCompaction(ctx context.Context, session *Session, candidate *
 	}
 	available := []tool.BaseTool{searchTopics, readTopic, searchHistory, readToolResult, finishTool}
 	compactor, err := adk.NewTypedChatModelAgent[*schema.AgenticMessage](compactionCtx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{
-		Model: generation.model,
+		Model: deferredMediaModel{generation.model},
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools: available, ExecuteSequentially: true,

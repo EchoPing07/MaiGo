@@ -172,6 +172,7 @@ func (a *Agent) contextEmojiComponent(ctx context.Context, message maisaka.Conte
 	if ref == "" {
 		return attachment, fmt.Errorf("上下文表情包文件为空")
 	}
+	ref = strings.TrimPrefix(ref, maisaka.DeferredMediaMarkerPrefix)
 	if registry := emojisystem.DefaultRegistry(); registry.Manager() != nil {
 		if emoji, err := registry.Manager().GetByHash(ctx, ref); err == nil && emoji != nil {
 			attachment = *emojiAttachmentFrom(emoji)

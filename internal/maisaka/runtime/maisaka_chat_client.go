@@ -608,6 +608,9 @@ func replyerMediaPart(kind replyer.MessagePartKind, component maisaka.ImageCompo
 		ImageRecognitionHash: component.RecognitionHash,
 		Description:          strings.TrimSpace(component.Description),
 	}
+	if strings.HasPrefix(part.ImageBase64, maisaka.DeferredMediaMarkerPrefix) {
+		return part
+	}
 	if encoded, mime, ok := maisaka.ImageComponentPayload(component); ok {
 		part.ImageBase64 = encoded
 		if part.ImageFormat == "" {
@@ -624,6 +627,10 @@ func replyerMessageImages(message maisaka.ContextMessage) []replyer.MessageImage
 	out := make([]replyer.MessageImage, 0, len(message.Images))
 	for _, image := range message.Images {
 		entry := replyer.MessageImage{Format: strings.TrimSpace(image.Format), Base64: strings.TrimSpace(image.MediaRef)}
+		if strings.HasPrefix(entry.Base64, maisaka.DeferredMediaMarkerPrefix) {
+			out = append(out, entry)
+			continue
+		}
 		if encoded, mime, ok := maisaka.ImageComponentPayload(image); ok {
 			entry.Base64 = encoded
 			entry.Format = mime

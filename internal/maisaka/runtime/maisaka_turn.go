@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"MaiGo/internal/common/database"
+	"MaiGo/internal/common/media"
 	"MaiGo/internal/llm_models"
 	"MaiGo/internal/maisaka"
 	"MaiGo/internal/maisaka/builtin_tool"
@@ -568,11 +569,6 @@ func agenticMessageToMaisaka(message *schema.AgenticMessage, transcriptID uint) 
 	if message == nil {
 		return nil, false
 	}
-	// 非 assemble 出站口也先解析 deferred 占位，避免 ImageComponent 只拿到路径标记
-	message = resolveDeferredMediaBlocks([]*schema.AgenticMessage{message})[0]
-	if message == nil {
-		return nil, false
-	}
 	sourceKind := extraString(message.Extra, "source_kind")
 	if sourceKind == "" {
 		sourceKind = extraString(message.Extra, "source")
@@ -644,6 +640,9 @@ func agenticMessageToMaisaka(message *schema.AgenticMessage, transcriptID uint) 
 				hash := strings.TrimSpace(image.Base64Data)
 				if hash == "" {
 					hash = strings.TrimSpace(image.URL)
+				}
+				if strings.HasPrefix(hash, maisaka.DeferredMediaMarkerPrefix) && !media.DeferredImageAvailable(hash) {
+					continue
 				}
 				if hash != "" {
 					recognitionHash, _ := block.Extra[imageRecognitionHashKey].(string)

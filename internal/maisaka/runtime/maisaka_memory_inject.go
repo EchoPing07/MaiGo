@@ -438,6 +438,7 @@ func imageMediaHash(mediaRef string) string {
 	if raw == "" {
 		return ""
 	}
+	raw = strings.TrimPrefix(raw, maisaka.DeferredMediaMarkerPrefix)
 	if strings.HasPrefix(raw, "base64://") {
 		raw = strings.TrimPrefix(raw, "base64://")
 	}
