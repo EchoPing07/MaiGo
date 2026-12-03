@@ -19,7 +19,14 @@ from maibot_sdk.types import (
 )
 from pydantic_core import to_jsonable_python
 
-from .config_schema import PluginConfigBase, default_config, deep_merge, parse_config, resolve_enabled
+from .config_schema import (
+    PluginConfigBase,
+    build_config_schema,
+    default_config,
+    is_config_model,
+    resolve_enabled,
+    validate_config,
+)
 
 
 def Command(
@@ -182,22 +189,43 @@ class MaiBotPlugin:
     def set_context(self, ctx: Any) -> None:
         self._ctx = ctx
 
+    @classmethod
+    def get_config_model(cls) -> type[PluginConfigBase] | None:
+        model = cls.config_model
+        return model if is_config_model(model) else None
+
+    @classmethod
+    def build_default_config(cls) -> dict[str, Any]:
+        return default_config(cls.get_config_model())
+
+    @classmethod
+    def build_config_schema(
+        cls,
+        *,
+        plugin_id: str = "",
+        plugin_name: str = "",
+        plugin_version: str = "",
+        plugin_description: str = "",
+        plugin_author: str = "",
+    ) -> dict[str, Any]:
+        return build_config_schema(cls.get_config_model(), plugin_id, {
+            "id": plugin_id,
+            "name": plugin_name,
+            "version": plugin_version,
+            "description": plugin_description,
+            "author": plugin_author,
+        })
+
+    def get_default_config(self) -> dict[str, Any]:
+        return type(self).build_default_config()
+
+    def get_webui_config_schema(self, **metadata: str) -> dict[str, Any]:
+        return type(self).build_config_schema(**metadata)
+
     def set_config(self, data: dict[str, Any] | None) -> str:
-        raw = data or {}
-        model = type(self).config_model
-        if model is None:
-            self._config = raw
-            self._config_data = raw
-            return ""
-        merged = deep_merge(default_config(model), raw)
-        try:
-            self._config = model.model_validate(merged)
-        except Exception as exc:  # noqa: BLE001 - 原文回传配置页
-            self._config = raw
-            self._config_data = raw
-            return str(exc)
-        normalized, error = parse_config(model, merged)
-        self._config_data = normalized
+        self._config, self._config_data, error = validate_config(
+            type(self).get_config_model(), data
+        )
         return error
 
     def config_data(self) -> dict[str, Any]:
