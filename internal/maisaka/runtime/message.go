@@ -129,7 +129,6 @@ func botMentionDisplayName(botName string) string {
 func (a *Agent) afterMessagePersisted(ctx context.Context, msg *onebot.ConversationMessage) {
 	// 思考调度前先更新成员昵称和会话基础信息
 	a.updateMember(ctx, msg)
-	a.ingestMemorixInbound(ctx, msg)
 }
 
 func (a *Agent) resolveReplyInfo(ctx context.Context, msg *onebot.ConversationMessage) error {

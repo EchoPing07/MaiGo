@@ -673,12 +673,33 @@ func (s *SearchHitService) paragraphScopeIdentity(paragraph map[string]any) (str
 	return "unknown", map[string]struct{}{}
 }
 
-// ResolveRetrievalScopeForStore 对齐 _resolve_retrieval_scope，按当前聊天可见范围计算候选集合
-// SQL 失败时返回 error（fail-closed），不再退回 nil 放行全部命中。
+// 仅匹配 Maisaka 逐条写入的入站原文，官方导入来源仍由检索过滤配置处理。
+const inboundMessageParagraph = `(
+	(p.source = 'chat_stream' OR p.source GLOB 'chat_stream:*')
+	AND json_type(p.metadata_json, '$.onebot_message_id') IS NOT NULL
+	AND COALESCE(json_extract(p.metadata_json, '$.external_id'), '') GLOB 'onebot:*'
+)`
+
+// ResolveRetrievalScopeForStore 按聊天可见范围和段落来源计算候选集合。
 func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared []string) (*RetrievalScope, error) {
 	allowed := (&SearchHitService{}).resolveAllowedChatIDs(chatID, shared)
-	if len(allowed) == 0 {
-		return nil, nil
+	unscoped := len(allowed) == 0
+	if unscoped {
+		if store == nil {
+			return nil, nil
+		}
+		rows, err := store.Query(`
+			SELECT 1 FROM (
+				SELECT source, CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END AS metadata_json
+				FROM paragraphs
+				WHERE COALESCE(is_deleted, 0) = 0
+			) p
+			WHERE ` + inboundMessageParagraph + `
+			LIMIT 1
+		`)
+		if err != nil || len(rows) == 0 {
+			return nil, err
+		}
 	}
 	scope := &RetrievalScope{
 		Key:          "chat:" + strings.Join(allowed, ","),
@@ -708,22 +729,25 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		)
 		SELECT hash, source, metadata
 		FROM paragraph_candidates p
-		WHERE LOWER(COALESCE(json_extract(p.metadata_json, '$.scope_type'), '')) = 'global'
-		   OR p.source LIKE 'web_import:%'
-		   OR COALESCE(json_extract(p.metadata_json, '$.source'), '') LIKE 'web_import:%'
-		   OR EXISTS (
+		WHERE `+inboundMessageParagraph+` IS NOT TRUE
+		  AND (
+			   ? OR LOWER(COALESCE(json_extract(p.metadata_json, '$.scope_type'), '')) = 'global'
+			   OR p.source LIKE 'web_import:%'
+			   OR COALESCE(json_extract(p.metadata_json, '$.source'), '') LIKE 'web_import:%'
+			   OR EXISTS (
 				SELECT 1
 				FROM allowed_chat_ids allowed
 				WHERE p.source = 'chat_summary:' || allowed.value
-		   )
-		   OR EXISTS (
+			   )
+			   OR EXISTS (
 				SELECT 1
 				FROM json_tree(p.metadata_json) metadata_value
 				JOIN allowed_chat_ids allowed
 				  ON CAST(metadata_value.value AS TEXT) = allowed.value
 				WHERE metadata_value.type IN ('text', 'integer', 'real')
-		   )
-`, string(allowedJSON))
+			   )
+		  )
+`, string(allowedJSON), unscoped)
 	if err != nil {
 		return nil, err
 	}
@@ -732,6 +756,10 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		allowedSet[item] = struct{}{}
 	}
 	for _, row := range rows {
+		if unscoped {
+			appendScopeHash(scope.ParagraphIDs, asString(row["hash"]))
+			continue
+		}
 		decodeParagraphMetadataRow(row)
 		kind, chatIDs := paragraphScopeIdentityOf(row)
 		if kind == "global" {

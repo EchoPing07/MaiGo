@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	maisaka "MaiGo/internal/maisaka"
 	"MaiGo/internal/person_info"
@@ -210,30 +211,24 @@ func (i *HeuristicMemoryInjector) formatReference(hits []MemoryHit) string {
 	if maxChars <= 0 {
 		maxChars = HeuristicReferenceMaxChars
 	}
-	lines := []string{HeuristicMemoryReferenceMarker}
+	lines := []string{
+		HeuristicMemoryReferenceMarker,
+		"Internal long-term memory recalled from the current chat impression. Use it only as reasoning context; do not quote it verbatim to the user.",
+		"",
+	}
 	for index, hit := range hits {
-		label := ""
-		labelParts := make([]string, 0, 2)
-		if strings.TrimSpace(hit.Title) != "" {
-			labelParts = append(labelParts, strings.TrimSpace(hit.Title))
+		content := strings.TrimSpace(hit.Content)
+		content = strings.ReplaceAll(strings.ReplaceAll(content, "\r", " "), "\n", " ")
+		if chars := []rune(content); len(chars) > 180 {
+			content = strings.TrimRightFunc(string(chars[:180]), unicode.IsSpace) + "..."
 		}
-		if strings.TrimSpace(hit.Type) != "" {
-			labelParts = append(labelParts, strings.TrimSpace(hit.Type))
-		}
-		if len(labelParts) > 0 {
-			label = "（" + strings.Join(labelParts, " / ") + "）"
-		}
-		content := strings.Join(strings.Fields(hit.Content), " ")
-		line := fmt.Sprintf("%d. %s%s", index+1, label, content)
-		if len(lines) > 1 && len(strings.Join(lines, ""))+len(line) > maxChars {
-			break
-		}
-		lines = append(lines, line)
+		lines = append(lines, fmt.Sprintf("%d. %s", index+1, content))
 	}
-	if len(lines) <= 1 {
-		return ""
+	reference := strings.Join(lines, "\n")
+	if chars := []rune(reference); len(chars) > maxChars {
+		return strings.TrimRightFunc(string(chars[:maxChars]), unicode.IsSpace) + "..."
 	}
-	return strings.Join(lines, "\n")
+	return reference
 }
 
 // ResolveSourceSessionID 从来源前缀解析会话编号
