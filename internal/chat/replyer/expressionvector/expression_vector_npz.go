@@ -50,7 +50,8 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 		}
 	}()
 
-	writer := zip.NewWriter(temp)
+	counter := &expressionVectorOffsetWriter{Writer: temp}
+	writer := zip.NewWriter(counter)
 	keys := make([]string, 0, len(arrays))
 	for key := range arrays {
 		keys = append(keys, key)
@@ -61,7 +62,17 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 		if strings.TrimSpace(key) == "" {
 			return fmt.Errorf("表达向量索引数组键为空")
 		}
-		entry, err := writer.CreateHeader(&zip.FileHeader{Name: key + ".npy", Method: zip.Store})
+		// Flush any prior body; CreateHeader closes its data descriptor.
+		if err := writer.Flush(); err != nil {
+			return err
+		}
+		name := key + ".npy"
+		// Four-byte alignment is needed for a read-only float32 view. ZIP
+		// readers ignore this optional alignment extra field.
+		padding := (4 - (counter.offset+30+len(name)+6)%4) % 4
+		extra := []byte{0x1e, 0xa1, byte(padding + 2), 0, 4, 0}
+		extra = append(extra, make([]byte, padding)...)
+		entry, err := writer.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store, Extra: extra})
 		if err != nil {
 			return err
 		}
@@ -83,6 +94,17 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 	}
 	committed = true
 	return nil
+}
+
+type expressionVectorOffsetWriter struct {
+	io.Writer
+	offset int
+}
+
+func (w *expressionVectorOffsetWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.offset += n
+	return n, err
 }
 
 // readExpressionVectorNPZ 读取 npz 中的全部二维 float32 数组

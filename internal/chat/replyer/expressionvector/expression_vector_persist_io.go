@@ -48,6 +48,13 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 	if err != nil {
 		return err
 	}
+	var backing *expressionVectorMapping
+	if !legacyInline {
+		backing, err = offloadDecodedProfiles(decoded.profiles)
+		if err != nil {
+			zap.L().Warn("表达向量只读映射不可用", zap.Error(err))
+		}
+	}
 	// 优先沿用索引持久化的簇中心；没有中心时由内存库按需重算
 	var centers [][]float32
 	if active, ok := decoded.profiles[decoded.activeMarker]; ok && active != nil {
@@ -56,6 +63,8 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 		}
 	}
 	s.mem.ReplaceWithClusters(decoded.activeItems, centers)
+	s.vectorBacking.close()
+	s.vectorBacking = backing
 	s.generatedAt = strings.TrimSpace(payload.GeneratedAt)
 	s.activeMarker = decoded.activeMarker
 	s.profiles = decoded.profiles
@@ -87,6 +96,8 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 
 func (s *PersistentExpressionVectorStore) resetLocked() {
 	s.mem.Replace(nil)
+	s.vectorBacking.close()
+	s.vectorBacking = nil
 	s.generatedAt = ""
 	s.activeMarker = ""
 	s.profiles = make(map[string]*expressionVectorProfileState)
@@ -614,6 +625,14 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 	if err := writeExpressionVectorNPZ(nextVectorsPath, arrays); err != nil {
 		return err
 	}
+	backing, mappedVectors, mappingErr := mapWrittenExpressionVectors(nextVectorsPath, s.profiles)
+	committed := false
+	defer func() {
+		if !committed {
+			backing.close()
+			_ = os.Remove(nextVectorsPath)
+		}
+	}()
 	activeModel := firstNonEmptyExpressionVectorText(s.profiles[activeMarker].metadata.EmbeddingModel, expressionVectorEmbeddingModel)
 	payload := persistentExpressionVectorFile{
 		Version:                 expressionVectorIndexFileVersion,
@@ -634,12 +653,30 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 	}
 	encoded, err := sonic.ConfigStd.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		_ = os.Remove(nextVectorsPath)
 		return err
 	}
 	if err := writeExpressionVectorJSONAtomic(s.path, encoded); err != nil {
-		_ = os.Remove(nextVectorsPath)
 		return err
+	}
+	committed = true
+	if mappingErr == nil {
+		for marker, vectors := range mappedVectors {
+			s.profiles[marker].vectors = vectors
+		}
+		active := s.profiles[activeMarker]
+		s.mem.mu.Lock()
+		for _, item := range active.expressions {
+			entry, ok := s.mem.entries[item.ID]
+			if ok {
+				entry.vector = active.vectors.row(item.VectorIndex)
+				s.mem.entries[item.ID] = entry
+			}
+		}
+		s.mem.mu.Unlock()
+		s.vectorBacking.close()
+		s.vectorBacking = backing
+	} else {
+		zap.L().Warn("表达向量只读映射不可用", zap.Error(mappingErr))
 	}
 	s.removeEmbeddingFailuresFileLocked()
 	oldVectorsPath := s.vectorsFile

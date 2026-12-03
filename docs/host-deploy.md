@@ -24,6 +24,11 @@
 `maigo.env` 移除旧的 `MAIBOT_COMPAT_*` 设置，以及指向 `current/pycompat-src` 的
 `MAIBOT_SOURCE_ROOT`。已有表达向量索引可继续使用。
 
+Go 的表达向量精确检索通过只读文件映射按需访问向量行。JSON 清单和 NPZ 文件仍是权威数据，
+Python 可以直接读取 Go 生成的文件。Go 载入已有压缩 NPZ 时，将归一化后的向量写入临时映射，
+新提交的未压缩 NPZ 直接映射。临时映射可从原索引重建，回滚只需要保留 JSON 和它引用的 NPZ。
+这一 Go 实现保留现有浮点运算、排序和分簇，避免在进程内长期保留全部 float32 数据。
+
 ## 首次安装
 
 托管 Python 插件需要 Python 3.11 或更新版本及 `uv`。将 `uv` 安装到 `maigo.service` 可执行的路径（如 `/usr/local/bin`）。安装脚本创建 `/opt/maigo/.cache/uv`，各次发布共用此缓存。

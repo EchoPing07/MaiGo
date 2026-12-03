@@ -110,13 +110,14 @@ type PersistentExpressionVectorStore struct {
 	mem                *InMemoryExpressionVectorStore
 	path               string
 	generatedAt        string
-	mu                 sync.Mutex
+	mu                 sync.RWMutex
 	activeMarker       string
 	profiles           map[string]*expressionVectorProfileState
 	vectorsFile        string
 	embeddingFailures  map[uint]persistentEmbeddingFailure
 	clusterMaintenance *persistentClusterMaintenance
 	embeddingProfile   map[string]any
+	vectorBacking      *expressionVectorMapping
 
 	// pendingClusterChanges 记录本批显式写入或删除的表达，累计到 cluster_maintenance
 	pendingClusterChanges map[uint]struct{}
@@ -280,6 +281,8 @@ func (s *PersistentExpressionVectorStore) TopK(query []float32, filter Expressio
 	if s == nil {
 		return nil
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.mem.TopK(query, filter, k)
 }
 
@@ -288,6 +291,8 @@ func (s *PersistentExpressionVectorStore) Scored(query []float32, filter Express
 	if s == nil {
 		return nil
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.mem.Scored(query, filter)
 }
 
@@ -296,6 +301,8 @@ func (s *PersistentExpressionVectorStore) ClusterScored(query []float32, filter 
 	if s == nil {
 		return nil
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.mem.ClusterScored(query, filter, clusterPoolSize, limit)
 }
 

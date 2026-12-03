@@ -262,7 +262,7 @@ func (s *InMemoryExpressionVectorStore) TopK(query []float32, filter ExpressionV
 	if k <= 0 {
 		return nil
 	}
-	hits := s.Scored(query, filter)
+	hits := s.scored(query, filter, false)
 	if len(hits) > k {
 		hits = hits[:k]
 	}
@@ -275,6 +275,10 @@ func (s *InMemoryExpressionVectorStore) TopK(query []float32, filter ExpressionV
 
 // Scored 计算全部候选的余弦相似度并按分数降序返回，供向量候选池与 MMR 使用
 func (s *InMemoryExpressionVectorStore) Scored(query []float32, filter ExpressionVectorFilter) []ExpressionVectorHit {
+	return s.scored(query, filter, true)
+}
+
+func (s *InMemoryExpressionVectorStore) scored(query []float32, filter ExpressionVectorFilter, includeVectors bool) []ExpressionVectorHit {
 	if s == nil || len(query) == 0 {
 		return nil
 	}
@@ -299,11 +303,11 @@ func (s *InMemoryExpressionVectorStore) Scored(query []float32, filter Expressio
 		if denom == 0 {
 			continue
 		}
-		hits = append(hits, ExpressionVectorHit{
-			ID:     id,
-			Score:  dotProduct(query, entry.vector) / denom,
-			Vector: append([]float32(nil), entry.vector...),
-		})
+		hit := ExpressionVectorHit{ID: id, Score: dotProduct(query, entry.vector) / denom}
+		if includeVectors {
+			hit.Vector = append([]float32(nil), entry.vector...)
+		}
+		hits = append(hits, hit)
 	}
 	s.mu.RUnlock()
 

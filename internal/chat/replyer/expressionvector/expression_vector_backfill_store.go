@@ -361,6 +361,7 @@ func (s *PersistentExpressionVectorStore) expressionBackfillIndexState() (map[ui
 	indexed := make(map[uint]persistentExpressionVector)
 	for _, profile := range s.profiles {
 		for _, item := range profile.expressions {
+			item.Vector = nil
 			indexed[item.ID] = item
 		}
 	}
