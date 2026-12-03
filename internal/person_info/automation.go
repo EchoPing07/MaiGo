@@ -449,11 +449,16 @@ func conversationMessageFromSent(message SentMessage) *onebot.ConversationMessag
 	if content == "" {
 		content = finalContent
 	}
-	return &onebot.ConversationMessage{
+	out := &onebot.ConversationMessage{
 		Platform: message.Platform, MessageID: messageID, ConversationKind: kind,
 		TargetID: targetID, UserID: userID, Nickname: message.Nickname, GroupCard: message.CardName,
 		Content: content, FinalContent: finalContent, Time: message.Timestamp,
+		SessionID: message.SessionID, ExternalTargetID: message.TargetID,
 	}
+	if replyID := strings.TrimSpace(message.ReplyMessageID); replyID != "" {
+		out.Reply = &onebot.ReplyInfo{ExternalMessageID: replyID}
+	}
+	return out
 }
 
 func parseIntOrSynthetic(value, scope, platform string, parts ...string) int64 {

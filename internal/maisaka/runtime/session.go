@@ -480,7 +480,7 @@ func (s *Session) newUserLocked(msg *onebot.ConversationMessage, logID uint, med
 		Nickname: msg.Nickname, GroupCard: strings.TrimSpace(msg.GroupCard), ReferencedIDs: referenced, ArrivalSeq: msg.ArrivalSeq,
 		MessageID: msg.MessageID, IsNotify: msg.IsNotify, NoticeID: onebot.NoticeIDFromMessage(msg),
 		IsCommand: messageIsCommand(msg),
-		Order:     s.nextOrderLocked(), Platform: msg.Platform, AtNames: msg.AtNames,
+		Order:     s.nextOrderLocked(), Platform: messagePlatform(msg), AtNames: msg.AtNames,
 		QuoteIDs: quoteIDs, QuoteSender: quoteSender, QuoteContent: quoteContent,
 		MediaRefs: append([]media.Ref(nil), mediaRefs...),
 	}

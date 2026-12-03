@@ -84,7 +84,7 @@ func (a *Agent) runPersonFactWriteback(ctx context.Context, botMsg *onebot.Conve
 	}
 	personName := firstNonEmptyString(target.Profile.PersonName, target.Profile.Nickname, target.PersonID)
 	ctx = llm.WithModelUsageMetadata(ctx, string(llm.TaskUtils), "A_Memorix.person_fact_writeback", sessionID)
-	facts, err := ex.ExtractFactsFromReply(ctx, personName, replyText, formatPersonFactEvidence(evidence))
+	facts, err := ex.ExtractFactsFromReply(ctx, sessionID, target.PersonID, personName, replyText, formatPersonFactEvidence(evidence))
 	if err != nil || len(facts) == 0 {
 		return err
 	}

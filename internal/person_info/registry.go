@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"MaiGo/internal/common/database"
-	"MaiGo/internal/llm_models"
 
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -16,7 +15,7 @@ import (
 type Registry struct {
 	mu              sync.RWMutex
 	mem             *memory.Manager
-	factRouter      *llm.Router
+	factExtractor   *FactExtractor
 	botSelf         map[string]struct{}
 	botSelfResolver func(platform, userID string) bool
 

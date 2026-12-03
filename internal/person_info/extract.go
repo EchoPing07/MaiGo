@@ -1,9 +1,13 @@
 package personinfo
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"MaiGo/internal/common/llmjson"
 	"MaiGo/internal/llm_models"
@@ -14,6 +18,14 @@ import (
 // FactExtractor 人物事实 LLM 提取（TaskLearner→utils）
 type FactExtractor struct {
 	Router *llm.Router
+	mu     sync.Mutex
+	cache  list.List
+	index  map[[sha256.Size]byte]*list.Element
+}
+
+type factExtractionEntry struct {
+	key   [sha256.Size]byte
+	facts []ExtractedFact
 }
 
 // ExtractedFact 单条提取结果
@@ -24,7 +36,7 @@ type ExtractedFact struct {
 }
 
 // ExtractFactsFromReply 从用户证据与机器人回复中提取稳定事实
-func (ex *FactExtractor) ExtractFactsFromReply(ctx context.Context, personName, replyText, userEvidenceText string) ([]ExtractedFact, error) {
+func (ex *FactExtractor) ExtractFactsFromReply(ctx context.Context, sessionID, personID, personName, replyText, userEvidenceText string) ([]ExtractedFact, error) {
 	if ex == nil || ex.Router == nil {
 		return nil, nil
 	}
@@ -35,12 +47,42 @@ func (ex *FactExtractor) ExtractFactsFromReply(ctx context.Context, personName, 
 		return nil, nil
 	}
 
+	evidence, _ := json.Marshal([3]string{sessionID, personID, userEvidenceText})
+	key := sha256.Sum256(evidence)
+	ex.mu.Lock()
+	if item := ex.index[key]; item != nil {
+		ex.cache.MoveToFront(item)
+		facts := item.Value.(factExtractionEntry).facts
+		ex.mu.Unlock()
+		return facts, nil
+	}
+	ex.mu.Unlock()
+
 	prompt := buildPersonFactExtractPrompt(personName, replyText, userEvidenceText)
 	raw, err := ex.generate(ctx, prompt)
 	if err != nil {
 		return nil, fmt.Errorf("人物事实提取模型调用失败: %w", err)
 	}
-	return parseExtractedFacts(raw)
+	facts, err := parseExtractedFacts(raw)
+	if err != nil {
+		return nil, err
+	}
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	if ex.index == nil {
+		ex.index = make(map[[sha256.Size]byte]*list.Element)
+	}
+	if item := ex.index[key]; item != nil {
+		ex.cache.MoveToFront(item)
+		return item.Value.(factExtractionEntry).facts, nil
+	}
+	ex.index[key] = ex.cache.PushFront(factExtractionEntry{key: key, facts: facts})
+	if ex.cache.Len() > 256 {
+		oldest := ex.cache.Back()
+		delete(ex.index, oldest.Value.(factExtractionEntry).key)
+		ex.cache.Remove(oldest)
+	}
+	return facts, nil
 }
 
 func buildPersonFactExtractPrompt(personName, replyText, userEvidenceText string) string {

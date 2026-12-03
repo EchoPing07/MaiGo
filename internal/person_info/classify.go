@@ -339,9 +339,9 @@ func truncateRunes(text string, limit int) string {
 
 // ClassifyProfileEvidence 通过 Registry 的 LLM 路由分类画像证据
 func (r *Registry) ClassifyProfileEvidence(ctx context.Context, input ProfileClassificationInput) ProfileClassification {
-	r.mu.RLock()
-	router := r.factRouter
-	r.mu.RUnlock()
-	classifier := &ProfileClassifier{Router: router}
+	classifier := &ProfileClassifier{}
+	if extractor := r.FactExtractorFromRegistry(); extractor != nil {
+		classifier.Router = extractor.Router
+	}
 	return classifier.Classify(ctx, input)
 }
