@@ -51,12 +51,14 @@ func RunBotConsole(ctx context.Context, options BotConsoleRunOptions) error {
 	if options.Receiver == nil {
 		return fmt.Errorf("终端消息接收链不能为空")
 	}
-	console := NewBotConsole(BotConsoleOptions{
+	optionsForConsole := BotConsoleOptions{
 		Console:  options.Console,
-		Input:    options.Input,
 		Platform: options.Platform,
 		Nickname: options.Nickname,
 		Dispatch: NewBotConsoleDispatch(options.Receiver),
-	})
-	return console.Run(ctx)
+	}
+	if options.Input != nil {
+		optionsForConsole.Input = options.Input
+	}
+	return NewBotConsole(optionsForConsole).Run(ctx)
 }
