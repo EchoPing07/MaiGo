@@ -81,9 +81,9 @@ func (m *JargonMiner) SetSession(sessionID, sessionName string) {
 }
 
 // ProcessExtractedEntries 处理 LLM/Hook 提取的黑话条目，对齐 process_extracted_entries
-func (m *JargonMiner) ProcessExtractedEntries(ctx context.Context, entries []Entry, personNameFilters ...func(string) bool) (saved, updated int, err error) {
+func (m *JargonMiner) ProcessExtractedEntries(ctx context.Context, entries []Entry, personNameFilters ...func(string) bool) (saved, updated, deferred int, err error) {
 	if m == nil {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	if len(personNameFilters) > 0 && personNameFilters[0] != nil {
 		filter := personNameFilters[0]
@@ -103,16 +103,16 @@ func (m *JargonMiner) ProcessExtractedEntries(ctx context.Context, entries []Ent
 	if aborted {
 		zap.L().Info("黑话提取结果被 Hook 中止，不写入数据库",
 			zap.String("session_id", m.SessionID))
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	if len(entries) == 0 {
 		zap.L().Info("Hook 过滤后没有可写入的黑话条目",
 			zap.String("session_id", m.SessionID))
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	_, enable := DefaultRegistry().ChatConfig().GetJargonConfig(m.SessionID)
 	if !enable {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	accepted := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -129,10 +129,11 @@ func (m *JargonMiner) ProcessExtractedEntries(ctx context.Context, entries []Ent
 				zap.Error(upsertErr))
 			continue
 		}
+		m.addToCache(content)
 		if rec == nil {
+			deferred++
 			continue
 		}
-		m.addToCache(content)
 		if rec.CreatedBy == JargonCreatedByManual {
 			continue
 		}
@@ -155,7 +156,7 @@ func (m *JargonMiner) ProcessExtractedEntries(ctx context.Context, entries []Ent
 			zap.Int("saved", saved),
 			zap.Int("updated", updated))
 	}
-	return saved, updated, err
+	return saved, updated, deferred, err
 }
 
 // SetMeaningInferencer 设置可选 LLM 含义推断器

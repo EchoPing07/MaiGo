@@ -70,15 +70,28 @@ func InferMeaningAsync(parent context.Context, inf *MeaningInferencer, svc *Jarg
 		ctx := context.WithoutCancel(parent)
 		if err := inf.InferMeaning(ctx, svc, sessionID, sessionName, rec.ID); err != nil {
 			zap.L().Debug("黑话含义 LLM 推断失败（已忽略）",
-				zap.Uint("jargon_id", rec.ID),
+				zap.Int64("jargon_id", rec.ID),
 				zap.String("content", rec.Content),
 				zap.Error(err))
 		}
 	}()
 }
 
+// InferMeaningByID 对齐 _infer_meaning_by_id：重新读取并检查门槛后推断
+func (m *JargonMiner) InferMeaningByID(ctx context.Context, jargonID int64) error {
+	if m == nil || m.svc == nil || jargonID == 0 {
+		return nil
+	}
+	rec, err := m.svc.Get(ctx, jargonID)
+	if err != nil || rec == nil || rec.Archived || !ShouldInferRecord(rec) {
+		return err
+	}
+	inf := m.ResolveInferencer(DefaultRegistry().JargonRouter())
+	return inf.InferMeaning(ctx, m.svc, m.SessionID, m.SessionName, jargonID)
+}
+
 // InferMeaning 三阶段推断并写库，对齐 infer_meaning
-func (inf *MeaningInferencer) InferMeaning(ctx context.Context, svc *JargonService, sessionID, sessionName string, jargonID uint) error {
+func (inf *MeaningInferencer) InferMeaning(ctx context.Context, svc *JargonService, sessionID, sessionName string, jargonID int64) error {
 	if inf == nil || inf.Router == nil || svc == nil || jargonID == 0 {
 		return nil
 	}
@@ -86,21 +99,18 @@ func (inf *MeaningInferencer) InferMeaning(ctx context.Context, svc *JargonServi
 	if err != nil || rec == nil {
 		return err
 	}
-	if rec.CreatedBy == JargonCreatedByManual {
-		return nil
-	}
-	if !ShouldInferRecord(rec) {
+	if rec.Archived || !rec.AllowUpdate || !ShouldInferRecord(rec) {
 		return nil
 	}
 	count := rec.Count
 	previousMeaning := strings.TrimSpace(rec.Meaning)
 
-	contexts, cleaned, changed := loadEvidenceContexts(ctx, svc, rec)
-	if len(contexts) > 0 {
-		cleanupEvidenceMessages(ctx, svc, rec, nil)
-	} else if changed {
-		cleanupEvidenceMessages(ctx, svc, rec, cleaned)
+	excerpts, refs := loadLearningMaterial(ctx, svc, rec)
+	if encoded := EncodeJargonEvidenceGroups(refs); encoded != nil {
+		rec.EvidenceMessages = *encoded
 	}
+	resolved, _, _ := loadEvidenceContexts(ctx, svc, rec)
+	contexts := dedupeStrings(append(excerpts, resolved...))
 	if len(contexts) == 0 {
 		zap.L().Warn("没有可用证据上下文，跳过推断",
 			zap.String("session_id", sessionID),
@@ -168,7 +178,7 @@ func (inf *MeaningInferencer) InferMeaning(ctx context.Context, svc *JargonServi
 	if !isJargon {
 		finalized = previousMeaning
 	}
-	isComplete := count >= inferenceThresholds[len(inferenceThresholds)-1]
+	isComplete := rec.ScopeKind != "global" && count >= inferenceThresholds[len(inferenceThresholds)-1]
 	state, aborted := emitJargonBeforeFinalize(
 		ctx,
 		sessionID,

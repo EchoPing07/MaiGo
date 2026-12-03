@@ -209,6 +209,62 @@ func ResolveSharingGroupIDs(sessionID, capability string) ([]string, error) {
 	return groups, nil
 }
 
+// JargonGroupOverlap 返回两个黑话共享组重叠的说明，空字符串表示不重叠
+func JargonGroupOverlap(left, right SharingGroupSnapshot) string {
+	for _, group := range []SharingGroupSnapshot{left, right} {
+		if SharingGroupIsGlobal(group) {
+			return "覆盖所有聊天"
+		}
+	}
+	for _, a := range left.Rules {
+		for _, b := range right.Rules {
+			if (a.Platform == b.Platform || a.Platform == "*" || b.Platform == "*") &&
+				(a.ItemID == b.ItemID || a.ItemID == "*" || b.ItemID == "*") &&
+				(a.RuleType == b.RuleType || a.RuleType == "all" || b.RuleType == "all") {
+				return fmt.Sprintf("%s/%s/%s ↔ %s/%s/%s", a.Platform, a.ItemID, a.RuleType, b.Platform, b.ItemID, b.RuleType)
+			}
+		}
+	}
+	leftMembers := make(map[string]struct{}, len(left.ResolvedIDs))
+	for _, id := range left.ResolvedIDs {
+		leftMembers[id] = struct{}{}
+	}
+	common := make([]string, 0)
+	for _, id := range right.ResolvedIDs {
+		if _, exists := leftMembers[id]; exists {
+			common = append(common, id)
+		}
+	}
+	if len(common) > 0 {
+		sort.Strings(common)
+		return common[0]
+	}
+	return ""
+}
+
+func JargonGroupConflicts() []map[string]string {
+	sharingGroupsMu.RLock()
+	snapshot := append([]SharingGroupSnapshot(nil), sharingSnapshot...)
+	sharingGroupsMu.RUnlock()
+	enabled := make([]SharingGroupSnapshot, 0, len(snapshot))
+	for _, group := range snapshot {
+		if group.Enabled && group.Capabilities["jargon"] {
+			enabled = append(enabled, group)
+		}
+	}
+	conflicts := make([]map[string]string, 0)
+	for i := 0; i < len(enabled); i++ {
+		for j := i + 1; j < len(enabled); j++ {
+			if member := JargonGroupOverlap(enabled[i], enabled[j]); member != "" {
+				conflicts = append(conflicts, map[string]string{
+					"left": enabled[i].Name, "right": enabled[j].Name, "member": member,
+				})
+			}
+		}
+	}
+	return conflicts
+}
+
 // SharingGroupIsGlobal 判断组是否命中全平台全目标通配
 func SharingGroupIsGlobal(group SharingGroupSnapshot) bool {
 	for _, rule := range group.Rules {
@@ -242,6 +298,50 @@ func SaveSharingGroup(ctx context.Context, input SharingGroupInput, groupID *str
 		if current == nil {
 			return SharingGroupSnapshot{}, ErrSharingGroupNotFound
 		}
+	}
+	beforeJargonMembers := []string{}
+	wasGlobalJargon := false
+	if current != nil && current.Capabilities["jargon"] {
+		beforeJargonMembers = append(beforeJargonMembers, current.ResolvedIDs...)
+		wasGlobalJargon = SharingGroupIsGlobal(*current)
+	}
+	inputGlobalJargon := input.Enabled && input.Capabilities["jargon"]
+	if inputGlobalJargon {
+		candidate := SharingGroupSnapshot{
+			Name: input.Name, Enabled: true, Capabilities: input.Capabilities,
+			MemberIDs: append([]string(nil), input.MemberIDs...), Rules: append([]SharingMemberRule(nil), input.Rules...),
+		}
+		if groupID != nil {
+			candidate.ID = *groupID
+		}
+		candidate.ResolvedIDs = append([]string(nil), input.MemberIDs...)
+		resolved := SharingResolvedMembers(ctx, candidate)
+		seenMembers := make(map[string]struct{}, len(candidate.ResolvedIDs))
+		for _, id := range candidate.ResolvedIDs {
+			seenMembers[id] = struct{}{}
+		}
+		for id := range resolved {
+			if _, exists := seenMembers[id]; exists {
+				continue
+			}
+			candidate.ResolvedIDs = append(candidate.ResolvedIDs, id)
+		}
+		sort.Strings(candidate.ResolvedIDs)
+		for _, other := range sharingSnapshot {
+			if other.ID == candidate.ID || !other.Enabled || !other.Capabilities["jargon"] {
+				continue
+			}
+			if conflict := JargonGroupOverlap(candidate, other); conflict != "" {
+				return SharingGroupSnapshot{}, fmt.Errorf("%w: 黑话共享范围与「%s」重叠：%s", ErrSharingGroupConflict, other.Name, conflict)
+			}
+		}
+	}
+	if current != nil && current.Capabilities["jargon"] && wasGlobalJargon && !inputGlobalJargon {
+		sources, err := jargonGlobalSourceChatsTx(sharingDB.WithContext(ctx), *current)
+		if err != nil {
+			return SharingGroupSnapshot{}, err
+		}
+		beforeJargonMembers = append(beforeJargonMembers, sources...)
 	}
 	existingIDs := make(map[string]struct{})
 	if current != nil {
@@ -319,6 +419,24 @@ func SaveSharingGroup(ctx context.Context, input SharingGroupInput, groupID *str
 				return err
 			}
 		}
+		afterJargonMembers := []string{}
+		if input.Enabled && input.Capabilities["jargon"] {
+			var resolveErr error
+			afterJargonMembers, resolveErr = groupResolvedMembersTx(tx, *groupID)
+			if resolveErr != nil {
+				return resolveErr
+			}
+		}
+		if err := syncJargonGroupScopeTx(tx, *groupID, beforeJargonMembers, afterJargonMembers, wasGlobalJargon); err != nil {
+			return err
+		}
+		if !inputGlobalJargon {
+			if err := tx.Model(&memory.Jargon{}).
+				Where("scope_kind='group' AND scope_id=? AND archived=FALSE", *groupID).
+				Updates(map[string]any{"archived": true, "revision": gorm.Expr("revision + 1")}).Error; err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -344,6 +462,18 @@ func DeleteSharingGroup(ctx context.Context, groupID string, revision int) error
 	if sharingDB == nil {
 		return errors.New("相通组服务尚未初始化")
 	}
+	var beforeJargonMembers []string
+	var wasGlobalJargon bool
+	var departingGroup *SharingGroupSnapshot
+	for index := range sharingSnapshot {
+		group := sharingSnapshot[index]
+		if group.ID == groupID && group.Capabilities["jargon"] {
+			beforeJargonMembers = append(beforeJargonMembers, group.ResolvedIDs...)
+			wasGlobalJargon = SharingGroupIsGlobal(group)
+			departingGroup = &group
+			break
+		}
+	}
 	err := sharingDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var group memory.SharingGroup
 		if err := tx.Where("id = ?", groupID).Take(&group).Error; err != nil {
@@ -359,6 +489,21 @@ func DeleteSharingGroup(ctx context.Context, groupID string, revision int) error
 			if err := tx.Where("group_id = ?", groupID).Delete(model).Error; err != nil {
 				return err
 			}
+		}
+		if wasGlobalJargon && departingGroup != nil {
+			sources, err := jargonGlobalSourceChatsTx(tx, *departingGroup)
+			if err != nil {
+				return err
+			}
+			beforeJargonMembers = append(beforeJargonMembers, sources...)
+		}
+		if err := syncJargonGroupScopeTx(tx, groupID, beforeJargonMembers, nil, wasGlobalJargon); err != nil {
+			return err
+		}
+		if err := tx.Model(&memory.Jargon{}).
+			Where("scope_kind='group' AND scope_id=? AND archived=FALSE", groupID).
+			Updates(map[string]any{"archived": true, "revision": gorm.Expr("revision + 1")}).Error; err != nil {
+			return err
 		}
 		return tx.Where("id = ?", groupID).Delete(&memory.SharingGroup{}).Error
 	})

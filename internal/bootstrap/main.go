@@ -438,6 +438,17 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		return 1
 	}
 	learners.DefaultRegistry().SetStore(learners.NewGORMStore(db))
+	botservices.AssignDeferredJargonLearningTx = learners.AssignDeferredJargonLearningTx
+	jargonReplayCtx, stopJargonReplay := context.WithCancel(context.Background())
+	startup.AddCleanup("停止黑话暂存恢复", func(context.Context) error {
+		stopJargonReplay()
+		return nil
+	})
+	startupTasksWG.Add(1)
+	go func() {
+		defer startupTasksWG.Done()
+		learners.RunDeferredJargonReplay(jargonReplayCtx, db)
+	}()
 	if err := startup.RunStage("startup.dynamic_config", 2*time.Minute, func(context.Context) error {
 		return config.InitStore(db)
 	}); err != nil {

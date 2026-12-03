@@ -336,7 +336,7 @@ func resolveLearningSessionID(ctx context.Context, reg *Registry, items []Source
 
 func (l *JargonLearner) runLearningBatch(ctx context.Context, items []SourceItem, miner *JargonMiner, runner *LearningRunner, settings LearningSettings) (bool, error) {
 	if len(items) == 0 {
-		l.logJargonUpdateProcess("empty_input", miner, nil, 0, 0, nil, 0, 0)
+		l.logJargonUpdateProcess("empty_input", miner, nil, 0, 0, nil, 0, 0, 0)
 		l.LearningStatus = "skipped"
 		l.LearningDetail = "没有可用于黑话学习的消息素材"
 		return false, nil
@@ -379,7 +379,7 @@ func (l *JargonLearner) runLearningBatch(ctx context.Context, items []SourceItem
 		}
 	}
 	if len(entries) == 0 {
-		l.logJargonUpdateProcess("no_extracted_entries", miner, items, 0, 0, nil, 0, 0)
+		l.logJargonUpdateProcess("no_extracted_entries", miner, items, 0, 0, nil, 0, 0, 0)
 		l.LearningStatus = "no_results"
 		l.LearningDetail = "模型未提取出黑话候选，已有黑话缓存也未命中"
 		return false, nil

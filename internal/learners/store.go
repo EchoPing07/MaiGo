@@ -40,10 +40,10 @@ type Store interface {
 	UpdateJargon(ctx context.Context, rec JargonRecord) (*JargonRecord, error)
 	// UpdateJargonInference 只更新推断结果字段，避免覆盖并发更新
 	UpdateJargonInference(ctx context.Context, rec JargonRecord) error
-	GetJargon(ctx context.Context, id uint) (*JargonRecord, error)
+	GetJargon(ctx context.Context, id int64) (*JargonRecord, error)
 	ListJargons(ctx context.Context, filter JargonFilter) ([]JargonRecord, int, error)
-	SetJargonIsJargon(ctx context.Context, id uint, isJargon bool) error
-	DeleteJargon(ctx context.Context, id uint) error
+	SetJargonIsJargon(ctx context.Context, id int64, isJargon bool) error
+	DeleteJargon(ctx context.Context, id int64) error
 	// UpsertJargonCandidate 机械学习写入：同词条在会话范围内累加 count，新建时 is_jargon=false
 	UpsertJargonCandidate(ctx context.Context, sessionID, content string) (*JargonRecord, bool, error)
 	// UpsertJargonEntry 学习批次写入：带证据消息组，语义对齐 JargonMiner.process_extracted_entries
@@ -71,7 +71,7 @@ type ExpressionRecord struct {
 
 // JargonRecord 领域视图
 type JargonRecord struct {
-	ID                 uint
+	ID                 int64
 	Content            string
 	Meaning            string
 	EvidenceMessages   string
@@ -87,7 +87,7 @@ type JargonRecord struct {
 	UpdatedTimestamp   time.Time
 	ScopeKind          string
 	ScopeID            string
-	BaselineID         *uint
+	BaselineID         *int64
 	Archived           bool
 	Revision           int
 	ContributingChats  []string
@@ -145,12 +145,12 @@ func (NoopStore) DeleteExpression(context.Context, uint) error                  
 func (NoopStore) CreateJargon(context.Context, JargonRecord) (*JargonRecord, error) { return nil, nil }
 func (NoopStore) UpdateJargon(context.Context, JargonRecord) (*JargonRecord, error) { return nil, nil }
 func (NoopStore) UpdateJargonInference(context.Context, JargonRecord) error         { return nil }
-func (NoopStore) GetJargon(context.Context, uint) (*JargonRecord, error)            { return nil, ErrNotFound }
+func (NoopStore) GetJargon(context.Context, int64) (*JargonRecord, error)           { return nil, ErrNotFound }
 func (NoopStore) ListJargons(context.Context, JargonFilter) ([]JargonRecord, int, error) {
 	return nil, 0, nil
 }
-func (NoopStore) SetJargonIsJargon(context.Context, uint, bool) error { return nil }
-func (NoopStore) DeleteJargon(context.Context, uint) error            { return nil }
+func (NoopStore) SetJargonIsJargon(context.Context, int64, bool) error { return nil }
+func (NoopStore) DeleteJargon(context.Context, int64) error            { return nil }
 
 func (NoopStore) UpsertJargonCandidate(context.Context, string, string) (*JargonRecord, bool, error) {
 	return nil, false, nil

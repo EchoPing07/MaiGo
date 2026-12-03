@@ -10,7 +10,45 @@ import (
 // evidenceMessageLoader 由 GORMStore 可选实现；未实现时无法还原证据上下文
 type evidenceMessageLoader interface {
 	LoadJargonEvidenceMessage(ctx context.Context, platform, messageID string) (string, bool)
-	UpdateJargonEvidenceMessages(ctx context.Context, id uint, evidence *string) error
+	UpdateJargonEvidenceMessages(ctx context.Context, id int64, evidence *string) error
+}
+
+type learningMaterialLoader interface {
+	LoadJargonLearningMaterial(ctx context.Context, jargonID int64) ([]string, []JargonEvidenceGroup, error)
+}
+
+// loadLearningMaterial 对齐 learning_material：摘要优先，其余事件回退到消息引用
+func loadLearningMaterial(ctx context.Context, svc *JargonService, rec *JargonRecord) ([]string, []JargonEvidenceGroup) {
+	if rec == nil || rec.ID == 0 {
+		return nil, nil
+	}
+	loader, ok := svc.reg.Store().(learningMaterialLoader)
+	if !ok {
+		return nil, nil
+	}
+	excerpts, refs, err := loader.LoadJargonLearningMaterial(ctx, rec.ID)
+	if err != nil {
+		zap.L().Warn("读取黑话学习素材失败", zap.Int64("jargon_id", rec.ID), zap.Error(err))
+		return nil, nil
+	}
+	return excerpts, refs
+}
+
+func dedupeStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
 }
 
 // loadEvidenceContexts 对齐 _load_evidence_contexts：任何一条缺失即整组丢弃，清理后写回
@@ -79,7 +117,7 @@ func cleanupEvidenceMessages(ctx context.Context, svc *JargonService, rec *Jargo
 	}
 	if err := loader.UpdateJargonEvidenceMessages(ctx, rec.ID, cleaned); err != nil {
 		zap.L().Warn("黑话证据消息清理失败",
-			zap.Uint("jargon_id", rec.ID),
+			zap.Int64("jargon_id", rec.ID),
 			zap.Error(err))
 		return
 	}

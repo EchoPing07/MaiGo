@@ -38,7 +38,7 @@ func (s *GORMStore) LoadJargonEvidenceMessage(ctx context.Context, platform, mes
 }
 
 // UpdateJargonEvidenceMessages 写回清理后的证据消息组；nil 表示清空
-func (s *GORMStore) UpdateJargonEvidenceMessages(ctx context.Context, id uint, evidence *string) error {
+func (s *GORMStore) UpdateJargonEvidenceMessages(ctx context.Context, id int64, evidence *string) error {
 	if id == 0 {
 		return nil
 	}

@@ -35,16 +35,16 @@ func (s *JargonService) List(ctx context.Context, filter JargonFilter) ([]Jargon
 	return s.reg.Store().ListJargons(ctx, filter)
 }
 
-func (s *JargonService) Get(ctx context.Context, id uint) (*JargonRecord, error) {
+func (s *JargonService) Get(ctx context.Context, id int64) (*JargonRecord, error) {
 	return s.reg.Store().GetJargon(ctx, id)
 }
 
 // SetEnabled 设置是否为黑话（白话 vs 黑话），对应 batch/set-jargon
-func (s *JargonService) SetEnabled(ctx context.Context, id uint, isJargon bool) error {
+func (s *JargonService) SetEnabled(ctx context.Context, id int64, isJargon bool) error {
 	return s.reg.Store().SetJargonIsJargon(ctx, id, isJargon)
 }
 
-func (s *JargonService) Delete(ctx context.Context, id uint) error {
+func (s *JargonService) Delete(ctx context.Context, id int64) error {
 	return s.reg.Store().DeleteJargon(ctx, id)
 }
 

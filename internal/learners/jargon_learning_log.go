@@ -15,12 +15,13 @@ type jargonProcessResult struct {
 	Accepted int
 	Saved    int
 	Updated  int
+	Deferred int
 	Contents []string
 	Skipped  []skippedJargonEntry
 }
 
 // logJargonUpdateProcess 对齐 Python _log_jargon_update_process 的过程摘要
-func (l *JargonLearner) logJargonUpdateProcess(status string, miner *JargonMiner, sourceItems []SourceItem, parsed, accepted int, skipped []skippedJargonEntry, saved, updated int) {
+func (l *JargonLearner) logJargonUpdateProcess(status string, miner *JargonMiner, sourceItems []SourceItem, parsed, accepted int, skipped []skippedJargonEntry, saved, updated, deferred int) {
 	learnerSessionID := ""
 	if l != nil {
 		learnerSessionID = l.SessionID
@@ -40,5 +41,6 @@ func (l *JargonLearner) logJargonUpdateProcess(status string, miner *JargonMiner
 		zap.Int("accepted", accepted),
 		zap.Int("skipped", len(skipped)),
 		zap.Int("saved", saved),
-		zap.Int("updated", updated))
+		zap.Int("updated", updated),
+		zap.Int("deferred", deferred))
 }

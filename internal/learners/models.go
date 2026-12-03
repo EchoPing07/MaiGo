@@ -2,6 +2,8 @@ package learners
 
 import (
 	"time"
+
+	memory "MaiGo/internal/common/database"
 )
 
 // ModifiedBy 对应 MaiBot database_model.ModifiedBy
@@ -12,12 +14,11 @@ const (
 	ModifiedByUser ModifiedBy = "USER"
 )
 
-// JargonCreatedBy 对应 MaiBot database_model.JargonCreatedBy
-type JargonCreatedBy string
+type JargonCreatedBy = memory.JargonCreatedBy
 
 const (
-	JargonCreatedByAI     JargonCreatedBy = "AI"
-	JargonCreatedByManual JargonCreatedBy = "MANUAL"
+	JargonCreatedByAI     = memory.JargonCreatedByAI
+	JargonCreatedByManual = memory.JargonCreatedByManual
 )
 
 // Expression 对应 MaiBot expressions 表，见 src/common/database/database_model.py Expression
@@ -36,31 +37,9 @@ type Expression struct {
 
 func (Expression) TableName() string { return "expressions" }
 
-// Jargon 对应 MaiBot jargons 表
-type Jargon struct {
-	ID                 uint            `gorm:"primaryKey"`
-	Content            string          `gorm:"type:text;not null;index"`
-	EvidenceMessages   *string         `gorm:"column:evidence_messages;type:text"`
-	ScopeKind          string          `gorm:"column:scope_kind;type:text;not null;default:chat"`
-	ScopeID            string          `gorm:"column:scope_id;type:text;not null;default:''"`
-	BaselineID         *uint           `gorm:"column:baseline_id"`
-	Archived           bool            `gorm:"column:archived;not null;default:false"`
-	Revision           int             `gorm:"column:revision;not null;default:0"`
-	ContributingChats  *string         `gorm:"column:contributing_chats;type:text"`
-	AllowUpdate        bool            `gorm:"column:allow_update;not null;default:true"`
-	Meaning            string          `gorm:"type:text;not null"`
-	SessionIDDict      string          `gorm:"column:session_id_dict;type:text;not null"`
-	Count              int             `gorm:"not null;default:0"`
-	IsJargon           *bool           `gorm:"column:is_jargon"`
-	IsComplete         bool            `gorm:"column:is_complete;not null;default:false"`
-	IsGlobal           bool            `gorm:"column:is_global;not null;default:false"`
-	LastInferenceCount int             `gorm:"column:last_inference_count;not null;default:0"`
-	CreatedBy          JargonCreatedBy `gorm:"column:created_by;type:text;not null"`
-	CreatedTimestamp   time.Time       `gorm:"column:created_timestamp;index;not null"`
-	UpdatedTimestamp   time.Time       `gorm:"column:updated_timestamp;not null"`
-}
-
-func (Jargon) TableName() string { return "jargons" }
+type Jargon = memory.Jargon
+type JargonSnapshotMember = memory.JargonSnapshotMember
+type JargonDeferredLearning = memory.JargonDeferredLearning
 
 type JargonLearningRecord struct {
 	ID         uint   `gorm:"primaryKey"`
@@ -76,8 +55,8 @@ type JargonLearningRecord struct {
 func (JargonLearningRecord) TableName() string { return "jargon_learning_records" }
 
 type JargonEvidenceLink struct {
-	JargonID uint `gorm:"primaryKey"`
-	RecordID uint `gorm:"primaryKey"`
+	JargonID int64 `gorm:"primaryKey"`
+	RecordID uint  `gorm:"primaryKey"`
 }
 
 func (JargonEvidenceLink) TableName() string { return "jargon_evidence_links" }

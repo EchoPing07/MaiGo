@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"MaiGo/internal/chat/session"
+	"MaiGo/internal/services"
 
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -238,15 +239,21 @@ func (s *GORMStore) UpdateJargonInference(ctx context.Context, rec JargonRecord)
 	if !rec.AllowUpdate {
 		return nil
 	}
-	result := s.db.WithContext(ctx).Model(&Jargon{}).Where("id = ? AND archived = ? AND allow_update = ?", rec.ID, false, true).
-		Updates(jargonInferenceUpdateValues(rec, time.Now()))
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Jargon{}).
+			Where("id = ? AND archived = ? AND allow_update = ? AND revision = ?", rec.ID, false, true, rec.Revision).
+			Updates(jargonInferenceUpdateValues(rec, time.Now()))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		if rec.ScopeKind != "global" {
+			return finishDeferredJargonInferenceTx(tx, rec.ID)
+		}
+		return nil
+	})
 }
 
 func jargonInferenceUpdateValues(rec JargonRecord, now time.Time) map[string]any {
@@ -260,9 +267,23 @@ func jargonInferenceUpdateValues(rec JargonRecord, now time.Time) map[string]any
 	}
 }
 
-func (s *GORMStore) GetJargon(ctx context.Context, id uint) (*JargonRecord, error) {
+func (s *GORMStore) GetJargon(ctx context.Context, id int64) (*JargonRecord, error) {
 	var row Jargon
-	if err := s.db.WithContext(ctx).First(&row, id).Error; err != nil {
+	err := s.db.WithContext(ctx).First(&row, id).Error
+	if errorsIsNotFound(err) && id < 0 {
+		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			view, readErr := readJargonSnapshotViewTx(tx, id)
+			if readErr != nil {
+				return readErr
+			}
+			if view == nil {
+				return ErrNotFound
+			}
+			row = *view
+			return nil
+		})
+	}
+	if err != nil {
 		if errorsIsNotFound(err) {
 			return nil, ErrNotFound
 		}
@@ -298,27 +319,39 @@ func (s *GORMStore) ListJargons(ctx context.Context, filter JargonFilter) ([]Jar
 	return out, int(total), nil
 }
 
-func (s *GORMStore) SetJargonIsJargon(ctx context.Context, id uint, isJargon bool) error {
-	res := s.db.WithContext(ctx).Model(&Jargon{}).Where("id = ? AND archived = ?", id, false).
-		Updates(map[string]any{"is_jargon": isJargon, "revision": gorm.Expr("revision + 1"), "updated_timestamp": time.Now()})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+func (s *GORMStore) SetJargonIsJargon(ctx context.Context, id int64, isJargon bool) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := materializeJargonIDTx(tx, id); err != nil {
+			return err
+		}
+		res := tx.Model(&Jargon{}).Where("id = ? AND archived = ?", id, false).
+			Updates(map[string]any{"is_jargon": isJargon, "revision": gorm.Expr("revision + 1"), "updated_timestamp": time.Now()})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
-func (s *GORMStore) DeleteJargon(ctx context.Context, id uint) error {
-	res := s.db.WithContext(ctx).Delete(&Jargon{}, id)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+func (s *GORMStore) DeleteJargon(ctx context.Context, id int64) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := materializeJargonIDTx(tx, id); err != nil {
+			return err
+		}
+		res := tx.Model(&Jargon{}).Where("id=? AND archived=FALSE", id).Updates(map[string]any{
+			"archived": true, "revision": gorm.Expr("revision+1"), "updated_timestamp": time.Now(),
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *GORMStore) UpsertJargonCandidate(ctx context.Context, sessionID, content string) (*JargonRecord, bool, error) {
@@ -333,6 +366,8 @@ func (s *GORMStore) UpsertJargonEntry(ctx context.Context, sessionID, content st
 		return nil, false, fmt.Errorf("词条为空")
 	}
 	scopeKind, scopeID, _ := resolveJargonStorageScope(sessionID)
+	groups, groupErr := services.ResolveSharingGroupIDs(sessionID, "jargon")
+	deferred := groupErr == nil && len(groups) > 1
 	now := time.Now()
 	evidenceJSON := EncodeJargonEvidenceGroups(evidence)
 	var sessionValue *string
@@ -343,6 +378,34 @@ func (s *GORMStore) UpsertJargonEntry(ctx context.Context, sessionID, content st
 	var result JargonRecord
 	created := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if sessionID != "" {
+			if err := assignDeferredJargonLearningTx(tx, []string{sessionID}); err != nil {
+				return err
+			}
+		}
+		if deferred {
+			deferredRecord := JargonLearningRecord{
+				Content: content, SessionID: sessionValue, ScopeKind: "chat", ScopeID: sessionID,
+				Evidence: evidenceJSON, RecordedAt: &now,
+			}
+			if err := tx.Create(&deferredRecord).Error; err != nil {
+				return err
+			}
+			if err := tx.Create(&JargonDeferredLearning{RecordID: deferredRecord.ID, SourceSessionID: sessionID, NeedsDispatch: true}).Error; err != nil {
+				return err
+			}
+			return attachCommonJargonLearningTx(tx, deferredRecord)
+		}
+		if sessionID != "" {
+			if err := materializeJargonScopeTx(tx, "chat", sessionID); err != nil {
+				return err
+			}
+		}
+		if scopeKind == "group" {
+			if err := materializeJargonScopeTx(tx, "group", scopeID); err != nil {
+				return err
+			}
+		}
 		record := JargonLearningRecord{
 			Content: content, SessionID: sessionValue, ScopeKind: scopeKind, ScopeID: scopeID,
 			Evidence: evidenceJSON, RecordedAt: &now,
@@ -405,53 +468,64 @@ func (s *GORMStore) UpsertJargonEntry(ctx context.Context, sessionID, content st
 		if err := tx.Create(&JargonEvidenceLink{JargonID: row.ID, RecordID: record.ID}).Error; err != nil {
 			return err
 		}
-		var common Jargon
-		commonErr := tx.Where("lower(trim(content)) = lower(trim(?)) AND scope_kind = ? AND archived = ?", content, "global", false).First(&common).Error
-		if commonErr == nil && common.ID != row.ID {
-			common.Count++
-			common.Revision++
-			common.UpdatedTimestamp = now
-			if sessionID != "" {
-				counts, err := parseSessionCounts(common.SessionIDDict)
-				if err != nil {
-					return err
-				}
-				if counts == nil {
-					counts = map[string]int{}
-				}
-				counts[sessionID]++
-				common.SessionIDDict, err = encodeSessionCounts(counts)
-				if err != nil {
-					return err
-				}
-				common.ContributingChats = encodeContributingChats(append(parseContributingChats(common.ContributingChats), sessionID))
-			}
-			if err := tx.Save(&common).Error; err != nil {
-				return err
-			}
-			if err := tx.Create(&JargonEvidenceLink{JargonID: common.ID, RecordID: record.ID}).Error; err != nil {
-				return err
-			}
-		} else if commonErr != nil && !errorsIsNotFound(commonErr) {
-			return commonErr
+		if err := attachCommonJargonLearningTx(tx, record); err != nil {
+			return err
 		}
 		result = jargonToRecord(row)
 		return nil
 	})
+	if deferred {
+		return nil, false, err
+	}
 	return &result, created, err
 }
 
 func (s *GORMStore) ListJargonCandidates(ctx context.Context, relatedSessionIDs []string, includeGlobalShare bool) ([]JargonCandidate, error) {
-	var rows []Jargon
-	q := s.db.WithContext(ctx).Where("is_jargon = ? AND meaning <> '' AND archived = ?", true, false).Order("count DESC, id DESC")
-	if err := q.Find(&rows).Error; err != nil {
+	if len(relatedSessionIDs) == 0 {
+		return []JargonCandidate{}, nil
+	}
+	chat := strings.TrimSpace(relatedSessionIDs[0])
+	if chat == "" {
+		return []JargonCandidate{}, nil
+	}
+	groups, err := services.ResolveSharingGroupIDs(chat, "jargon")
+	if err != nil {
 		return nil, err
 	}
-	related := make(map[string]struct{}, len(relatedSessionIDs))
-	for _, id := range relatedSessionIDs {
-		if id = strings.TrimSpace(id); id != "" {
-			related[id] = struct{}{}
+	source := "jargons"
+	scope := "scope_kind='global'"
+	args := make([]any, 0)
+	switch {
+	case includeGlobalShare:
+		scope = "(scope_kind='chat' OR scope_kind='group' OR scope_kind='global')"
+	case len(groups) > 0:
+		placeholders := sqlPlaceholders(len(groups))
+		scope = "(scope_kind='group' AND scope_id IN (" + placeholders + ")) OR scope_kind='global'"
+		for _, group := range groups {
+			args = append(args, group)
 		}
+	default:
+		source = "(" + jargonVersionsUnion + ") AS jargons"
+		scope = "(scope_kind='chat' AND scope_id = ?) OR scope_kind='global'"
+		args = append(args, chat)
+	}
+	query := `WITH base AS (SELECT * FROM ` + source + `),
+        eligible AS (
+            SELECT * FROM base WHERE archived=FALSE AND is_jargon IS TRUE
+            AND length(trim(coalesce(meaning,''))) > 0 AND (` + scope + `)
+        ), ranked AS (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY lower(trim(content))
+                ORDER BY CASE WHEN scope_kind='global' THEN 0 ELSE 1 END, count DESC, id DESC
+            ) position FROM eligible
+        )
+        SELECT id,content,evidence_messages,scope_kind,scope_id,baseline_id,archived,revision,
+            contributing_chats,allow_update,meaning,session_id_dict,count,is_jargon,is_complete,
+            is_global,last_inference_count,created_by,created_timestamp,updated_timestamp
+        FROM ranked WHERE position=1 ORDER BY count DESC, id DESC`
+	var rows []Jargon
+	if err := s.db.WithContext(ctx).Raw(query, args...).Scan(&rows).Error; err != nil {
+		return nil, err
 	}
 	out := make([]JargonCandidate, 0, len(rows))
 	for _, row := range rows {
@@ -459,12 +533,6 @@ func (s *GORMStore) ListJargonCandidates(ctx context.Context, relatedSessionIDs 
 		meaning := strings.TrimSpace(row.Meaning)
 		if content == "" || meaning == "" {
 			continue
-		}
-		if !row.IsGlobal && !includeGlobalShare {
-			counts, _ := parseSessionCounts(row.SessionIDDict)
-			if !jargonInScope(counts, relatedSessionIDs) {
-				continue
-			}
 		}
 		out = append(out, JargonCandidate{
 			Content:       content,

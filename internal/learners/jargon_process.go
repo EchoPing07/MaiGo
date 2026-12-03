@@ -11,7 +11,7 @@ import (
 func (l *JargonLearner) processJargonEntries(ctx context.Context, candidates []JargonLearningCandidate, messages []SourceItem, miner *JargonMiner, settings LearningSettings) (jargonProcessResult, error) {
 	result := jargonProcessResult{Parsed: len(candidates)}
 	if len(candidates) == 0 || len(messages) == 0 {
-		l.logJargonUpdateProcess("empty_input", miner, messages, result.Parsed, 0, nil, 0, 0)
+		l.logJargonUpdateProcess("empty_input", miner, messages, result.Parsed, 0, nil, 0, 0, 0)
 		return result, nil
 	}
 	botName := strings.TrimSpace(settings.BotNickname)
@@ -91,7 +91,7 @@ func (l *JargonLearner) processJargonEntries(ctx context.Context, candidates []J
 	}
 	result.Skipped = skipped
 	if len(entries) == 0 {
-		l.logJargonUpdateProcess("no_accepted_entries", miner, messages, result.Parsed, 0, skipped, 0, 0)
+		l.logJargonUpdateProcess("no_accepted_entries", miner, messages, result.Parsed, 0, skipped, 0, 0, 0)
 		return result, nil
 	}
 	entries = MergeEntries(entries)
@@ -100,16 +100,16 @@ func (l *JargonLearner) processJargonEntries(ctx context.Context, candidates []J
 	for _, entry := range entries {
 		result.Contents = append(result.Contents, entry.Content)
 	}
-	saved, updated, err := miner.ProcessExtractedEntries(ctx, entries)
-	result.Saved, result.Updated = saved, updated
+	saved, updated, deferred, err := miner.ProcessExtractedEntries(ctx, entries)
+	result.Saved, result.Updated, result.Deferred = saved, updated, deferred
 	if err != nil {
 		return result, err
 	}
 	status := "no_database_change"
-	if saved+updated > 0 {
+	if saved+updated+deferred > 0 {
 		status = "persisted"
 	}
-	l.logJargonUpdateProcess(status, miner, messages, result.Parsed, result.Accepted, skipped, saved, updated)
+	l.logJargonUpdateProcess(status, miner, messages, result.Parsed, result.Accepted, skipped, saved, updated, deferred)
 	return result, nil
 }
 
