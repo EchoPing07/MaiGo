@@ -2,6 +2,9 @@ package desktoppet
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -54,14 +57,61 @@ func (s *Service) Control(ctx context.Context, action, text string, active bool)
 
 // ApplySkin 对齐 apply_skin：校验并下发皮肤，成功后更新皮肤 ID 并触发 skin_changed
 func (s *Service) ApplySkin(ctx context.Context, skinID string) error {
+	s.skinMu.Lock()
+	defer s.skinMu.Unlock()
+	s.mu.RLock()
+	peer := s.remote
+	s.mu.RUnlock()
+	loading := peer != nil && peer.capabilities["skin_loading"] && skinID != "builtin"
+	if loading {
+		if _, err := s.callOnPeer(ctx, map[string]any{"type": "skin_loading", "active": true}, peer); err != nil {
+			return err
+		}
+	}
+	clearLoading := func() {
+		if loading {
+			_, _ = s.callOnPeer(ctx, map[string]any{"type": "skin_loading", "active": false}, peer)
+		}
+	}
 	skin, err := findSkin(s.instanceRoot(), skinID, true)
 	if err != nil {
+		clearLoading()
 		return err
 	}
-	if _, err := s.call(ctx, map[string]any{"type": "skin", "skin": skin}); err != nil {
+	command := map[string]any{"type": "skin", "skin": skin}
+	var assets, previous map[string]skinAsset
+	if peer != nil && peer.capabilities["skin_assets"] {
+		assets = make(map[string]skinAsset, len(skin.Resources))
+		for filename, uri := range skin.Resources {
+			mime, encoded, ok := strings.Cut(strings.TrimPrefix(uri, "data:"), ";base64,")
+			raw, err := base64.StdEncoding.DecodeString(encoded)
+			if !ok || err != nil {
+				clearLoading()
+				return fmt.Errorf("皮肤资源编码无效")
+			}
+			hash := sha256.Sum256(raw)
+			digest := hex.EncodeToString(hash[:])
+			skin.Resources[filename] = digest
+			assets[digest] = skinAsset{mime: mime, data: raw}
+		}
+		previous = peer.swapSkinAssets(assets, true)
+		command["skin_assets"] = true
+	}
+	if _, err := s.callOnPeer(ctx, command, peer); err != nil {
+		if assets != nil {
+			peer.swapSkinAssets(previous, false)
+		}
+		clearLoading()
 		return err
+	}
+	if assets != nil {
+		peer.swapSkinAssets(assets, false)
 	}
 	s.mu.Lock()
+	if s.remote != peer {
+		s.mu.Unlock()
+		return errIPCClosed
+	}
 	changed := s.skinID != skinID
 	s.skinID = skinID
 	s.errMsg = ""

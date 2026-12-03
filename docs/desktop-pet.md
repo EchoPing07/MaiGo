@@ -6,6 +6,8 @@ Android 用户可安装独立[安卓悬浮桌宠](../pet-clients/android/README.
 
 在 WebUI 主程序配置的「桌宠」启用 `desktop_pet.enabled`，默认关闭。`desktop_pet.mode` 默认为 `local`，由主程序启动并回收 Python 内嵌窗口；设置为 `remote` 后等待独立 Tauri 2 客户端连接。独立客户端连接本机 MaiBot 时也使用 `remote` 模式。两种模式共用桌宠网页界面和本体业务，配置支持热重载；窗口与网络通信在主程序事件循环之外运行。
 
+Windows `local` 模式可用全局组合键直接打开桌宠聊天并聚焦输入框。`desktop_pet.chat_hotkey` 默认 `Ctrl+Alt+M`，留空关闭；此项不控制远端 Tauri 客户端。
+
 旧桌宠插件会被明确阻止加载并显示内置替代提示，避免同时启动两个窗口；插件源码保留。继续读写 `data/plugins/sengokucola.desktop-pet/todos.json` 和 `window.json`，已有待办和窗口位置无需复制。临时 WebView 数据改用 `temp/desktop_pet`。
 
 桌宠聊天继续使用 `internal / owner`，昵称由网页聊天室统一设置。麦麦给主人的回复在桌宠和网页同步展示；旧 `webui` 私聊不迁移。桌宠提交的消息保留界面来源标记，不具备受保护命令权限。主人聊天流有实际发言时会主动显示桌宠；聊天面板未展开时弹出消息气泡，不受菜单、待办或插件面板状态限制，点击气泡可查看聊天记录。
@@ -235,6 +237,7 @@ async def on_desktop_pet_panel_action(self, button_id, action_id):
 - 主人聊天可调用 `desktop_pet_screen`，获得当前截图、捕获时间和尺寸。普通群聊无法使用。
 - 单次查看由 Bot 根据聊天需要调用截图工具，界面不提供「看一眼」按钮；用户也可以直接在聊天中提出查看桌面的需求。
 - 点击「持续阅读」立即开始采样，按 `screen_sample_interval_seconds`（默认 2 秒，0.5～30 秒）比较画面，按 `screen_read_interval_seconds`（默认 10 秒，2～3600 秒）投递变化时间线。首次在完整投递间隔后交给模型；有效采样间隔不超过投递间隔。绿色指示点和「停止阅读」按钮表示正在运行；点击停止可取消后续投递。
+- `screen_description_timeout_seconds`（默认 45 秒，范围 1～300 秒）限制纯文本 Planner 等待一批截图识别结果的时间。某批超时或识别失败会跳过该批并继续后续采样。
 
 差异检测在 320×180 缩略图上比较亮度，忽略低于 20/255 的单像素变化；明显变化的像素比例达到 `screen_change_threshold`（默认 0.015，即 1.5%）才保留新帧。比较基准为上次保留的帧，小变化可以累积；小面积文字变化也可能被过滤，可降低阈值提高敏感度。无明显变化不重复投递。
 

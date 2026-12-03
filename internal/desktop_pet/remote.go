@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,34 @@ type RemotePeer struct {
 	closed        atomic.Bool
 	requests      atomic.Int32
 	imageRequests atomic.Int32
+	skinMu        sync.RWMutex
+	skinAssets    map[string]skinAsset
+}
+
+type skinAsset struct {
+	mime string
+	data []byte
+}
+
+func (p *RemotePeer) SkinAsset(digest string) (string, []byte, bool) {
+	p.skinMu.RLock()
+	defer p.skinMu.RUnlock()
+	asset, ok := p.skinAssets[digest]
+	return asset.mime, asset.data, ok
+}
+
+func (p *RemotePeer) swapSkinAssets(assets map[string]skinAsset, includePrevious bool) map[string]skinAsset {
+	p.skinMu.Lock()
+	defer p.skinMu.Unlock()
+	previous := p.skinAssets
+	if includePrevious {
+		combined := make(map[string]skinAsset, len(previous)+len(assets))
+		maps.Copy(combined, previous)
+		maps.Copy(combined, assets)
+		assets = combined
+	}
+	p.skinAssets = assets
+	return previous
 }
 
 var (

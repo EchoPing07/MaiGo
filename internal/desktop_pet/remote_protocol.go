@@ -78,7 +78,9 @@ func ValidateRemoteHello(event map[string]any) (string, map[string]bool, error) 
 	if !ok {
 		return "", nil, fmt.Errorf("客户端必须明确声明 screen_read 能力")
 	}
-	return clientID, map[string]bool{"screen_read": screenRead}, nil
+	skinAssets, _ := capabilities["skin_assets"].(bool)
+	skinLoading, _ := capabilities["skin_loading"].(bool)
+	return clientID, map[string]bool{"screen_read": screenRead, "skin_assets": skinAssets, "skin_loading": skinLoading}, nil
 }
 
 // ValidateRemoteEvent 先检查网络事件字段，再交给事件分发器

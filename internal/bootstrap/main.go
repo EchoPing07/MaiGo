@@ -412,8 +412,11 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	}
 	// 数据库不再有 pg_restore 恢复阶段：SQLite 库文件随 data/ 目录导入，
 	// 导入后直接由下面的迁移阶段校验并升级版本。
-	if err := startup.RunStage("startup.database_migration", 30*time.Minute, func(context.Context) error {
-		return migrateSchemaAtStartup(db)
+	if err := startup.RunStage("startup.database_migration", 30*time.Minute, func(ctx context.Context) error {
+		if err := migrateSchemaAtStartup(db); err != nil {
+			return err
+		}
+		return emojisystem.MigrateEmojiDirectory(ctx, db, config.InstanceRoot())
 	}); err != nil {
 		zap.L().Error("数据库迁移失败", zap.Error(err))
 		return 1
@@ -1034,7 +1037,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		})
 	}
 	if promptMgr != nil {
-		emojisystem.DefaultRegistry().SetDescribeDeps(boot.StickerDir, promptMgr, maiAgent.LLMRouter())
+		emojisystem.DefaultRegistry().SetDescribeDeps(boot.EmojiDir, promptMgr, maiAgent.LLMRouter())
 	}
 	var emojiMaintCancel context.CancelFunc
 	if instHolder != nil {
@@ -1280,6 +1283,57 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		zap.L().Error("图片管理器创建失败", zap.Error(err))
 		return 1
 	}
+	desktopScreenPolicy := func(ctx context.Context) (string, *maisaka.Runtime, bool, error) {
+		sessionID, err := resolveOwnerSessionID(ctx, db)
+		if err != nil {
+			return "", nil, false, err
+		}
+		sessionRuntime, err := maiAgent.SessionRuntime(sessionID)
+		if err != nil {
+			return "", nil, false, err
+		}
+		if sessionRuntime.FocusModeActive() {
+			return "", nil, false, fmt.Errorf("主人私聊启用了共享 Focus，不能投递桌面观察")
+		}
+		if instHolder == nil || instHolder.Config() == nil {
+			return "", nil, false, fmt.Errorf("实例配置未就绪")
+		}
+		instance := instHolder.Config()
+		agentConfig := instance.Bot.Agent
+		if agentConfig.PlannerEnabled {
+			for _, plannerSession := range agentConfig.PlannerSessions {
+				if strings.TrimSpace(plannerSession) == sessionID {
+					return "", nil, false, fmt.Errorf("当前外部 Planner 不支持私密桌面观察")
+				}
+			}
+		}
+		return sessionID, sessionRuntime, sessionRuntime.VisualPlannerActive() && instance.Bot.Visual.MaxImageNum > 0, nil
+	}
+	desktopPetSvc.SetScreenObservationPorts(
+		func(ctx context.Context) (bool, error) {
+			_, _, visual, err := desktopScreenPolicy(ctx)
+			return visual, err
+		},
+		imageManager.DescribeImageBytes,
+		func(ctx context.Context, text, imageBase64 string) error {
+			sessionID, sessionRuntime, _, err := desktopScreenPolicy(ctx)
+			if err != nil {
+				return err
+			}
+			if sessionRuntime.SessionID() != sessionID {
+				return fmt.Errorf("主人会话已改变，已取消桌面观察投递")
+			}
+			sessionRuntime.QueueDesktopScreenObservation(text, imageBase64)
+			return nil
+		},
+		func() {
+			if sessionID, err := resolveOwnerSessionID(context.Background(), db); err == nil {
+				if runtime, err := maiAgent.SessionRuntime(sessionID); err == nil {
+					runtime.ClearDesktopScreenObservations()
+				}
+			}
+		},
+	)
 	// 图片写回 worker 复用同一图片管理器读取缓存描述，避免重复解码
 	imageDescriptionHook.Set(imageManager.GetCachedImageDescription)
 	imageCleanupCtx, imageCleanupCancel := context.WithCancel(context.Background())

@@ -24,19 +24,21 @@ const stderrTailLines = 30
 
 // Config 对齐 global_config.desktop_pet 子集
 type Config struct {
-	Enabled                      bool
-	Mode                         string
-	ChatToolsEnabled             bool
-	ShowCurrentTask              bool
-	SkinID                       string
-	MessageSound                 string
-	ProactiveWakeEnabled         bool
-	ProactiveWakeIntervalMinutes int
-	ScreenReadEnabled            bool
-	ScreenReadIntervalSeconds    int
-	ScreenSampleIntervalSeconds  float64
-	ScreenChangeThreshold        float64
-	ExplorationEnabled           bool
+	Enabled                         bool
+	Mode                            string
+	ChatToolsEnabled                bool
+	ShowCurrentTask                 bool
+	ChatHotkey                      string
+	ScreenDescriptionTimeoutSeconds int
+	SkinID                          string
+	MessageSound                    string
+	ProactiveWakeEnabled            bool
+	ProactiveWakeIntervalMinutes    int
+	ScreenReadEnabled               bool
+	ScreenReadIntervalSeconds       int
+	ScreenSampleIntervalSeconds     float64
+	ScreenChangeThreshold           float64
+	ExplorationEnabled              bool
 }
 
 // Status 对齐 DesktopPetService.status
@@ -62,6 +64,7 @@ type Service struct {
 
 	mu      sync.RWMutex
 	writeMu sync.Mutex
+	skinMu  sync.Mutex
 
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
@@ -94,24 +97,30 @@ type Service struct {
 	lastOwnerActivity time.Time
 	unansweredWakes   int
 
-	screenCancel      context.CancelFunc
-	screenGeneration  uint64
-	screenBusy        bool
-	screenLastCapture string
-	screenError       string
-	appTodoCancel     context.CancelFunc
-	promptRenderer    func(name string) (string, error)
-	ownerTaskEnqueuer func(ctx context.Context, sourceKind, text, reason string, images []media.Ref) error
-	ownerSessionID    func(ctx context.Context) (string, error)
-	captionSummarizer func(ctx context.Context, data map[string]any) (string, error)
-	captionRevision   uint64
-	captionKey        string
-	captionCancel     context.CancelFunc
+	screenCancel             context.CancelFunc
+	screenGeneration         uint64
+	screenBusy               bool
+	screenLastCapture        string
+	screenError              string
+	appTodoCancel            context.CancelFunc
+	promptRenderer           func(name string) (string, error)
+	ownerTaskEnqueuer        func(ctx context.Context, sourceKind, text, reason string, images []media.Ref) error
+	ownerSessionID           func(ctx context.Context) (string, error)
+	captionSummarizer        func(ctx context.Context, data map[string]any) (string, error)
+	screenDescriber          func(context.Context, []byte, string, string) (string, error)
+	screenObservationPolicy  func(context.Context) (bool, error)
+	screenObservationEnqueue func(context.Context, string, string) error
+	screenObservationClear   func()
+	captionRevision          uint64
+	captionKey               string
+	captionCancel            context.CancelFunc
 }
 
 // NewService 创建桌宠服务；未显式指定皮肤时读取 desktop_pet 配置段
 func NewService(cfg Config, spawn SpawnEnv) *Service {
 	settings := LoadDesktopPetSettings()
+	cfg.ChatHotkey = settings.ChatHotkey
+	cfg.ScreenDescriptionTimeoutSeconds = settings.ScreenDescriptionTimeoutSeconds
 	if cfg.SkinID == "" {
 		cfg.SkinID = settings.SkinID
 	}
@@ -139,6 +148,9 @@ func NewService(cfg Config, spawn SpawnEnv) *Service {
 	}
 	if !cfg.ScreenReadEnabled {
 		cfg.ScreenReadEnabled = settings.ScreenReadEnabled
+	}
+	if cfg.ScreenDescriptionTimeoutSeconds <= 0 {
+		cfg.ScreenDescriptionTimeoutSeconds = settings.ScreenDescriptionTimeoutSeconds
 	}
 	if cfg.ScreenReadIntervalSeconds <= 0 {
 		cfg.ScreenReadIntervalSeconds = settings.ScreenReadIntervalSeconds
@@ -285,11 +297,14 @@ func (s *Service) ApplyConfig(ctx context.Context, cfg Config) error {
 	running := s.cmd != nil && s.cmd.Process != nil && s.cmd.ProcessState == nil
 	ready := s.ready
 	currentSkin := s.skinID
+	currentHotkey := s.cfg.ChatHotkey
+	screenWasEnabled := s.cfg.ScreenReadEnabled
 	s.cfg = cfg
 	s.activeMode = cfg.Mode
 	remote := s.remote
 	if !cfg.Enabled {
 		s.mu.Unlock()
+		s.stopScreenReader()
 		if remote != nil {
 			s.DetachRemote(remote)
 		}
@@ -305,6 +320,7 @@ func (s *Service) ApplyConfig(ctx context.Context, cfg Config) error {
 	}
 	if cfg.Mode == "remote" {
 		s.mu.Unlock()
+		s.stopScreenReader()
 		if running {
 			if err := s.Stop(ctx); err != nil {
 				return err
@@ -334,6 +350,17 @@ func (s *Service) ApplyConfig(ctx context.Context, cfg Config) error {
 		return err
 	}
 	if running && ready {
+		if screenWasEnabled && !cfg.ScreenReadEnabled {
+			s.stopScreenReader()
+		}
+		if cfg.ChatHotkey != currentHotkey {
+			if _, err := s.call(ctx, map[string]any{"type": "chat_hotkey", "value": cfg.ChatHotkey}); err != nil {
+				s.mu.Lock()
+				s.cfg.ChatHotkey = currentHotkey
+				s.mu.Unlock()
+				return err
+			}
+		}
 		if cfg.SkinID != currentSkin {
 			if err := s.ApplySkin(ctx, cfg.SkinID); err != nil {
 				return err
@@ -358,19 +385,21 @@ func (s *Service) ApplyConfig(ctx context.Context, cfg Config) error {
 func (s *Service) Reload(ctx context.Context) error {
 	settings := LoadDesktopPetSettings()
 	return s.ApplyConfig(ctx, Config{
-		Enabled:                      settings.Enabled,
-		Mode:                         settings.Mode,
-		ChatToolsEnabled:             settings.ChatToolsEnabled,
-		ShowCurrentTask:              settings.ShowCurrentTask,
-		SkinID:                       settings.SkinID,
-		MessageSound:                 settings.MessageSound,
-		ProactiveWakeEnabled:         settings.ProactiveWakeEnabled,
-		ProactiveWakeIntervalMinutes: settings.ProactiveWakeIntervalMinutes,
-		ScreenReadEnabled:            settings.ScreenReadEnabled,
-		ScreenReadIntervalSeconds:    settings.ScreenReadIntervalSeconds,
-		ScreenSampleIntervalSeconds:  settings.ScreenSampleIntervalSeconds,
-		ScreenChangeThreshold:        settings.ScreenChangeThreshold,
-		ExplorationEnabled:           settings.ExplorationEnabled,
+		Enabled:                         settings.Enabled,
+		Mode:                            settings.Mode,
+		ChatToolsEnabled:                settings.ChatToolsEnabled,
+		ShowCurrentTask:                 settings.ShowCurrentTask,
+		ChatHotkey:                      settings.ChatHotkey,
+		SkinID:                          settings.SkinID,
+		MessageSound:                    settings.MessageSound,
+		ProactiveWakeEnabled:            settings.ProactiveWakeEnabled,
+		ProactiveWakeIntervalMinutes:    settings.ProactiveWakeIntervalMinutes,
+		ScreenReadEnabled:               settings.ScreenReadEnabled,
+		ScreenReadIntervalSeconds:       settings.ScreenReadIntervalSeconds,
+		ScreenDescriptionTimeoutSeconds: settings.ScreenDescriptionTimeoutSeconds,
+		ScreenSampleIntervalSeconds:     settings.ScreenSampleIntervalSeconds,
+		ScreenChangeThreshold:           settings.ScreenChangeThreshold,
+		ExplorationEnabled:              settings.ExplorationEnabled,
 	})
 }
 

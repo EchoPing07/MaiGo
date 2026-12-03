@@ -54,13 +54,17 @@ func newCommandID() (string, error) {
 
 // call 发送带 id 的指令并等待回执，超时与错误文案对齐 Python 侧
 func (s *Service) call(ctx context.Context, command map[string]any) (any, error) {
+	return s.callOnPeer(ctx, command, nil)
+}
+
+func (s *Service) callOnPeer(ctx context.Context, command map[string]any, peer *RemotePeer) (any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
 	ready, closing := s.ready, s.closing
 	hasTransport := s.stdin != nil || s.remote != nil
-	if !ready || closing || !hasTransport {
+	if !ready || closing || !hasTransport || (peer != nil && s.remote != peer) {
 		s.mu.Unlock()
 		return nil, errIPCNotReady
 	}
@@ -83,6 +87,9 @@ func (s *Service) call(ctx context.Context, command map[string]any) (any, error)
 	timeout := commandTimeout
 	if kind == "skin" {
 		timeout = skinTimeout
+		if command["skin_assets"] == true {
+			timeout = 25 * time.Second
+		}
 	}
 	s.mu.RLock()
 	remoteTransport := s.remote != nil
@@ -96,12 +103,18 @@ func (s *Service) call(ctx context.Context, command map[string]any) (any, error)
 		payload[key] = value
 	}
 	payload["id"] = id
-	encoded, err := sonic.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("编码桌宠指令失败: %w", err)
-	}
-	if writeErr := s.writePayload(ctx, encoded); writeErr != nil {
-		return nil, writeErr
+	if peer != nil {
+		if err := peer.Send(ctx, payload); err != nil {
+			return nil, err
+		}
+	} else {
+		encoded, err := sonic.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("编码桌宠指令失败: %w", err)
+		}
+		if err := s.writePayload(ctx, encoded); err != nil {
+			return nil, err
+		}
 	}
 
 	timer := time.NewTimer(timeout)
@@ -166,6 +179,13 @@ func (s *Service) handleEvent(ctx context.Context, event map[string]any) error {
 	switch kind {
 	case "ready":
 		s.markReady(ctx)
+		return nil
+	case "chat_hotkey_pressed":
+		go func() {
+			if _, err := s.call(ctx, map[string]any{"type": "show", "open_chat": true}); err != nil {
+				zap.L().Warn("桌宠快捷键打开聊天失败", zap.Error(err))
+			}
+		}()
 		return nil
 	case "buttons_refresh":
 		s.buttonsChanged()
@@ -240,10 +260,17 @@ func (s *Service) markReady(ctx context.Context) {
 	s.ready = true
 	s.visible = true
 	skinID := s.skinID
+	local := s.remote == nil
+	hotkey := s.cfg.ChatHotkey
 	s.mu.Unlock()
 
 	zap.L().Info("内置桌宠已出现在桌面上")
 	go func() {
+		if local && hotkey != "" {
+			if _, err := s.call(ctx, map[string]any{"type": "chat_hotkey", "value": hotkey}); err != nil {
+				zap.L().Warn("桌宠聊天快捷键注册失败", zap.Error(err))
+			}
+		}
 		if err := s.ApplySkin(ctx, skinID); err != nil {
 			s.setError(err)
 			zap.L().Error("桌宠皮肤应用失败", zap.Error(err))

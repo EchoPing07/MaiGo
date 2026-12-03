@@ -402,6 +402,23 @@ func (d Deps) handleDesktopPetRemoteTodoImage(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, result)
 }
 
+func (d Deps) handleDesktopPetRemoteSkinAsset(w http.ResponseWriter, r *http.Request) {
+	peer, err := remotePeerByRequest(r)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": err.Error()})
+		return
+	}
+	mime, body, ok := peer.SkinAsset(chi.URLParam(r, "digest"))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "皮肤资源不存在"})
+		return
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(body)
+}
+
 func writeRemoteBodyFailure(w http.ResponseWriter, err error) {
 	var bodyErr *remoteBodyError
 	if errors.As(err, &bodyErr) {

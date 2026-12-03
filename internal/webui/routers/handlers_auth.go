@@ -141,6 +141,3 @@ func parseVerifyToken(r *http.Request) (string, error) {
 	}
 	return strings.TrimSpace(r.FormValue("token")), nil
 }
-
-
-
