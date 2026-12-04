@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -116,6 +117,7 @@ func (r *TopicGraphRetriever) EnsureIndex(forceRebuild bool) (*TopicImportanceIn
 			}
 			if projected != nil {
 				r.cachedIndex = projected
+				debug.FreeOSMemory()
 				return projected, nil
 			}
 		}
@@ -125,6 +127,7 @@ func (r *TopicGraphRetriever) EnsureIndex(forceRebuild bool) (*TopicImportanceIn
 		return nil, err
 	}
 	r.cachedIndex = index
+	debug.FreeOSMemory()
 	return index, nil
 }
 

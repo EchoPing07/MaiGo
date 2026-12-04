@@ -2,7 +2,9 @@ package retrieval
 
 import (
 	"math"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 func (s *TopicImportanceSolver) buildAugmentedGraph(rawAdj *csrMatrix, nodeNames []string, nodeVectors *denseMatrix, nodeHasVector []bool, nodeCSLSBias []float32, groundedParagraphs []map[int]struct{}, nodeSearchStore TopicGraphVectorStore, nodeHashes []string) (*csrMatrix, *csrMatrix, *csrMatrix, []bool) {
@@ -268,7 +270,7 @@ func (s *TopicImportanceSolver) computeGraphSmoothedRepresentations(paragraphVec
 			}
 		}
 	}
-	var nodeFromPara *denseMatrix
+	nodeFromPara := newDenseMatrix(numNodes, dimension)
 	hasParaCtx := make([]bool, numNodes)
 	if numParagraphs > 0 && rawPN.nnz() > 0 {
 		colSums := rawPN.sumCols()
@@ -278,20 +280,30 @@ func (s *TopicImportanceSolver) computeGraphSmoothedRepresentations(paragraphVec
 				invCol[i] = float32(1.0 / float64(value))
 			}
 		}
-		aligned := paragraphVectors
-		if pToNShift != nil {
-			aligned = paragraphVectors.clone()
-			for i := 0; i < aligned.rows; i++ {
-				row := aligned.row(i)
-				for j := range row {
-					row[j] -= pToNShift[j]
+		for p := 0; p < numParagraphs; p++ {
+			indices, weights := rawPN.rowValues(p)
+			source := paragraphVectors.row(p)
+			for k, nodeIndex := range indices {
+				target := nodeFromPara.row(int(nodeIndex))
+				weight := weights[k]
+				for d := 0; d < dimension; d++ {
+					value := source[d]
+					if pToNShift != nil {
+						value -= pToNShift[d]
+					}
+					target[d] += weight * value
 				}
 			}
 		}
-		nodeFromPara = rawPN.transpose().scaleRows(invCol).mulDense(aligned)
+		for u := 0; u < numNodes; u++ {
+			row := nodeFromPara.row(u)
+			if colSums[u] > 1e-8 {
+				for d := range row {
+					row[d] *= invCol[u]
+				}
+			}
+		}
 		_, hasParaCtx = l2NormalizeRows(nodeFromPara)
-	} else {
-		nodeFromPara = newDenseMatrix(numNodes, dimension)
 	}
 	contextual := newDenseMatrix(numNodes, dimension)
 	for i := 0; i < numNodes; i++ {
@@ -327,28 +339,43 @@ func (s *TopicImportanceSolver) computeGraphSmoothedRepresentations(paragraphVec
 			invRow[i] = float32(1.0 / float64(value))
 		}
 	}
-	alignedCtx := contextual
-	if pToNShift != nil {
-		alignedCtx = contextual.clone()
-		for i := 0; i < alignedCtx.rows; i++ {
-			row := alignedCtx.row(i)
-			for j := range row {
-				row[j] += pToNShift[j]
-			}
-		}
-	}
-	paraGraphCtx := rawPN.scaleRows(invRow).mulDense(alignedCtx)
-	_, hasGraphCtx := l2NormalizeRows(paraGraphCtx)
 	beta := float32(s.config.GraphSmoothingBeta)
 	smoothed := paragraphVectors.clone()
-	for i := 0; i < numParagraphs; i++ {
-		switch {
-		case paragraphHasVector[i] && hasGraphCtx[i]:
-			for j := 0; j < dimension; j++ {
-				smoothed.set(i, j, (1-beta)*paragraphVectors.at(i, j)+beta*paraGraphCtx.at(i, j))
+	buffer := make([]float32, dimension)
+	for p := 0; p < numParagraphs; p++ {
+		indices, weights := rawPN.rowValues(p)
+		if len(indices) == 0 {
+			continue
+		}
+		for d := range buffer {
+			buffer[d] = 0
+		}
+		for k, nodeIndex := range indices {
+			weight := weights[k] * invRow[p]
+			target := contextual.row(int(nodeIndex))
+			for d := 0; d < dimension; d++ {
+				value := target[d]
+				if pToNShift != nil {
+					value += pToNShift[d]
+				}
+				buffer[d] += weight * value
 			}
-		case !paragraphHasVector[i] && hasGraphCtx[i]:
-			copy(smoothed.row(i), paraGraphCtx.row(i))
+		}
+		norm := float32(vectorNorm(buffer))
+		validCtx := norm > 1e-8
+		if validCtx {
+			for d := range buffer {
+				buffer[d] /= norm
+			}
+		}
+		row := smoothed.row(p)
+		switch {
+		case paragraphHasVector[p] && validCtx:
+			for d := range row {
+				row[d] = (1-beta)*paragraphVectors.at(p, d) + beta*buffer[d]
+			}
+		case !paragraphHasVector[p] && validCtx:
+			copy(row, buffer)
 		}
 	}
 	l2NormalizeRows(smoothed)
@@ -391,6 +418,16 @@ func (s *TopicImportanceSolver) discoverSoftTopics(smoothedParaVecs *denseMatrix
 		return centroid, resp
 	}
 	nValid := len(valid)
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > nValid {
+		workers = nValid
+	}
+	if workers < 1 {
+		workers = 1
+	}
 	var kTarget int
 	if nValid <= 2 {
 		kTarget = nValid
@@ -398,43 +435,69 @@ func (s *TopicImportanceSolver) discoverSoftTopics(smoothedParaVecs *denseMatrix
 		scaled := int(math.Round(math.Sqrt(float64(nValid) * s.config.TopicCountScale)))
 		kTarget = minInt(nValid, maxInt(s.config.MinTopics, minInt(s.config.MaxTopics, scaled)))
 	}
-	validVecs := newDenseMatrix(nValid, dimension)
-	for i, index := range valid {
-		copy(validVecs.row(i), smoothedParaVecs.row(index))
-	}
-	rawMean := meanRow(validVecs, 0, nValid)
+	rawMean := meanMasked(smoothedParaVecs, validMask)
 	coneSq := dotProduct(rawMean, rawMean)
-	clusterAll := smoothedParaVecs
-	clusterValid := validVecs
-	if nValid >= 4 && coneSq > 0.20 {
-		clusterAll = smoothedParaVecs.clone()
-		for i := 0; i < clusterAll.rows; i++ {
-			row := clusterAll.row(i)
-			for j := range row {
-				row[j] -= 0.88 * rawMean[j]
+	useResidual := nValid >= 4 && coneSq > 0.20
+	if !useResidual {
+		return s.discoverSoftTopicsFast(smoothedParaVecs, valid, validMask, kTarget, workers)
+	}
+	buffer := make([]float32, dimension)
+	getVector := func(row int, out []float32) {
+		copy(out, smoothedParaVecs.row(row))
+		if useResidual {
+			for d := range out {
+				out[d] -= 0.88 * rawMean[d]
 			}
 		}
-		l2NormalizeRows(clusterAll)
-		clusterValid = newDenseMatrix(nValid, dimension)
-		for i, index := range valid {
-			copy(clusterValid.row(i), clusterAll.row(index))
+		norm := float32(vectorNorm(out))
+		if norm > 1e-8 {
+			for d := range out {
+				out[d] /= norm
+			}
+		} else {
+			for d := range out {
+				out[d] = 0
+			}
 		}
 	}
-	meanVec := normalizeVector(meanRow(clusterValid, 0, nValid))
+	meanVec := make([]float32, dimension)
+	for _, row := range valid {
+		getVector(row, buffer)
+		for d := range meanVec {
+			meanVec[d] += buffer[d]
+		}
+	}
+	for d := range meanVec {
+		meanVec[d] /= float32(nValid)
+	}
+	meanVec = normalizeVector(meanVec)
+	similarities := make([]float64, nValid)
+	parallelFor(nValid, func(start, end int) {
+		localBuffer := make([]float32, dimension)
+		for local := start; local < end; local++ {
+			getVector(valid[local], localBuffer)
+			similarities[local] = dotProduct(localBuffer, meanVec)
+		}
+	})
 	first := 0
 	best := -math.MaxFloat64
-	for i := 0; i < nValid; i++ {
-		value := dotProduct(clusterValid.row(i), meanVec)
+	for local, value := range similarities {
 		if value > best {
 			best = value
-			first = i
+			first = local
 		}
 	}
 	chosen := []int{first}
+	firstVector := make([]float32, dimension)
+	getVector(valid[first], firstVector)
 	minDist := make([]float64, nValid)
-	for i := 0; i < nValid; i++ {
-		minDist[i] = 1.0 - dotProduct(clusterValid.row(i), clusterValid.row(first))
-	}
+	parallelFor(nValid, func(start, end int) {
+		localBuffer := make([]float32, dimension)
+		for local := start; local < end; local++ {
+			getVector(valid[local], localBuffer)
+			minDist[local] = 1.0 - dotProduct(localBuffer, firstVector)
+		}
+	})
 	for len(chosen) < kTarget {
 		next := 0
 		bestDist := minDist[0]
@@ -448,60 +511,88 @@ func (s *TopicImportanceSolver) discoverSoftTopics(smoothedParaVecs *denseMatrix
 			break
 		}
 		chosen = append(chosen, next)
-		for i := 0; i < nValid; i++ {
-			distance := 1.0 - dotProduct(clusterValid.row(i), clusterValid.row(next))
-			if distance < minDist[i] {
-				minDist[i] = distance
+		nextVector := make([]float32, dimension)
+		getVector(valid[next], nextVector)
+		parallelFor(nValid, func(start, end int) {
+			localBuffer := make([]float32, dimension)
+			for local := start; local < end; local++ {
+				getVector(valid[local], localBuffer)
+				distance := 1.0 - dotProduct(localBuffer, nextVector)
+				if distance < minDist[local] {
+					minDist[local] = distance
+				}
 			}
-		}
+		})
 	}
 	centroids := newDenseMatrix(len(chosen), dimension)
-	for i, index := range chosen {
-		copy(centroids.row(i), clusterValid.row(index))
+	for i, local := range chosen {
+		getVector(valid[local], centroids.row(i))
 	}
 	l2NormalizeRows(centroids)
 	baseTemp := math.Max(0.04, s.config.SoftTopicTemperature)
 	prev := centroids.clone()
 	for iteration := 0; iteration < maxInt(1, s.config.KMeansIterations); iteration++ {
-		sims := clusterValid.multiply(centroids.transpose())
-		simValues := make([]float64, len(sims.data))
-		for i, value := range sims.data {
-			simValues[i] = float64(value)
-		}
+		sims := make([]float64, nValid*centroids.rows)
+		parallelFor(nValid, func(start, end int) {
+			localBuffer := make([]float32, dimension)
+			for local := start; local < end; local++ {
+				getVector(valid[local], localBuffer)
+				for c := 0; c < centroids.rows; c++ {
+					sims[local*centroids.rows+c] = dotProduct(localBuffer, centroids.row(c))
+				}
+			}
+		})
 		spread := 0.16
 		if centroids.rows >= 2 {
-			spread = populationStd(simValues)
+			spread = populationStd(sims)
 		}
 		effTemp := math.Max(0.025, baseTemp*math.Max(0.30, math.Min(2.20, spread/0.16)))
-		resp := softmaxRows(simValues, nValid, centroids.rows, effTemp)
+		resp := softmaxRows(sims, nValid, centroids.rows, effTemp)
 		mass := make([]float64, centroids.rows)
-		for i := 0; i < nValid; i++ {
-			for j := 0; j < centroids.rows; j++ {
-				mass[j] += resp[i*centroids.rows+j]
+		for local := 0; local < nValid; local++ {
+			for c := 0; c < centroids.rows; c++ {
+				mass[c] += resp[local*centroids.rows+c]
 			}
 		}
 		keep := make([]int, 0)
 		maxMass, maxIndex := -1.0, 0
-		for j, value := range mass {
+		for c, value := range mass {
 			if value > 0.25 {
-				keep = append(keep, j)
+				keep = append(keep, c)
 			}
 			if value > maxMass {
-				maxMass, maxIndex = value, j
+				maxMass, maxIndex = value, c
 			}
 		}
 		if len(keep) == 0 {
 			keep = []int{maxIndex}
 		}
 		newCentroids := newDenseMatrix(len(keep), dimension)
-		for i := 0; i < nValid; i++ {
-			for pos, column := range keep {
-				weight := float32(resp[i*centroids.rows+column])
-				target := newCentroids.row(pos)
-				source := clusterValid.row(i)
-				for j := range target {
-					target[j] += weight * source[j]
+		partials := make([]*denseMatrix, 0, workers)
+		var partialMu sync.Mutex
+		parallelFor(nValid, func(start, end int) {
+			partialBuffer := make([]float32, dimension)
+			localSum := newDenseMatrix(len(keep), dimension)
+			for local := start; local < end; local++ {
+				getVector(valid[local], partialBuffer)
+				for pos, column := range keep {
+					weight := float32(resp[local*centroids.rows+column])
+					target := localSum.row(pos)
+					for d := 0; d < dimension; d++ {
+						target[d] += weight * partialBuffer[d]
+					}
 				}
+			}
+			partialMu.Lock()
+			partials = append(partials, localSum)
+			partialMu.Unlock()
+		})
+		for _, partial := range partials {
+			if partial == nil {
+				continue
+			}
+			for i := range newCentroids.data {
+				newCentroids.data[i] += partial.data[i]
 			}
 		}
 		l2NormalizeRows(newCentroids)
@@ -520,52 +611,241 @@ func (s *TopicImportanceSolver) discoverSoftTopics(smoothedParaVecs *denseMatrix
 		}
 		prev = centroids.clone()
 	}
-	allSims := clusterAll.multiply(centroids.transpose())
-	allValues := make([]float64, len(allSims.data))
-	for i, value := range allSims.data {
-		allValues[i] = float64(value)
+	allSims := newDenseMatrix(numParagraphs, centroids.rows)
+	validValues := make([]float64, nValid*centroids.rows)
+	parallelFor(nValid, func(start, end int) {
+		localBuffer := make([]float32, dimension)
+		for local := start; local < end; local++ {
+			row := valid[local]
+			getVector(row, localBuffer)
+			for c := 0; c < centroids.rows; c++ {
+				value := dotProduct(localBuffer, centroids.row(c))
+				allSims.set(row, c, float32(value))
+				validValues[local*centroids.rows+c] = value
+			}
+		}
+	})
+	allSpread := 0.16
+	if centroids.rows >= 2 && len(validValues) > 0 {
+		allSpread = populationStd(validValues)
 	}
-	validAllValues := make([]float64, 0)
-	for i, ok := range validMask {
-		if !ok {
+	finalTemp := math.Max(0.025, baseTemp*math.Max(0.30, math.Min(2.20, allSpread/0.16)))
+	soft := newDenseMatrix(numParagraphs, centroids.rows)
+	for _, row := range valid {
+		rowValues := make([]float64, centroids.rows)
+		for c := 0; c < centroids.rows; c++ {
+			rowValues[c] = float64(allSims.at(row, c))
+		}
+		distribution := softmaxRows(rowValues, 1, centroids.rows, finalTemp)
+		for c := 0; c < centroids.rows; c++ {
+			soft.set(row, c, float32(distribution[c]))
+		}
+	}
+	for row := 0; row < numParagraphs; row++ {
+		if validMask[row] {
 			continue
 		}
-		for j := 0; j < centroids.rows; j++ {
-			validAllValues = append(validAllValues, float64(allSims.at(i, j)))
+		for c := 0; c < centroids.rows; c++ {
+			soft.set(row, c, float32(1.0/float64(maxInt(1, centroids.rows))))
+		}
+	}
+	rawCentroids := newDenseMatrix(centroids.rows, dimension)
+	rawPartials := make([]*denseMatrix, 0, workers)
+	var rawMu sync.Mutex
+	parallelFor(nValid, func(start, end int) {
+		localSum := newDenseMatrix(centroids.rows, dimension)
+		for local := start; local < end; local++ {
+			row := valid[local]
+			source := smoothedParaVecs.row(row)
+			for c := 0; c < centroids.rows; c++ {
+				weight := soft.at(row, c)
+				target := localSum.row(c)
+				for d := 0; d < dimension; d++ {
+					target[d] += weight * source[d]
+				}
+			}
+		}
+		rawMu.Lock()
+		rawPartials = append(rawPartials, localSum)
+		rawMu.Unlock()
+	})
+	for _, partial := range rawPartials {
+		if partial == nil {
+			continue
+		}
+		for i := range rawCentroids.data {
+			rawCentroids.data[i] += partial.data[i]
+		}
+	}
+	_, centroidValid := l2NormalizeRows(rawCentroids)
+	for c := 0; c < rawCentroids.rows; c++ {
+		if !centroidValid[c] && c < centroids.rows {
+			copy(rawCentroids.row(c), centroids.row(c))
+		}
+	}
+	return rawCentroids, soft
+}
+
+func (s *TopicImportanceSolver) discoverSoftTopicsFast(smoothedParaVecs *denseMatrix, valid []int, validMask []bool, kTarget, workers int) (*denseMatrix, *denseMatrix) {
+	numParagraphs, dimension := smoothedParaVecs.rows, smoothedParaVecs.cols
+	nValid := len(valid)
+	meanVec := make([]float32, dimension)
+	for _, row := range valid {
+		source := smoothedParaVecs.row(row)
+		for d := range meanVec {
+			meanVec[d] += source[d]
+		}
+	}
+	for d := range meanVec {
+		meanVec[d] /= float32(nValid)
+	}
+	meanVec = normalizeVector(meanVec)
+	similarities := smoothedParaVecs.multiplyVector(meanVec)
+	first := 0
+	best := -math.MaxFloat64
+	for local, row := range valid {
+		if float64(similarities[row]) > best {
+			best = float64(similarities[row])
+			first = local
+		}
+	}
+	chosen := []int{first}
+	minDist := make([]float64, nValid)
+	firstVector := smoothedParaVecs.row(valid[first])
+	firstDots := smoothedParaVecs.multiplyVector(firstVector)
+	for local, row := range valid {
+		minDist[local] = 1.0 - float64(firstDots[row])
+	}
+	for len(chosen) < kTarget {
+		next := 0
+		bestDist := minDist[0]
+		for i := 1; i < nValid; i++ {
+			if minDist[i] > bestDist {
+				bestDist = minDist[i]
+				next = i
+			}
+		}
+		if bestDist <= 1e-5 {
+			break
+		}
+		chosen = append(chosen, next)
+		nextDots := smoothedParaVecs.multiplyVector(smoothedParaVecs.row(valid[next]))
+		for local, row := range valid {
+			distance := 1.0 - float64(nextDots[row])
+			if distance < minDist[local] {
+				minDist[local] = distance
+			}
+		}
+	}
+	centroids := newDenseMatrix(len(chosen), dimension)
+	for i, local := range chosen {
+		copy(centroids.row(i), smoothedParaVecs.row(valid[local]))
+	}
+	l2NormalizeRows(centroids)
+	baseTemp := math.Max(0.04, s.config.SoftTopicTemperature)
+	prev := centroids.clone()
+	for iteration := 0; iteration < maxInt(1, s.config.KMeansIterations); iteration++ {
+		allSims := smoothedParaVecs.multiply(centroids.transpose())
+		sims := make([]float64, nValid*centroids.rows)
+		for local, row := range valid {
+			for c := 0; c < centroids.rows; c++ {
+				sims[local*centroids.rows+c] = float64(allSims.at(row, c))
+			}
+		}
+		spread := 0.16
+		if centroids.rows >= 2 {
+			spread = populationStd(sims)
+		}
+		effTemp := math.Max(0.025, baseTemp*math.Max(0.30, math.Min(2.20, spread/0.16)))
+		resp := softmaxRows(sims, nValid, centroids.rows, effTemp)
+		mass := make([]float64, centroids.rows)
+		for local := 0; local < nValid; local++ {
+			for c := 0; c < centroids.rows; c++ {
+				mass[c] += resp[local*centroids.rows+c]
+			}
+		}
+		keep := make([]int, 0)
+		maxMass, maxIndex := -1.0, 0
+		for c, value := range mass {
+			if value > 0.25 {
+				keep = append(keep, c)
+			}
+			if value > maxMass {
+				maxMass, maxIndex = value, c
+			}
+		}
+		if len(keep) == 0 {
+			keep = []int{maxIndex}
+		}
+		weights := newDenseMatrix(numParagraphs, len(keep))
+		for local, row := range valid {
+			for pos, column := range keep {
+				weights.set(row, pos, float32(resp[local*centroids.rows+column]))
+			}
+		}
+		newCentroids := weights.transpose().multiply(smoothedParaVecs)
+		l2NormalizeRows(newCentroids)
+		centroids = newCentroids
+		if centroids.rows == prev.rows && centroids.cols == prev.cols {
+			maxDiff := 0.0
+			for i := range centroids.data {
+				diff := math.Abs(float64(centroids.data[i] - prev.data[i]))
+				if diff > maxDiff {
+					maxDiff = diff
+				}
+			}
+			if maxDiff < 1e-4 {
+				break
+			}
+		}
+		prev = centroids.clone()
+	}
+	allSims := smoothedParaVecs.multiply(centroids.transpose())
+	validValues := make([]float64, nValid*centroids.rows)
+	for local, row := range valid {
+		for c := 0; c < centroids.rows; c++ {
+			validValues[local*centroids.rows+c] = float64(allSims.at(row, c))
 		}
 	}
 	allSpread := 0.16
-	if centroids.rows >= 2 && len(validAllValues) > 0 {
-		allSpread = populationStd(validAllValues)
+	if centroids.rows >= 2 && len(validValues) > 0 {
+		allSpread = populationStd(validValues)
 	}
 	finalTemp := math.Max(0.025, baseTemp*math.Max(0.30, math.Min(2.20, allSpread/0.16)))
-	soft := softmaxRows(allValues, numParagraphs, centroids.rows, finalTemp)
-	for i := range validMask {
-		if validMask[i] {
+	soft := newDenseMatrix(numParagraphs, centroids.rows)
+	for _, row := range valid {
+		rowValues := make([]float64, centroids.rows)
+		for c := 0; c < centroids.rows; c++ {
+			rowValues[c] = float64(allSims.at(row, c))
+		}
+		distribution := softmaxRows(rowValues, 1, centroids.rows, finalTemp)
+		for c := 0; c < centroids.rows; c++ {
+			soft.set(row, c, float32(distribution[c]))
+		}
+	}
+	for row := 0; row < numParagraphs; row++ {
+		if validMask[row] {
 			continue
 		}
-		for j := 0; j < centroids.rows; j++ {
-			soft[i*centroids.rows+j] = 1.0 / float64(maxInt(1, centroids.rows))
+		for c := 0; c < centroids.rows; c++ {
+			soft.set(row, c, float32(1.0/float64(maxInt(1, centroids.rows))))
 		}
 	}
-	softMatrix := newDenseMatrix(numParagraphs, centroids.rows)
-	for i := range softMatrix.data {
-		softMatrix.data[i] = float32(soft[i])
-	}
-	weighted := softMatrix.clone()
-	for i := 0; i < numParagraphs; i++ {
-		if !validMask[i] {
-			for j := 0; j < centroids.rows; j++ {
-				weighted.set(i, j, 0)
-			}
+	weighted := soft.clone()
+	for row := 0; row < numParagraphs; row++ {
+		if validMask[row] {
+			continue
+		}
+		for c := 0; c < centroids.rows; c++ {
+			weighted.set(row, c, 0)
 		}
 	}
 	rawCentroids := weighted.transpose().multiply(smoothedParaVecs)
 	_, centroidValid := l2NormalizeRows(rawCentroids)
-	for cid := 0; cid < rawCentroids.rows; cid++ {
-		if !centroidValid[cid] && cid < centroids.rows {
-			copy(rawCentroids.row(cid), centroids.row(cid))
+	for c := 0; c < rawCentroids.rows; c++ {
+		if !centroidValid[c] && c < centroids.rows {
+			copy(rawCentroids.row(c), centroids.row(c))
 		}
 	}
-	return rawCentroids, softMatrix
+	return rawCentroids, soft
 }

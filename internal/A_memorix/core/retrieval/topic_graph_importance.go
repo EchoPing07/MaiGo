@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"math"
+	"sync"
 )
 
 func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix, softResponsibilities *denseMatrix, paragraphHashes []string, paragraphVectors *denseMatrix, paragraphHasVector []bool, paragraphFreshness []float32, smoothedParaVecs *denseMatrix, nodeNames []string, nodeVectors *denseMatrix, nodeHasVector []bool, contextualNodeVecs *denseMatrix, nodeIDF []float32, relationEndpoints [][2]int32, relationWeights []float32, relationVectors *denseMatrix, relationHasVector []bool, paragraphNodeMatrix *csrMatrix, paragraphRelationMatrix *csrMatrix, colStochastic *csrMatrix, danglingMask []bool, queryConeShift []float32, dimension int) ([]float32, *denseMatrix, *denseMatrix, *denseMatrix, []TopicClusterSummary) {
@@ -201,14 +202,6 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 			}
 		}
 	}
-	resP := paragraphVectors.clone()
-	for i := 0; i < resP.rows; i++ {
-		row := resP.row(i)
-		for j := range row {
-			row[j] -= pConeShift[j]
-		}
-	}
-	l2NormalizeRows(resP)
 	var resN *denseMatrix
 	if numNodes > 0 {
 		resN = nodeVectors.clone()
@@ -225,15 +218,46 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 	for t := 0; t < topicCount; t++ {
 		acc := make([]float32, dimension)
 		weightSum := 0.0
-		for i := 0; i < numParagraphs; i++ {
-			if !paragraphHasVector[i] {
-				continue
+		partialAcc := make([][]float32, 0)
+		partialSum := make([]float64, 0)
+		var partialMu sync.Mutex
+		parallelFor(numParagraphs, func(start, end int) {
+			localAcc := make([]float32, dimension)
+			localSum := 0.0
+			localBuffer := make([]float32, dimension)
+			for i := start; i < end; i++ {
+				if !paragraphHasVector[i] {
+					continue
+				}
+				weight := float64(softResponsibilities.at(i, t))
+				localSum += weight
+				copy(localBuffer, paragraphVectors.row(i))
+				for j := range localBuffer {
+					localBuffer[j] -= pConeShift[j]
+				}
+				norm := float32(vectorNorm(localBuffer))
+				if norm > 1e-8 {
+					for j := range localBuffer {
+						localBuffer[j] /= norm
+					}
+				} else {
+					for j := range localBuffer {
+						localBuffer[j] = 0
+					}
+				}
+				for j := range localAcc {
+					localAcc[j] += float32(weight * float64(localBuffer[j]))
+				}
 			}
-			weight := float64(softResponsibilities.at(i, t))
-			weightSum += weight
-			row := resP.row(i)
+			partialMu.Lock()
+			partialAcc = append(partialAcc, localAcc)
+			partialSum = append(partialSum, localSum)
+			partialMu.Unlock()
+		})
+		for i := range partialAcc {
+			weightSum += partialSum[i]
 			for j := range acc {
-				acc[j] += float32(weight * float64(row[j]))
+				acc[j] += partialAcc[i][j]
 			}
 		}
 		if weightSum > 1e-8 {

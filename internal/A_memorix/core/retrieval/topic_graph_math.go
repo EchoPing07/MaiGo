@@ -2,7 +2,12 @@ package retrieval
 
 import (
 	"math"
+	"runtime"
 	"sort"
+	"sync"
+
+	"gonum.org/v1/gonum/blas"
+	"gonum.org/v1/gonum/blas/blas32"
 )
 
 type denseMatrix struct {
@@ -43,19 +48,69 @@ func (m *denseMatrix) multiply(other *denseMatrix) *denseMatrix {
 		return newDenseMatrix(m.rows, other.cols)
 	}
 	out := newDenseMatrix(m.rows, other.cols)
-	for i := 0; i < m.rows; i++ {
-		left := m.row(i)
-		target := out.row(i)
-		for k, value := range left {
-			if value == 0 {
-				continue
-			}
-			right := other.data[k*other.cols : (k+1)*other.cols]
-			for j, rv := range right {
-				target[j] += value * rv
+	if m.rows == 0 || out.cols == 0 || m.cols == 0 {
+		return out
+	}
+	work := m.rows * m.cols * other.cols
+	if work >= 500_000 {
+		left := blas32.General{Data: m.data, Rows: m.rows, Cols: m.cols, Stride: m.cols}
+		right := blas32.General{Data: other.data, Rows: other.rows, Cols: other.cols, Stride: other.cols}
+		target := blas32.General{Data: out.data, Rows: out.rows, Cols: out.cols, Stride: out.cols}
+		blas32.Gemm(blas.NoTrans, blas.NoTrans, 1, left, right, 0, target)
+		return out
+	}
+	multiplyRows := func(start, end int) {
+		for i := start; i < end; i++ {
+			left := m.row(i)
+			target := out.row(i)
+			for k, value := range left {
+				if value == 0 {
+					continue
+				}
+				right := other.data[k*other.cols : (k+1)*other.cols]
+				for j := 0; j < len(right); j++ {
+					target[j] += value * right[j]
+				}
 			}
 		}
 	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if work < 2_000_000 || workers <= 1 {
+		multiplyRows(0, m.rows)
+		return out
+	}
+	var wg sync.WaitGroup
+	chunk := (m.rows + workers - 1) / workers
+	for start := 0; start < m.rows; start += chunk {
+		end := start + chunk
+		if end > m.rows {
+			end = m.rows
+		}
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+			multiplyRows(start, end)
+		}(start, end)
+	}
+	wg.Wait()
+	return out
+}
+
+func (m *denseMatrix) multiplyVector(vec []float32) []float32 {
+	out := make([]float32, m.rows)
+	if m.rows == 0 || m.cols == 0 {
+		return out
+	}
+	if len(vec) < m.cols {
+		return out
+	}
+	matrix := blas32.General{Data: m.data, Rows: m.rows, Cols: m.cols, Stride: m.cols}
+	input := blas32.Vector{Data: vec, N: m.cols, Inc: 1}
+	output := blas32.Vector{Data: out, N: m.rows, Inc: 1}
+	blas32.Gemv(blas.NoTrans, 1, matrix, input, 0, output)
 	return out
 }
 
@@ -262,4 +317,32 @@ func softmaxRows(sims []float64, rows, cols int, temperature float64) []float64 
 		}
 	}
 	return out
+}
+
+func parallelFor(total int, fn func(start, end int)) {
+	if total <= 0 {
+		return
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers <= 1 || total < 1024 {
+		fn(0, total)
+		return
+	}
+	var wg sync.WaitGroup
+	chunk := (total + workers - 1) / workers
+	for start := 0; start < total; start += chunk {
+		end := start + chunk
+		if end > total {
+			end = total
+		}
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+			fn(start, end)
+		}(start, end)
+	}
+	wg.Wait()
 }
