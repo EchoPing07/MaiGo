@@ -245,12 +245,12 @@ func (s *Store) CompleteRelationGraphProjectionJobs(jobs []map[string]any, compl
 			if relationHash == "" {
 				continue
 			}
-			var inactive sql.NullInt64
-			err := c.QueryRow("SELECT is_inactive FROM relations WHERE hash = ?", relationHash).Scan(&inactive)
+			var inactiveRaw any
+			err := c.QueryRow("SELECT is_inactive FROM relations WHERE hash = ?", relationHash).Scan(&inactiveRaw)
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
-			currentActive := err == nil && (!inactive.Valid || inactive.Int64 == 0)
+			currentActive := err == nil && !miscBoolValue(inactiveRaw)
 			appliedActive := miscBoolValue(item["authoritative_active"])
 			jobRevision := intFromRow(item, "job_revision")
 			leaseToken := stringFromRow(item, "lease_token")
@@ -361,12 +361,13 @@ func (s *Store) ReenqueueAuthoritativeRelationGraphProjectionJobs(jobs []map[str
 		for _, relationHash := range order {
 			fallback := fallbackByHash[relationHash]
 			var subject, object sql.NullString
-			var inactive, revision sql.NullInt64
+			var inactiveRaw any
+			var revision sql.NullInt64
 			err := c.QueryRow(`
 				SELECT subject, object, is_inactive, lifecycle_revision
 				FROM relations
 				WHERE hash = ?
-				`, relationHash).Scan(&subject, &object, &inactive, &revision)
+				`, relationHash).Scan(&subject, &object, &inactiveRaw, &revision)
 			var subjectValue, objectValue string
 			var desiredActive int
 			var lifecycleRevision int
@@ -384,7 +385,7 @@ func (s *Store) ReenqueueAuthoritativeRelationGraphProjectionJobs(jobs []map[str
 			default:
 				subjectValue = strings.TrimSpace(subject.String)
 				objectValue = strings.TrimSpace(object.String)
-				if inactive.Valid && inactive.Int64 != 0 {
+				if miscBoolValue(inactiveRaw) {
 					desiredActive = 0
 				} else {
 					desiredActive = 1
