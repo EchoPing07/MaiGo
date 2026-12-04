@@ -280,6 +280,10 @@ func (m *Manager) GetMetadata(name, locale string) PromptMetadata {
 // 自定义(locale) -> 遗留自定义(root 平铺) -> 内置(locale) -> 内置(默认层)
 func (m *Manager) ResolveTemplate(name, locale, category string, includeCustom bool) (ResolvedTemplate, error) {
 	m.ensureFresh()
+	return m.resolveTemplate(name, locale, category, includeCustom)
+}
+
+func (m *Manager) resolveTemplate(name, locale, category string, includeCustom bool) (ResolvedTemplate, error) {
 	normalizedName, err := NormalizePromptName(name)
 	if err != nil {
 		return ResolvedTemplate{}, err

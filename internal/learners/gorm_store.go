@@ -100,7 +100,7 @@ func (s *GORMStore) GetExpression(ctx context.Context, id uint) (*ExpressionReco
 	return &out, nil
 }
 
-func (s *GORMStore) ListExpressions(ctx context.Context, filter ExpressionFilter) ([]ExpressionRecord, int, error) {
+func (s *GORMStore) expressionQuery(ctx context.Context, filter ExpressionFilter) *gorm.DB {
 	q := s.db.WithContext(ctx).Model(&Expression{})
 	if filter.CheckedOnly {
 		q = q.Where("checked = ?", true)
@@ -116,6 +116,11 @@ func (s *GORMStore) ListExpressions(ctx context.Context, filter ExpressionFilter
 	case len(filter.SessionIDs) > 0:
 		q = q.Where("session_id IN ?", filter.SessionIDs)
 	}
+	return q
+}
+
+func (s *GORMStore) ListExpressions(ctx context.Context, filter ExpressionFilter) ([]ExpressionRecord, int, error) {
+	q := s.expressionQuery(ctx, filter)
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -134,6 +139,31 @@ func (s *GORMStore) ListExpressions(ctx context.Context, filter ExpressionFilter
 		out = append(out, rec)
 	}
 	return out, int(total), nil
+}
+
+func (s *GORMStore) listExpressionCandidates(ctx context.Context, filter ExpressionFilter) ([]ExpressionRecord, error) {
+	rows, err := s.expressionQuery(ctx, filter).
+		Select("id, situation, style, count, last_active_time, session_id, checked, modified_by").
+		Order("last_active_time DESC, id DESC").Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var candidates []ExpressionRecord
+	for rows.Next() {
+		var record ExpressionRecord
+		var sessionID *string
+		if err := rows.Scan(&record.ID, &record.Situation, &record.Style, &record.Count,
+			&record.LastActiveTime, &sessionID, &record.Checked, &record.ModifiedBy); err != nil {
+			return nil, err
+		}
+		if sessionID != nil {
+			record.SessionID = *sessionID
+		}
+		candidates = append(candidates, record)
+	}
+	return candidates, rows.Err()
 }
 
 func (s *GORMStore) TouchExpressionLastActive(ctx context.Context, ids []uint) error {

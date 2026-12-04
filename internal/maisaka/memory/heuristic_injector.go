@@ -9,6 +9,8 @@ import (
 
 	maisaka "MaiGo/internal/maisaka"
 	"MaiGo/internal/person_info"
+
+	"go.uber.org/zap"
 )
 
 // 启发式记忆参考常量
@@ -125,19 +127,24 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 	}
 	var hits []MemoryHit
 	var err error
+	var searchStarted time.Time
 	if i.CurrentSessionIsGroup {
 		recentSearch, ok := i.Service.(HeuristicRecentGroupMemorySearchService)
 		if !ok {
 			return ""
 		}
+		searchStarted = time.Now()
 		hits, err = recentSearch.SearchRecentGroupMemory(ctx, filtered, searchLimit)
 	} else {
 		impression, impressionErr := i.Service.BuildChatImpression(ctx, filtered)
 		if impressionErr != nil || strings.TrimSpace(impression) == "" {
 			return ""
 		}
+		searchStarted = time.Now()
 		hits, err = i.Service.SearchRelatedMemory(ctx, impression, searchLimit)
 	}
+	zap.L().Debug("启发式记忆检索耗时", zap.Duration("elapsed", time.Since(searchStarted)),
+		zap.Bool("group", i.CurrentSessionIsGroup), zap.Bool("failed", err != nil))
 	if err != nil || len(hits) == 0 {
 		return ""
 	}

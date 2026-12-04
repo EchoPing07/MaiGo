@@ -12,10 +12,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"MaiGo/internal/A_memorix"
 	"MaiGo/internal/common/database"
 	maibotcfg "MaiGo/internal/config/maibot"
+	"MaiGo/internal/llm_models/contract"
 	"MaiGo/internal/maisaka"
 	maisakamemory "MaiGo/internal/maisaka/memory"
 	"MaiGo/internal/prompt"
@@ -139,6 +141,7 @@ func heuristicImpressionMessages(rendered string) []*schema.AgenticMessage {
 }
 
 func (s *agentHeuristicMemoryService) BuildChatImpression(ctx context.Context, messages []maisaka.ContextMessage) (string, error) {
+	started := time.Now()
 	instance := s.agent.instanceConfig()
 	if instance == nil {
 		return "", fmt.Errorf("实例配置未就绪")
@@ -169,7 +172,14 @@ func (s *agentHeuristicMemoryService) BuildChatImpression(ctx context.Context, m
 	if model == nil {
 		return heuristicLocalImpression(recent), nil
 	}
-	response, err := model.Generate(ctx, heuristicImpressionMessages(rendered))
+	modelCtx, recorder := contract.EnsureAttemptRecorder(ctx)
+	modelStarted := time.Now()
+	response, err := model.Generate(modelCtx, heuristicImpressionMessages(rendered))
+	zap.L().Debug("启发式记忆印象生成耗时",
+		zap.String("request_id", recorder.RequestID),
+		zap.Duration("preparation", modelStarted.Sub(started)),
+		zap.Duration("model_request", time.Since(modelStarted)),
+		zap.Bool("failed", err != nil))
 	if err != nil {
 		return "", fmt.Errorf("启发式记忆印象生成失败: %w", err)
 	}

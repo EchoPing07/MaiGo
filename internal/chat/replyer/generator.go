@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"MaiGo/internal/common/reasoningtrace"
 	"MaiGo/internal/llm_models"
 	"MaiGo/internal/llm_models/contract"
 	"MaiGo/internal/maisaka/display"
@@ -137,7 +138,10 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 	var promptPreview string
 
 	for {
+		hookStarted := g.now()
 		beforeRequest := g.invokeBeforeRequestHook(ctx, sessionID, filteredHistory, req, defaultTaskName, activeToolArgs, retryCount)
+		beforeRequestMS := durationMS(hookStarted, g.now())
+		promptMS += beforeRequestMS
 		if beforeRequest.Aborted {
 			return finalizeAbort(beforeRequest.AbortError())
 		}
@@ -172,7 +176,12 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			}
 		}
 
+		promptMS += durationMS(promptStarted, g.now())
+		modelCtx, recorder := contract.EnsureAttemptRecorder(g.modelContext(ctx, activeTaskName, sessionID))
+		var preparationMS, imageMS, expressionMS, renderMS, modelHookMS float64
 		factory := func(factoryCtx context.Context, info *ModelInfo) ([]llm.ContextItem, error) {
+			started := g.now()
+			defer func() { preparationMS += durationMS(started, g.now()) }()
 			attemptRequest := req
 			attemptRequest.ModelInfo = info
 			attemptRequest.PromptProfile = g.promptProfileFor(info)
@@ -184,15 +193,19 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			attemptRequest.EnableVisualMessage = g.resolveEnableVisualMessage(req, info)
 			// 文本模型进入前等待并刷新识图结果，对应 Python image_recognition_refresher
 			if !attemptRequest.EnableVisualMessage && attemptRequest.EnableVisualPlanner && attemptRequest.ImageRecognitionRefresher != nil {
+				started := g.now()
 				if refreshed := attemptRequest.ImageRecognitionRefresher(factoryCtx, filteredHistory); refreshed > 0 {
 					filteredHistory = filterReplyerHistory(filteredHistory)
 					attemptRequest.History = filteredHistory
 				}
+				imageMS += durationMS(started, g.now())
 			}
 			attemptExpressionHabits := ""
 			if activePromptProfile != "mai_replier" {
 				if replyContext == nil {
+					started := g.now()
 					built, buildErr := g.buildReplyContext(factoryCtx, filteredHistory, req.Target, req.ReplyReason, sessionID, req.SubAgentRunner, activeToolArgs)
+					expressionMS += durationMS(started, g.now())
 					if buildErr != nil {
 						return nil, fmt.Errorf("构建回复上下文失败: %w", buildErr)
 					}
@@ -220,11 +233,15 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			attemptRequest.ExpressionHabits = attemptExpressionHabits
 			attemptRequest.SelectedExpressionIDs = append([]int(nil), result.SelectedExpressionIDs...)
 			attemptRequest.SelectedExpressions = cloneExpressionMaps(result.SelectedExpressionDetails)
+			renderStarted := g.now()
 			items, err := g.buildRequestMessages(factoryCtx, attemptRequest, info)
+			renderMS += durationMS(renderStarted, g.now())
 			if err != nil {
 				return nil, err
 			}
+			hookStarted := g.now()
 			items, err = g.invokeBeforeModelRequestHook(factoryCtx, items, sessionID, activeTaskName, activeModelName, info, retryCount, attemptRequest, activeToolArgs)
+			modelHookMS += durationMS(hookStarted, g.now())
 			if err != nil {
 				return nil, err
 			}
@@ -233,9 +250,17 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 		}
 
 		llmStarted := g.now()
-		generationResult, generateErr := activeClient.GenerateResponseWithContext(g.modelContext(ctx, activeTaskName, sessionID), factory, g.buildGenerationOptions(activeModelName))
-		promptMS = durationMS(promptStarted, g.now())
-		llmMS = durationMS(llmStarted, g.now())
+		generationResult, generateErr := activeClient.GenerateResponseWithContext(modelCtx, factory, g.buildGenerationOptions(activeModelName))
+		requestMS := max(0, durationMS(llmStarted, g.now())-preparationMS)
+		promptMS += preparationMS
+		llmMS += requestMS
+		zap.L().Debug("回复模型请求阶段耗时",
+			zap.String("request_id", recorder.RequestID), zap.String("trace_id", reasoningtrace.TraceID(ctx)),
+			zap.Int("workflow_attempt", retryCount+1), zap.Float64("before_request_hook_ms", beforeRequestMS),
+			zap.Float64("preparation_ms", preparationMS), zap.Float64("image_refresh_ms", imageMS),
+			zap.Float64("expression_ms", expressionMS), zap.Float64("prompt_render_ms", renderMS),
+			zap.Float64("before_model_hook_ms", modelHookMS), zap.Float64("model_request_ms", requestMS),
+			zap.Bool("failed", generateErr != nil))
 		if generateErr != nil {
 			var aborted *hooks.HookAbortedError
 			if errors.As(generateErr, &aborted) {
@@ -272,9 +297,11 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			continuationRequestItems := append([]llm.ContextItem(nil), requestItems...)
 			continuationRequestItems = append(continuationRequestItems, generationResult.OutputItems...)
 			continuationOptions := g.buildGenerationOptions(continuationModelName)
+			continuationStarted := g.now()
 			continued, continuationErr := activeClient.GenerateResponseWithContext(g.modelContext(ctx, activeTaskName, sessionID), func(context.Context, *ModelInfo) ([]llm.ContextItem, error) {
 				return continuationRequestItems, nil
 			}, continuationOptions)
+			llmMS += durationMS(continuationStarted, g.now())
 			if continuationErr != nil {
 				g.logReplyFailure(sessionID, activeTaskName, continuationModelName, retryCount, continuationErr)
 				result.ErrorMessage = continuationErr.Error()
@@ -311,7 +338,7 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			response := generationResult
 			response.GenerationAttempts = originalAttempts
 			g.persistStagePreview(ctx, &result, "replyer_creative", sessionID, req.ReplyReason,
-				requestItems, response.OutputItems, originalAttempts, llmMS,
+				requestItems, response.OutputItems, originalAttempts, requestMS,
 				response.ModelName, response.PromptTokens, response.CompletionTokens, response.TotalTokens)
 		}
 		// 在 after_response Hook 与正文校验前翻译，插件和发送端只处理中文结果
@@ -319,6 +346,8 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			result.ErrorCode = "replyer_translation_failed"
 			translationStarted := g.now()
 			translated, translationItems, translationErr := g.translateSuperCreativeReply(g.modelContext(ctx, activeTaskName, sessionID), activeClient, generationResult, creativeLanguage)
+			translationMS := durationMS(translationStarted, g.now())
+			llmMS += translationMS
 			if translationErr != nil {
 				g.logReplyFailure(sessionID, activeTaskName, activeModelName, retryCount, translationErr)
 				result.ErrorMessage = translationErr.Error()
@@ -333,7 +362,7 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 			translatedAttempts = updateWorkflowAttempt(translatedAttempts, retryCount+1)
 			translated.GenerationAttempts = translatedAttempts
 			g.persistStagePreview(ctx, &result, "replyer_translation", sessionID, req.ReplyReason,
-				translationItems, translated.OutputItems, translatedAttempts, durationMS(translationStarted, g.now()),
+				translationItems, translated.OutputItems, translatedAttempts, translationMS,
 				translated.ModelName, translated.PromptTokens, translated.CompletionTokens, translated.TotalTokens)
 			if len(translated.ToolCalls) > 0 {
 				result.ErrorMessage = "超级创意模式翻译返回了工具调用，无法输出中文正文"

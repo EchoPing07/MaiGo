@@ -13,7 +13,7 @@ func (m *Manager) LoadPrompt(name, locale string, vars map[string]string) (strin
 	if err != nil {
 		return "", err
 	}
-	resolved, err := m.ResolveTemplate(normalizedName, locale, "", true)
+	resolved, err := m.resolveTemplate(normalizedName, locale, "", true)
 	if err != nil {
 		return "", err
 	}
@@ -27,7 +27,7 @@ func (m *Manager) LoadPrompt(name, locale string, vars map[string]string) (strin
 	if !resolved.Customized {
 		return "", fmt.Errorf("渲染 prompt %q 失败: %w", normalizedName, renderErr)
 	}
-	builtin, builtinErr := m.ResolveTemplate(normalizedName, locale, "", false)
+	builtin, builtinErr := m.resolveTemplate(normalizedName, locale, "", false)
 	if builtinErr != nil {
 		return "", fmt.Errorf("自定义 prompt %q 不可用且内置模板缺失: %w", normalizedName, renderErr)
 	}

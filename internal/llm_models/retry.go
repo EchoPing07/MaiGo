@@ -171,7 +171,12 @@ func (r attemptRunner) runWithRetry(runCtx, parentCtx context.Context, recorder 
 		if timeoutErr := r.hardTimeoutError(parentCtx, runCtx); timeoutErr != nil {
 			return r.withHardTimeoutSnapshot(runCtx, recorder, logicalTurnID, timeoutErr)
 		}
+		started := time.Now()
 		lastErr = call(runCtx)
+		zap.L().Debug("模型请求尝试耗时",
+			zap.String("request_id", recorder.RequestID), zap.String("logical_turn_id", logicalTurnID),
+			zap.String("task", string(r.Task)), zap.String("model", r.Model), zap.Int("attempt", attempt+1),
+			zap.Duration("elapsed", time.Since(started)), zap.Bool("failed", lastErr != nil))
 		if lastErr == nil {
 			return nil
 		}
@@ -206,7 +211,12 @@ func (r attemptRunner) runWithRetry(runCtx, parentCtx context.Context, recorder 
 				zap.Duration("retry_interval", r.Policy.Interval))...)
 		r.scheduleRetryEvent(runCtx, recorder, attempt+1, lastErr)
 		// 重试间隔同样受 hard_timeout 约束，对齐 Python wait_for 包住整个单模型重试循环
-		if waitErr := sleepWithContext(runCtx, r.Policy.Interval); waitErr != nil {
+		waitStarted := time.Now()
+		waitErr := sleepWithContext(runCtx, r.Policy.Interval)
+		zap.L().Debug("模型重试等待耗时",
+			zap.String("request_id", recorder.RequestID), zap.Int("attempt", attempt+1),
+			zap.Duration("elapsed", time.Since(waitStarted)), zap.Bool("interrupted", waitErr != nil))
+		if waitErr != nil {
 			if timeoutErr := r.hardTimeoutError(parentCtx, runCtx); timeoutErr != nil {
 				return r.withHardTimeoutSnapshot(runCtx, recorder, logicalTurnID, timeoutErr)
 			}

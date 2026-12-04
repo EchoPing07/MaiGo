@@ -3,6 +3,11 @@ package learners
 import (
 	"context"
 	"strings"
+	"time"
+
+	"MaiGo/internal/common/reasoningtrace"
+
+	"go.uber.org/zap"
 )
 
 // ExpressionSelectionResult 对齐 maisaka_expression_selector.MaisakaExpressionSelectionResult
@@ -48,7 +53,11 @@ func MatchExpressionsWithArgs(ctx context.Context, sessionID string, messages []
 		IncludeGlobal:   true,
 		UserCheckedOnly: settings.ExpressionCheckedOnly,
 	}
-	rows, err := loadAllExpressionCandidates(ctx, reg.Store(), filter)
+	store := reg.Store()
+	trace := zap.String("trace_id", reasoningtrace.TraceID(ctx))
+	loadStarted := time.Now()
+	rows, err := loadAllExpressionCandidates(ctx, store, filter)
+	zap.L().Debug("表达候选读取", trace, zap.Duration("elapsed", time.Since(loadStarted)), zap.Int("candidates", len(rows)), zap.Bool("failed", err != nil))
 	if err != nil || len(rows) == 0 {
 		return ExpressionSelectionResult{}
 	}
@@ -81,7 +90,9 @@ func MatchExpressionsWithArgs(ctx context.Context, sessionID string, messages []
 		}
 		var selected []ExpressionRecord
 		if settings.UseVectorExpression {
+			started := time.Now()
 			selected = selectExpressionsByVector(ctx, reg, scoped, query, vectorFilter, settings.VectorCandidatePoolSize)
+			zap.L().Debug("表达向量召回", trace, zap.Duration("elapsed", time.Since(started)), zap.Int("candidates", len(selected)))
 		}
 		if len(selected) == 0 {
 			selected = sampleLegacyExpressionCandidates(scoped)
@@ -91,7 +102,10 @@ func MatchExpressionsWithArgs(ctx context.Context, sessionID string, messages []
 		}
 		picks := recordsToExpressionPicks(selected)
 		if settings.UseVectorExpression {
-			if refined, used := refineExpressionSelectionByLLM(ctx, reg, sessionID, picks); used {
+			started := time.Now()
+			refined, used := refineExpressionSelectionByLLM(ctx, reg, sessionID, picks)
+			zap.L().Debug("表达模型精选", trace, zap.Duration("elapsed", time.Since(started)), zap.Bool("used", used))
+			if used {
 				return refined
 			}
 		}
@@ -100,7 +114,7 @@ func MatchExpressionsWithArgs(ctx context.Context, sessionID string, messages []
 
 	result, _ := selectExpressionCandidatesWithHookArgs(
 		ctx,
-		reg.Store(),
+		store,
 		sessionID,
 		messages,
 		targetMessage,
@@ -114,6 +128,9 @@ func MatchExpressionsWithArgs(ctx context.Context, sessionID string, messages []
 
 // loadAllExpressionCandidates 拉取全部候选，避免 list 分页上限截断表达池
 func loadAllExpressionCandidates(ctx context.Context, store Store, filter ExpressionFilter) ([]ExpressionRecord, error) {
+	if gormStore, ok := store.(*GORMStore); ok {
+		return gormStore.listExpressionCandidates(ctx, filter)
+	}
 	const pageSize = 200
 	var all []ExpressionRecord
 	for page := 1; ; page++ {
