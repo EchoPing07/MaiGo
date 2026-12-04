@@ -18,6 +18,8 @@ type PlannerPrefixInput struct {
 	ChatID           string
 	ChatName         string
 	QuoteIDs         []string
+	QuoteSender      string
+	QuoteContent     string
 	IncludeMessageID bool
 	IncludeChatID    bool
 	IsSelfMessage    bool
@@ -51,7 +53,26 @@ func BuildPlannerPrefix(input PlannerPrefixInput) string {
 	if input.IsSelfMessage {
 		attributes = append(attributes, "is_self_message=\"true\"")
 	}
-	return "<message " + strings.Join(attributes, " ") + ">\n"
+	return "<message " + strings.Join(attributes, " ") + ">\n" + FormatPlannerQuoteSummary(input.QuoteSender, input.QuoteContent)
+}
+
+func FormatPlannerQuoteSummary(sender, content string) string {
+	sender = strings.Join(strings.Fields(sender), " ")
+	content = strings.Join(strings.Fields(strings.TrimPrefix(strings.TrimSpace(content), "[reply]")), " ")
+	if content == "" {
+		if sender == "" {
+			return ""
+		}
+		return "[回复 " + sender + "]\n"
+	}
+	if sender == "" {
+		sender = "作者未核验"
+	}
+	const maxQuoteRunes = 140
+	if runes := []rune(content); len(runes) > maxQuoteRunes {
+		content = string(runes[:maxQuoteRunes]) + "..."
+	}
+	return "[回复 " + sender + ": " + content + "]\n"
 }
 
 // FormatQuoteIDs 将引用消息 ID 列表格式化为 XML 属性值
@@ -146,6 +167,8 @@ func BuildPlannerUserPrefix(message maisaka.ContextMessage, includeMessageID, in
 		ChatID:           message.SessionID,
 		ChatName:         metadataText(message.Metadata, "session_name"),
 		QuoteIDs:         ExtractQuoteIDs([]maisaka.ContextMessage{message}),
+		QuoteSender:      metadataText(message.Metadata, "quote_sender"),
+		QuoteContent:     metadataText(message.Metadata, "quote_content"),
 		IncludeMessageID: includeMessageID && !message.MetadataBool("is_notify") && message.MessageID != "",
 		IncludeChatID:    includeChatID,
 		IsSelfMessage:    isSelfMessage,

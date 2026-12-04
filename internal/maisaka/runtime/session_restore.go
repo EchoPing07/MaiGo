@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/maisaka"
 	maisakactx "MaiGo/internal/maisaka/context"
@@ -114,13 +115,10 @@ func (a *Agent) restoreTranscriptSession(kind string, targetID int64) error {
 		if msg == nil {
 			continue
 		}
-		var payload schema.AgenticMessage
-		if sonic.Unmarshal(entry.Payload, &payload) != nil {
-			payload = *msgToPayloadWithSession(msg, sessionID, sessionName, includeChatID)
-		}
+		payload := restoreUserPayload(entry.Payload, msg, sessionID, sessionName, includeChatID)
 		// transcript 不存图片字节，恢复也不预加载：历史图片按 mediaRefs 在需要时读取，
 		// 否则每条带图消息都会把 base64 常驻到会话工作集里
-		session.RestoreUser(msg, log.ID, log.MediaRefs, entry.ID, valueOrZero(entry.VisibleSeq), true, &payload)
+		session.RestoreUser(msg, log.ID, log.MediaRefs, entry.ID, valueOrZero(entry.VisibleSeq), true, payload)
 	}
 
 	unvisible := append([]memory.TranscriptEntry(nil), deferred...)
@@ -174,13 +172,43 @@ func (a *Agent) restoreTranscriptSession(kind string, targetID int64) error {
 		if msg == nil {
 			continue
 		}
-		var payload schema.AgenticMessage
-		if sonic.Unmarshal(entry.Payload, &payload) != nil {
-			payload = *msgToPayloadWithSession(msg, sessionID, sessionName, includeChatID)
-		}
-		session.RestoreUser(msg, log.ID, log.MediaRefs, entry.ID, 0, false, &payload)
+		payload := restoreUserPayload(entry.Payload, msg, sessionID, sessionName, includeChatID)
+		session.RestoreUser(msg, log.ID, log.MediaRefs, entry.ID, 0, false, payload)
 	}
 	return nil
+}
+
+func restoreUserPayload(raw []byte, msg *onebot.ConversationMessage, sessionID, sessionName string, includeChatID bool) *schema.AgenticMessage {
+	var payload schema.AgenticMessage
+	if sonic.Unmarshal(raw, &payload) != nil {
+		return msgToPayloadWithSession(msg, sessionID, sessionName, includeChatID)
+	}
+	sender, content := plannerReplyDetails(msg.Reply)
+	summary := maisakactx.FormatPlannerQuoteSummary(sender, content)
+	if summary == "" {
+		return &payload
+	}
+	for _, block := range payload.ContentBlocks {
+		if block == nil || block.UserInputText == nil {
+			continue
+		}
+		text := block.UserInputText
+		start := strings.Index(text.Text, "<message ")
+		if start < 0 {
+			continue
+		}
+		end := strings.Index(text.Text[start:], ">")
+		if end < 0 {
+			continue
+		}
+		end += start + 1
+		header, body := text.Text[:end], strings.TrimPrefix(text.Text[end:], "\n")
+		if !strings.HasPrefix(body, summary) {
+			text.Text = header + "\n" + summary + stripReplyMarkerFromBody(msg, body)
+		}
+		break
+	}
+	return &payload
 }
 
 func splitRestoredEntries(entries []memory.TranscriptEntry) (visible, deferred []memory.TranscriptEntry) {
@@ -410,6 +438,9 @@ func (a *Agent) assistantHistoryMessage(log memory.MessageLog, botName, sessionI
 			}
 		}
 	}
+	savedReply := messageLogReply(log)
+	savedQuoteSender, savedQuoteContent := plannerReplyDetails(savedReply)
+	body = stripReplyMarkerFromBody(&onebot.ConversationMessage{Reply: savedReply}, body)
 	prefix := maisakactx.BuildPlannerPrefix(maisakactx.PlannerPrefixInput{
 		Timestamp:        log.Timestamp,
 		UserName:         speaker,
@@ -418,6 +449,8 @@ func (a *Agent) assistantHistoryMessage(log memory.MessageLog, botName, sessionI
 		ChatID:           sessionID,
 		ChatName:         sessionName,
 		QuoteIDs:         quoteIDs,
+		QuoteSender:      savedQuoteSender,
+		QuoteContent:     savedQuoteContent,
 		IncludeMessageID: messageID != "",
 		IncludeChatID:    includeChatID,
 		IsSelfMessage:    true,
@@ -491,6 +524,14 @@ func msgToPayloadWithSession(msg *onebot.ConversationMessage, sessionID, session
 		"is_mentioned":        msg.IsMentioned,
 		"is_notify":           msg.IsNotify,
 	}
+	if quoteIDs := plannerQuoteIDs(msg); len(quoteIDs) > 0 {
+		message.Extra["reply_to"] = quoteIDs[0]
+		message.Extra["quote_ids"] = quoteIDs
+	}
+	if sender, content := plannerReplyDetails(msg.Reply); sender != "" || content != "" {
+		message.Extra["quote_sender"] = sender
+		message.Extra["quote_content"] = content
+	}
 	return message
 }
 
@@ -502,7 +543,7 @@ func (a *Agent) conversationMessageFromLog(log memory.MessageLog) *onebot.Conver
 	}
 	a.noteConversationPlatform(msg)
 	a.rememberExternalIdentities(msg)
-	if log.ReplyTo == nil {
+	if log.ReplyTo == nil || msg.Reply.SenderID != 0 || msg.Reply.ExternalSenderID != "" {
 		return msg
 	}
 	reply, err := a.memory.WithContext(a.ctx).GetMessageLogByScope(log.ConversationKind, log.TargetID, *log.ReplyTo)
@@ -514,10 +555,6 @@ func (a *Agent) conversationMessageFromLog(log memory.MessageLog) *onebot.Conver
 
 // messageLogToSessionMessage 把消息库记录转成会话消息
 func messageLogToSessionMessage(log memory.MessageLog) *onebot.ConversationMessage {
-	var reply *onebot.ReplyInfo
-	if log.ReplyTo != nil {
-		reply = &onebot.ReplyInfo{MessageID: *log.ReplyTo}
-	}
 	return &onebot.ConversationMessage{
 		Platform:          log.Platform,
 		AccountID:         log.AccountID,
@@ -535,6 +572,38 @@ func messageLogToSessionMessage(log memory.MessageLog) *onebot.ConversationMessa
 		IsMentioned:       log.IsMentioned,
 		IsNotify:          strings.HasPrefix(log.ExternalMessageID, "napcat-notice-"),
 		Time:              log.Timestamp,
-		Reply:             reply,
+		Reply:             messageLogReply(log),
 	}
+}
+
+func messageLogReply(log memory.MessageLog) *onebot.ReplyInfo {
+	if log.ReplyTo == nil {
+		return nil
+	}
+	reply := &onebot.ReplyInfo{MessageID: *log.ReplyTo}
+	if sequence, err := messagecomponent.DecodeDBRecord(log.RawContent); err == nil && sequence != nil {
+		for _, component := range sequence.Components {
+			saved, ok := component.(messagecomponent.ReplyComponent)
+			if !ok {
+				continue
+			}
+			reply.ExternalMessageID = saved.TargetMessageID
+			reply.ExternalSenderID = commonValue(saved.SenderID)
+			reply.SenderID, _ = strconv.ParseInt(reply.ExternalSenderID, 10, 64)
+			reply.Nickname = commonValue(saved.SenderNickname)
+			reply.GroupCard = commonValue(saved.SenderCardname)
+			reply.Content = commonValue(saved.TargetContent)
+			break
+		}
+	}
+	sender, content, _, ok := splitStoredReplyMarker(log.ProcessedPlainText)
+	if ok {
+		if reply.Nickname == "" && reply.GroupCard == "" {
+			reply.Nickname = sender
+		}
+		if reply.Content == "" {
+			reply.Content = content
+		}
+	}
+	return reply
 }

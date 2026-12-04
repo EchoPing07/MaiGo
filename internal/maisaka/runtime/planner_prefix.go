@@ -56,6 +56,7 @@ func plannerPrefixForMessage(msg *onebot.ConversationMessage, sessionID, session
 		return ""
 	}
 	messageID := plannerMessageID(msg)
+	quoteSender, quoteContent := plannerReplyDetails(msg.Reply)
 	return maisakactx.BuildPlannerPrefix(maisakactx.PlannerPrefixInput{
 		Timestamp:        msg.Time,
 		UserName:         plannerUserName(msg),
@@ -64,10 +65,23 @@ func plannerPrefixForMessage(msg *onebot.ConversationMessage, sessionID, session
 		ChatID:           sessionID,
 		ChatName:         sessionName,
 		QuoteIDs:         plannerQuoteIDs(msg),
+		QuoteSender:      quoteSender,
+		QuoteContent:     quoteContent,
 		IncludeMessageID: messageID != "",
 		IncludeChatID:    includeChatID,
 		IsSelfMessage:    isSelfMessage,
 	})
+}
+
+func plannerReplyDetails(reply *onebot.ReplyInfo) (sender, content string) {
+	if reply == nil {
+		return "", ""
+	}
+	sender = firstNonEmptyString(strings.TrimSpace(reply.GroupCard), strings.TrimSpace(reply.Nickname), strings.TrimSpace(reply.ExternalSenderID))
+	if sender == "" && reply.SenderID != 0 {
+		sender = strconv.FormatInt(reply.SenderID, 10)
+	}
+	return sender, strings.TrimSpace(reply.Content)
 }
 
 // plannerSessionInfo 返回 Planner 前缀需要的会话编号、名称与 Focus 状态

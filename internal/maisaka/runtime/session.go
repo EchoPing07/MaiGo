@@ -703,8 +703,6 @@ func (m deferredMediaModel) Stream(ctx context.Context, messages []*schema.Agent
 }
 
 // renderUserText 构造 Planner 可见的用户消息文本
-// 对齐 Python src/maisaka/context/planner_messages.py:17-84：
-// 前缀携带 msg_id/quote/time/user/group_card，正文不再内联回复标记（引用走 quote 属性）
 func (s *Session) renderUserText(msg *onebot.ConversationMessage, ref string, _ []media.Ref) string {
 	var b strings.Builder
 	if notes := s.takeNotesLocked(); len(notes) > 0 {
@@ -722,7 +720,7 @@ func (s *Session) renderUserText(msg *onebot.ConversationMessage, ref string, _ 
 	return strings.TrimSpace(b.String())
 }
 
-// stripReplyMarkerFromBody 去掉已解析或降级拼接的引用前缀，避免与 Planner XML quote 及 Replyer Quotes 重复
+// stripReplyMarkerFromBody 从正文移除消息处理阶段生成的引用标记。
 func stripReplyMarkerFromBody(msg *onebot.ConversationMessage, body string) string {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == "" || msg == nil || msg.Reply == nil {
@@ -741,8 +739,38 @@ func stripReplyMarkerFromBody(msg *onebot.ConversationMessage, body string) stri
 				return strings.TrimSpace(trimmed[idx+len(": "+reply+"]"):])
 			}
 		}
+		if _, _, body, ok := splitStoredReplyMarker(trimmed); ok {
+			return body
+		}
 	}
 	return trimmed
+}
+
+func splitStoredReplyMarker(text string) (sender, content, body string, ok bool) {
+	marker, found := strings.CutPrefix(strings.TrimSpace(text), "[回复了")
+	if !found {
+		return "", "", "", false
+	}
+	sender, quoted, found := strings.Cut(marker, "的消息: ")
+	if !found || strings.Contains(sender, "]") {
+		return "", "", "", false
+	}
+	if sender == "一条作者未核验" {
+		sender = ""
+	}
+	depth := 0
+	for index, char := range quoted {
+		switch char {
+		case '[':
+			depth++
+		case ']':
+			if depth == 0 {
+				return sender, quoted[:index], strings.TrimSpace(quoted[index+1:]), true
+			}
+			depth--
+		}
+	}
+	return "", "", "", false
 }
 
 // maisakaSessionInfoLocked 返回已缓存运行时的会话编号、名称与 Focus 状态，调用方必须已持有 s.mu

@@ -75,6 +75,7 @@ func (s *Session) appendGuidedReplyToHistory(messageID int64, externalMessageID 
 		"message_id":        messageIDText,
 		"timestamp_unix_ms": at.UnixMilli(),
 	}
+	var quoteSender, quoteContent string
 	if selfID > 0 {
 		metadata["sender_id"] = strconv.FormatInt(selfID, 10)
 	}
@@ -86,9 +87,11 @@ func (s *Session) appendGuidedReplyToHistory(messageID int64, externalMessageID 
 		if source, ok := runtime.FindSourceMessageByID(replyID); ok {
 			if quoteBody := strings.TrimSpace(maisaka.BuildMonitorMessageContent(source)); quoteBody != "" {
 				metadata["quote_content"] = quoteBody
+				quoteContent = quoteBody
 			}
 			if sender := monitorSpeakerName(source); sender != "" {
 				metadata["quote_sender"] = sender
+				quoteSender = sender
 			}
 			if cardname := source.MetadataString("sender_cardname"); cardname != "" {
 				metadata["quote_sender_cardname"] = cardname
@@ -104,7 +107,7 @@ func (s *Session) appendGuidedReplyToHistory(messageID int64, externalMessageID 
 	}
 	message := maisaka.ContextMessage{
 		Role:           maisaka.RoleUser,
-		Content:        plannerPrefix + text,
+		Content:        plannerPrefix + maisakactx.FormatPlannerQuoteSummary(quoteSender, quoteContent) + text,
 		VisibleText:    visibleText,
 		Source:         maisaka.SourceGuidedReply,
 		Timestamp:      at,
