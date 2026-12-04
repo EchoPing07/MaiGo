@@ -37,7 +37,7 @@ ARG VERSION=dev
 # 整份静态链接，产物不依赖任何系统动态库；sharpyuv 的 gamma 转换需要 libm
 ENV CGO_LDFLAGS="-static -lwebp -lsharpyuv -lm"
 RUN CGO_ENABLED=1 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags="rlottie sqlite_fts5 sqlite_stat4 sqlite_math_functions sqlite_dbstat" -trimpath -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION}" -o /out/maigo .
-RUN CGO_ENABLED=1 GOOS=$TARGETOS GOARCH=$TARGETARCH sh plugins/snowluma_adapter/build.sh /out/bundled-plugins/maibot-team_snowluma-adapter
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH sh plugins/snowluma_adapter/build.sh /out/bundled-plugins/maibot-team_snowluma-adapter
 
 FROM alpine:3.23
 ARG APK_MIRROR

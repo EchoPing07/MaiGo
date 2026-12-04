@@ -62,7 +62,7 @@ jobs:
                 go build -tags="rlottie sqlite_fts5 sqlite_stat4 sqlite_math_functions sqlite_dbstat" -trimpath \
                 -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION} -X MaiGo/internal/common/version.revision=${GITHUB_SHA}" \
                 -o dist/maigo .
-              CGO_ENABLED=1 CGO_LDFLAGS="-static -lwebp -lsharpyuv -lm" \
+              CGO_ENABLED=0 \
                 sh plugins/snowluma_adapter/build.sh dist/bundled-plugins/maibot-team_snowluma-adapter
               cp -a /usr/local/share/licenses/rlottie dist/rlottie-licenses
             '
