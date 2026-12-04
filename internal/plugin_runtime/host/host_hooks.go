@@ -20,6 +20,14 @@ func (h *Host) EmitHook(ctx context.Context, hookName string, kwargs map[string]
 	return h.hooks.EmitFiltered(ctx, h, hookName, kwargs, h.hookSubscriptionEnabled)
 }
 
+// HasHookHandlers 报告当前宿主是否有启用的 Hook 订阅
+func (h *Host) HasHookHandlers(hookName string) bool {
+	if h == nil || h.hooks == nil {
+		return false
+	}
+	return h.hooks.HasSubscriptions(hookName)
+}
+
 // hookSubscriptionEnabled 按统一组件索引过滤已被禁用的 HookHandler
 func (h *Host) hookSubscriptionEnabled(sub hooks.Subscription) bool {
 	if h == nil || h.components == nil {

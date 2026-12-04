@@ -196,11 +196,16 @@ func (a *Agent) thinkGroup(groupID int64) {
 	tc := tools.GetToolContext(ctx)
 	tc.ThinkStartArrivalSeq = maxPendingSeq(pending)
 
+	assembleStarted := time.Now()
 	messages, transcriptIDs, err := a.assembleMessages(ctx, session)
 	if err != nil {
 		zap.L().Warn("装配群聊上下文失败", zap.Int64("group_id", groupID), zap.Error(err))
 		return
 	}
+	zap.L().Debug("群聊上下文装配完成",
+		zap.Int64("group_id", groupID),
+		zap.Int("messages", len(messages)),
+		zap.Int64("assemble_ms", time.Since(assembleStarted).Milliseconds()))
 	if a.runMaisakaTurn(ctx, memory.ConversationKindGroup, groupID, session, messages, transcriptIDs) {
 		return
 	}

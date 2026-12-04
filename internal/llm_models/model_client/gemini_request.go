@@ -369,7 +369,7 @@ func toolInfosToGeminiDeclarations(tools []*schema.ToolInfo) ([]map[string]any, 
 				return nil, fmt.Errorf("工具 %q 参数 schema 无效: %w", tool.Name, err)
 			}
 			if jsonSchema != nil {
-				encoded, err := sonic.Marshal(jsonSchema)
+				encoded, err := sonic.ConfigStd.Marshal(jsonSchema)
 				if err != nil {
 					return nil, err
 				}

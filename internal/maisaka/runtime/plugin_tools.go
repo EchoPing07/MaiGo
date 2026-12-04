@@ -168,7 +168,7 @@ func buildPluginToolInfo(entry *pluginruntime.ComponentEntry) (*schema.ToolInfo,
 	if len(parameters) == 0 {
 		return info, nil
 	}
-	encoded, err := sonic.MarshalString(parameters)
+	encoded, err := sonic.ConfigStd.MarshalToString(parameters)
 	if err != nil {
 		return nil, err
 	}

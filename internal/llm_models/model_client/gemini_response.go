@@ -178,7 +178,7 @@ func geminiToolCall(part geminiPart, position int) (*schema.FunctionToolCall, er
 	}
 	argsJSON := "{}"
 	if len(fc.Args) > 0 {
-		encoded, err := sonic.MarshalString(fc.Args)
+		encoded, err := sonic.ConfigStd.MarshalToString(fc.Args)
 		if err != nil {
 			return nil, &ParseError{Message: "响应解析失败，Gemini 工具调用参数无法序列化", Err: err}
 		}

@@ -88,11 +88,16 @@ func (a *Agent) thinkPrivate(targetID int64) {
 	tc := tools.GetToolContext(ctx)
 	tc.ThinkStartArrivalSeq = maxPendingSeq(pending)
 
+	assembleStarted := time.Now()
 	messages, transcriptIDs, err := a.assembleMessages(ctx, session)
 	if err != nil {
 		zap.L().Warn("装配私聊上下文失败", zap.Int64("target_id", targetID), zap.Error(err))
 		return
 	}
+	zap.L().Info("私聊上下文装配完成",
+		zap.Int64("target_id", targetID),
+		zap.Int("messages", len(messages)),
+		zap.Int64("assemble_ms", time.Since(assembleStarted).Milliseconds()))
 	if a.runMaisakaTurn(ctx, memory.ConversationKindPrivate, targetID, session, messages, transcriptIDs) {
 		return
 	}

@@ -254,7 +254,7 @@ func (g *ReplyGenerator) GenerateReplyWithContext(ctx context.Context, req Reply
 		requestMS := max(0, durationMS(llmStarted, g.now())-preparationMS)
 		promptMS += preparationMS
 		llmMS += requestMS
-		zap.L().Debug("回复模型请求阶段耗时",
+		zap.L().Info("回复模型请求阶段耗时",
 			zap.String("request_id", recorder.RequestID), zap.String("trace_id", reasoningtrace.TraceID(ctx)),
 			zap.Int("workflow_attempt", retryCount+1), zap.Float64("before_request_hook_ms", beforeRequestMS),
 			zap.Float64("preparation_ms", preparationMS), zap.Float64("image_refresh_ms", imageMS),

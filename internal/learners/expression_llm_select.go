@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"MaiGo/internal/llm_models"
 	"MaiGo/internal/prompt"
@@ -12,6 +13,8 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 )
+
+const expressionSelectorLLMTimeout = 1500 * time.Millisecond
 
 // 对齐 maisaka_expression_selector._build_default_selection_result 的 LLM 二次选择
 
@@ -63,9 +66,12 @@ func refineExpressionSelectionByLLM(ctx context.Context, reg *Registry, sessionI
 		return candidates, false
 	}
 
-	response, err := generateExpressionSelection(ctx, router, rendered)
+	response, err := generateExpressionSelection(ctx, router, sessionID, rendered)
 	if err != nil {
-		zap.L().Warn("表达方式 LLM 选择失败，回退为直接注入",
+		if errors.Is(err, errExpressionSelectorSkipped) {
+			return candidates, false
+		}
+		zap.L().Warn("表达方式 LLM 选择失败，回退为向量精选",
 			zap.String("session_id", sessionID),
 			zap.Error(err))
 		return candidates, false
@@ -88,18 +94,23 @@ func refineExpressionSelectionByLLM(ctx context.Context, reg *Registry, sessionI
 	return selected, true
 }
 
-func generateExpressionSelection(ctx context.Context, router *llm.Router, promptText string) (string, error) {
+var errExpressionSelectorSkipped = errors.New("未单独配置 fast_model，跳过表达方式 LLM 二次选择")
+
+func generateExpressionSelection(ctx context.Context, router *llm.Router, sessionID, promptText string) (string, error) {
 	if router == nil {
 		return "", errors.New("表达选择 LLM 未配置")
 	}
-	_, client, err := router.NewClientForTask(ctx, llm.TaskLearner)
+	resolved, client, err := router.NewClientForTask(ctx, llm.TaskFastModel)
 	if err != nil {
-		_, client, err = router.NewClientForTask(ctx, llm.TaskUtils)
+		return "", errExpressionSelectorSkipped
 	}
-	if err != nil {
-		return "", err
+	if resolved.EffectiveTask != llm.TaskFastModel {
+		return "", errExpressionSelectorSkipped
 	}
-	message, err := client.Generate(ctx, []*schema.AgenticMessage{
+	callCtx, cancel := context.WithTimeout(ctx, expressionSelectorLLMTimeout)
+	defer cancel()
+	callCtx = llm.WithModelUsageMetadata(callCtx, string(llm.TaskFastModel), "expression_selector", sessionID)
+	message, err := client.Generate(callCtx, []*schema.AgenticMessage{
 		schema.UserAgenticMessage(promptText),
 	})
 	if err != nil {

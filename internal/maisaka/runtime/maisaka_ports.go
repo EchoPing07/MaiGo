@@ -589,7 +589,7 @@ func jsonSchemaToMap(params *schema.ParamsOneOf) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := sonic.Marshal(jsonSchema)
+	raw, err := sonic.ConfigStd.Marshal(jsonSchema)
 	if err != nil {
 		return nil, err
 	}

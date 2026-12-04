@@ -42,3 +42,15 @@ func EmitGlobal(ctx context.Context, hookName string, kwargs map[string]any) Dis
 	}
 	return emitter.EmitHook(ctx, hookName, kwargs)
 }
+
+// HasGlobalHandlers 报告当前全局触发器是否订阅了指定 Hook，供热路径跳过重型 kwargs 构造
+func HasGlobalHandlers(hookName string) bool {
+	emitter := GlobalEmitter()
+	if emitter == nil {
+		return false
+	}
+	if checker, ok := emitter.(interface{ HasHookHandlers(string) bool }); ok {
+		return checker.HasHookHandlers(hookName)
+	}
+	return true
+}

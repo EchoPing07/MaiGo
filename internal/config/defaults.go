@@ -10,7 +10,7 @@ func DefaultRuntime() RuntimeConfig {
 		},
 		Agent: AgentConfig{
 			ThinkInterval:         15,
-			ThinkDebounceMS:       5000,
+			ThinkDebounceMS:       1500,
 			MaxStep:               50,
 			MaxGroupConcurrency:   3,
 			MaxPrivateConcurrency: 0,

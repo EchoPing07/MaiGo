@@ -108,6 +108,9 @@ func MatchExpressionsWithArgs(ctx context.Context, sessionID string, messages []
 			if used {
 				return refined
 			}
+			if len(picks) > MaxSelectedExpressions {
+				return picks[:MaxSelectedExpressions]
+			}
 		}
 		return picks
 	}

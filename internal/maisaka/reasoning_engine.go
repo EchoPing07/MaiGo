@@ -660,12 +660,16 @@ func (e *ReasoningEngine) startCycleRound(roundIndex int) (CycleDetail, string) 
 func (e *ReasoningEngine) runPlannerRequest(ctx context.Context, trigger *ContextMessage, source []ContextMessage, roundIndex int, roundText string, state *CycleRuntimeState) (ChatResponse, error) {
 	runtime := e.runtime
 	runtime.UpdateStageStatus("Planner", roundText)
+	toolsStarted := time.Now()
 	tools, deferredNotice, err := e.buildActionToolDefinitions(ctx)
 	if err != nil {
 		return ChatResponse{}, err
 	}
+	toolsElapsed := time.Since(toolsStarted)
 	state.ActionToolCount = len(tools)
+	injectStarted := time.Now()
 	injected := e.buildPlannerInjectedUserMessages(ctx, trigger, source, roundText)
+	injectElapsed := time.Since(injectStarted)
 	state.ReplyTargetMessage = lastReplyTargetMessage(runtime.History(), runtime.SessionID())
 	finalReminder := e.plannerFinalUserReminder()
 	loop := e.chatLoop()
@@ -687,7 +691,19 @@ func (e *ReasoningEngine) runPlannerRequest(ctx context.Context, trigger *Contex
 	}
 	history := runtime.History()
 	history = append(history, runtime.DesktopScreenObservations()...)
-	return loop.ChatLoopStep(ctx, history, "planner", runtime.MaxContextSize(), tools, "", finalReminder, injected, nil, deferredNotice)
+	llmStarted := time.Now()
+	response, err := loop.ChatLoopStep(ctx, history, "planner", runtime.MaxContextSize(), tools, "", finalReminder, injected, nil, deferredNotice)
+	zap.L().Info("Planner 阶段耗时",
+		zap.String("session_id", runtime.SessionID()),
+		zap.Int("round", roundIndex+1),
+		zap.Int64("tools_ms", toolsElapsed.Milliseconds()),
+		zap.Int64("inject_ms", injectElapsed.Milliseconds()),
+		zap.Int64("llm_ms", time.Since(llmStarted).Milliseconds()),
+		zap.Int("prompt_tokens", response.Usage.PromptTokens),
+		zap.Int("cache_hit_tokens", response.Usage.CacheHitTokens),
+		zap.Int("cache_miss_tokens", response.Usage.CacheMissTokens),
+		zap.Bool("failed", err != nil))
+	return response, err
 }
 
 func (e *ReasoningEngine) buildActionToolDefinitions(ctx context.Context) ([]ToolSpec, string, error) {

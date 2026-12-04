@@ -625,7 +625,7 @@ func pluginToolCalls(raw any) ([]*schema.FunctionToolCall, error) {
 				arguments = typed
 			}
 		case map[string]any:
-			if encoded, err := sonic.MarshalString(typed); err == nil {
+			if encoded, err := sonic.ConfigStd.MarshalToString(typed); err == nil {
 				arguments = encoded
 			}
 		}
@@ -698,7 +698,7 @@ func PluginToolOptions(tools []*schema.ToolInfo) []map[string]any {
 		parameters := map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}}
 		if tool.ParamsOneOf != nil {
 			if jsonSchema, err := tool.ParamsOneOf.ToJSONSchema(); err == nil && jsonSchema != nil {
-				if encoded, err := sonic.Marshal(jsonSchema); err == nil {
+				if encoded, err := sonic.ConfigStd.Marshal(jsonSchema); err == nil {
 					var parsed map[string]any
 					if sonic.Unmarshal(encoded, &parsed) == nil && parsed != nil {
 						parameters = parsed

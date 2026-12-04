@@ -30,13 +30,13 @@ type waitTimes struct {
 }
 
 var waitProfiles = map[Mode]waitTimes{
-	ModeFast:    {time.Second, 3 * time.Second, time.Second, 500 * time.Millisecond, 8 * time.Second, time.Second},
-	ModeNatural: {2 * time.Second, 5 * time.Second, 2 * time.Second, 500 * time.Millisecond, 8 * time.Second, time.Second},
-	ModeSteady:  {4 * time.Second, 7 * time.Second, 4 * time.Second, 2 * time.Second, 8 * time.Second, time.Second},
+	ModeFast:    {500 * time.Millisecond, time.Second, 800 * time.Millisecond, 500 * time.Millisecond, 4 * time.Second, 500 * time.Millisecond},
+	ModeNatural: {time.Second, 1500 * time.Millisecond, 1200 * time.Millisecond, 500 * time.Millisecond, 5 * time.Second, 800 * time.Millisecond},
+	ModeSteady:  {2 * time.Second, 3 * time.Second, 2 * time.Second, time.Second, 6 * time.Second, time.Second},
 }
 
 var groupWaitProfiles = map[Mode]waitTimes{
-	ModeFast:    waitProfiles[ModeFast],
+	ModeFast:    {time.Second, 3 * time.Second, time.Second, 500 * time.Millisecond, 8 * time.Second, time.Second},
 	ModeNatural: {2500 * time.Millisecond, 6 * time.Second, 2500 * time.Millisecond, time.Second, 10 * time.Second, 2 * time.Second},
 	ModeSteady:  {5 * time.Second, 9 * time.Second, 5 * time.Second, 3 * time.Second, 12 * time.Second, 3500 * time.Millisecond},
 }

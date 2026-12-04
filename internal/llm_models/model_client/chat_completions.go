@@ -282,7 +282,7 @@ func (c *chatCompletionsClient) endpointURL() string {
 }
 
 func (c *chatCompletionsClient) newRequest(ctx context.Context, payload map[string]any, stream bool) (*http.Request, error) {
-	body, err := sonic.Marshal(payload)
+	body, err := sonic.ConfigStd.Marshal(payload)
 	if err != nil {
 		return nil, &ParseError{Message: "序列化 Chat Completions 请求失败", Err: err}
 	}

@@ -345,7 +345,7 @@ func encodeToolArguments(arguments map[string]any) string {
 	if len(arguments) == 0 {
 		return "{}"
 	}
-	encoded, err := sonic.MarshalString(arguments)
+	encoded, err := sonic.ConfigStd.MarshalToString(arguments)
 	if err != nil {
 		return "{}"
 	}
@@ -362,7 +362,7 @@ func maisakaToolInfos(tools []maisaka.ToolSpec) ([]*schema.ToolInfo, error) {
 		if len(parameters) == 0 {
 			parameters = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
-		encoded, err := sonic.Marshal(parameters)
+		encoded, err := sonic.ConfigStd.Marshal(parameters)
 		if err != nil {
 			return nil, fmt.Errorf("编码工具 %s 参数结构失败: %w", spec.Name, err)
 		}

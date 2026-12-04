@@ -127,6 +127,7 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 	}
 	var hits []MemoryHit
 	var err error
+	var impressionElapsed time.Duration
 	var searchStarted time.Time
 	if i.CurrentSessionIsGroup {
 		recentSearch, ok := i.Service.(HeuristicRecentGroupMemorySearchService)
@@ -136,15 +137,21 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 		searchStarted = time.Now()
 		hits, err = recentSearch.SearchRecentGroupMemory(ctx, filtered, searchLimit)
 	} else {
+		impressionStarted := time.Now()
 		impression, impressionErr := i.Service.BuildChatImpression(ctx, filtered)
+		impressionElapsed = time.Since(impressionStarted)
 		if impressionErr != nil || strings.TrimSpace(impression) == "" {
 			return ""
 		}
 		searchStarted = time.Now()
 		hits, err = i.Service.SearchRelatedMemory(ctx, impression, searchLimit)
 	}
-	zap.L().Debug("启发式记忆检索耗时", zap.Duration("elapsed", time.Since(searchStarted)),
-		zap.Bool("group", i.CurrentSessionIsGroup), zap.Bool("failed", err != nil))
+	zap.L().Info("启发式记忆检索耗时",
+		zap.Int64("impression_ms", impressionElapsed.Milliseconds()),
+		zap.Int64("search_ms", time.Since(searchStarted).Milliseconds()),
+		zap.Int("hits", len(hits)),
+		zap.Bool("group", i.CurrentSessionIsGroup),
+		zap.Bool("failed", err != nil))
 	if err != nil || len(hits) == 0 {
 		return ""
 	}

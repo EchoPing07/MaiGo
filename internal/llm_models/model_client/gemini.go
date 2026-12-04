@@ -206,7 +206,7 @@ func (c *geminiClient) resolveModel(options *model.Options) (string, bool) {
 }
 
 func (c *geminiClient) post(parentCtx, reqCtx context.Context, modelName string, payload map[string]any, stream bool) ([]byte, error) {
-	body, err := sonic.Marshal(payload)
+	body, err := sonic.ConfigStd.Marshal(payload)
 	if err != nil {
 		return nil, &ParseError{Message: "序列化 Gemini 请求失败", Err: err}
 	}
@@ -236,7 +236,7 @@ func (c *geminiClient) post(parentCtx, reqCtx context.Context, modelName string,
 
 // openStream 建立 SSE 连接；HTTP 非 2xx 与连接错误在建流阶段上抛
 func (c *geminiClient) openStream(parentCtx, reqCtx context.Context, modelName string, payload map[string]any) (*http.Response, error) {
-	body, err := sonic.Marshal(payload)
+	body, err := sonic.ConfigStd.Marshal(payload)
 	if err != nil {
 		return nil, &ParseError{Message: "序列化 Gemini 流式请求失败", Err: err}
 	}

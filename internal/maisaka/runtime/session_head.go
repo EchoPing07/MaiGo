@@ -52,7 +52,9 @@ func (a *Agent) assembleMessages(ctx context.Context, session *Session) ([]*sche
 		}
 	}
 	messages = a.refreshJargonReference(ctx, session, messages)
-	messages = a.refreshExpressionHabits(ctx, session, messages)
+	if session.MaisakaRuntime() == nil || session.MaisakaRuntime().Engine() == nil {
+		messages = a.refreshExpressionHabits(ctx, session, messages)
+	}
 	messages = a.refreshFocusContext(ctx, session, messages)
 	transcriptIDs = make([]uint, 0, len(messages))
 	for _, message := range messages {

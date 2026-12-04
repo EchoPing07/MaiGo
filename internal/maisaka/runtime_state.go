@@ -726,6 +726,7 @@ func (r *Runtime) DiscoveredDeferredToolSpecs() []ToolSpec {
 			out = append(out, spec)
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

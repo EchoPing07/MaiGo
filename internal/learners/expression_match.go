@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -227,7 +228,16 @@ func recordsToExpressionPicks(rows []ExpressionRecord) []ExpressionPick {
 }
 
 func touchExpressionLastActive(ctx context.Context, store Store, ids []uint) {
-	if len(ids) == 0 {
+	if store == nil || len(ids) == 0 {
+		return
+	}
+	if _, isGORM := store.(*GORMStore); isGORM {
+		copied := append([]uint(nil), ids...)
+		go func() {
+			touchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			_ = store.TouchExpressionLastActive(touchCtx, copied)
+		}()
 		return
 	}
 	_ = store.TouchExpressionLastActive(ctx, ids)

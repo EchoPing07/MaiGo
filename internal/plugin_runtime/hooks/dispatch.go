@@ -202,6 +202,18 @@ func (r *Registry) Subscriptions(hookName string) []Subscription {
 	return r.snapshotSubscriptions(name)
 }
 
+// HasSubscriptions 报告指定 Hook 是否存在任何已登记订阅
+func (r *Registry) HasSubscriptions(hookName string) bool {
+	name := strings.TrimSpace(hookName)
+	if name == "" {
+		return false
+	}
+	r.mu.RLock()
+	has := len(r.subscriptions[name]) > 0
+	r.mu.RUnlock()
+	return has
+}
+
 // Emit 触发命名 Hook：进程内回调 fan-out，插件运行时已连接时经 bridge 发送 plugin.invoke_hook
 func (r *Registry) Emit(ctx context.Context, bridge RunnerBridge, hookName string, kwargs map[string]any) DispatchResult {
 	return r.EmitFiltered(ctx, bridge, hookName, kwargs, nil)

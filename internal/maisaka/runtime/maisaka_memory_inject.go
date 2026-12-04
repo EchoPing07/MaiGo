@@ -12,19 +12,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"MaiGo/internal/A_memorix"
 	"MaiGo/internal/common/database"
 	maibotcfg "MaiGo/internal/config/maibot"
-	"MaiGo/internal/llm_models/contract"
 	"MaiGo/internal/maisaka"
 	maisakamemory "MaiGo/internal/maisaka/memory"
-	"MaiGo/internal/prompt"
 
 	"github.com/bytedance/sonic"
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 )
 
@@ -129,65 +124,24 @@ func (a *Agent) buildMaisakaPlannerExtraInjections(session *Session) func(contex
 	}
 }
 
-// agentHeuristicMemoryService 把 A_Memorix 检索与 utils 模型接到启发式注入器
+// agentHeuristicMemoryService 把 A_Memorix 检索接到启发式注入器
 type agentHeuristicMemoryService struct {
 	agent   *Agent
 	session *Session
 }
 
-// heuristicImpressionMessages 对齐 Python generate_response(prompt)：只发送一条 user 消息
-func heuristicImpressionMessages(rendered string) []*schema.AgenticMessage {
-	return []*schema.AgenticMessage{schema.UserAgenticMessage(rendered)}
-}
-
-func (s *agentHeuristicMemoryService) BuildChatImpression(ctx context.Context, messages []maisaka.ContextMessage) (string, error) {
-	started := time.Now()
+// BuildChatImpression 直接从近期消息正文抽取检索印象，避免在 Planner 主链路上同步阻塞等待模型总结
+func (s *agentHeuristicMemoryService) BuildChatImpression(_ context.Context, messages []maisaka.ContextMessage) (string, error) {
 	instance := s.agent.instanceConfig()
 	if instance == nil {
 		return "", fmt.Errorf("实例配置未就绪")
 	}
-	integration := instance.Bot.AMemorix.Integration
-	windowSize := firstPositiveInt(integration.HeuristicMemoryRecallWindowSize, defaultHeuristicWindowSize)
+	windowSize := firstPositiveInt(instance.Bot.AMemorix.Integration.HeuristicMemoryRecallWindowSize, defaultHeuristicWindowSize)
 	recent := messages
 	if len(recent) > windowSize {
 		recent = recent[len(recent)-windowSize:]
 	}
-	manager, err := prompt.NewManager()
-	if err != nil {
-		return "", fmt.Errorf("加载启发式记忆提示词失败: %w", err)
-	}
-	if strings.TrimSpace(instance.Dir) != "" {
-		if loadErr := manager.LoadFromDir(prompt.CustomPromptsRoot(instance.Dir)); loadErr != nil {
-			zap.L().Warn("加载实例启发式记忆提示词失败", zap.Error(loadErr))
-		}
-	}
-	rendered, err := manager.LoadPrompt("heuristic_memory_impression", prompt.InitialLocale(), map[string]string{
-		"chat_identity":  s.chatIdentity(),
-		"message_window": heuristicMessageWindow(recent),
-	})
-	if err != nil {
-		return "", fmt.Errorf("渲染启发式记忆提示词失败: %w", err)
-	}
-	model := s.impressionModel(ctx)
-	if model == nil {
-		return heuristicLocalImpression(recent), nil
-	}
-	modelCtx, recorder := contract.EnsureAttemptRecorder(ctx)
-	modelStarted := time.Now()
-	response, err := model.Generate(modelCtx, heuristicImpressionMessages(rendered))
-	zap.L().Debug("启发式记忆印象生成耗时",
-		zap.String("request_id", recorder.RequestID),
-		zap.Duration("preparation", modelStarted.Sub(started)),
-		zap.Duration("model_request", time.Since(modelStarted)),
-		zap.Bool("failed", err != nil))
-	if err != nil {
-		return "", fmt.Errorf("启发式记忆印象生成失败: %w", err)
-	}
-	impression := strings.TrimSpace(maisakaResponseFromAgentic(response).Content)
-	if impression == "" {
-		return "", fmt.Errorf("启发式记忆印象为空")
-	}
-	return impression, nil
+	return heuristicLocalImpression(recent), nil
 }
 
 func (s *agentHeuristicMemoryService) SearchRelatedMemory(ctx context.Context, impression string, limit int) ([]maisakamemory.MemoryHit, error) {
@@ -372,77 +326,29 @@ func heuristicHitHasScopeHint(hit maisakamemory.MemoryHit) bool {
 	return strings.HasPrefix(source, maisakamemory.SourceChatSummaryPrefix) || strings.HasPrefix(source, maisakamemory.SourcePersonFactPrefix)
 }
 
-func (s *agentHeuristicMemoryService) chatIdentity() string {
-	session := s.session
-	parts := []string{"chat_type: private", "platform: " + sessionPlatform(session, s.agent)}
-	if session != nil && session.kind == "group" {
-		parts[0] = "chat_type: group"
-		parts = append(parts, "group_id: "+strconv.FormatInt(session.targetID, 10))
-	} else if session != nil {
-		parts = append(parts, "user_id: "+strconv.FormatInt(session.targetID, 10))
-	}
-	parts = append(parts, "display_name: "+sessionIDForSession(session))
-	return strings.Join(parts, "\n")
-}
-
-func (s *agentHeuristicMemoryService) impressionModel(ctx context.Context) model.AgenticModel {
-	if generation := generationFrom(ctx); generation != nil {
-		if generation.utilsModel != nil {
-			return generation.utilsModel
+// heuristicLocalImpression 从近期真实聊天消息正文拼装检索查询，剥离 Planner XML 前缀
+func heuristicLocalImpression(messages []maisaka.ContextMessage) string {
+	const maxItems = 6
+	collected := make([]string, 0, maxItems)
+	for index := len(messages) - 1; index >= 0 && len(collected) < maxItems; index-- {
+		message := messages[index]
+		if !replyerHistoryMessageAllowed(message) {
+			continue
 		}
-		if generation.model != nil {
-			return generation.model
-		}
-	}
-	if generation := s.agent.currentGeneration(); generation != nil {
-		if generation.utilsModel != nil {
-			return generation.utilsModel
-		}
-		return generation.model
-	}
-	return nil
-}
-
-// heuristicMessageWindow 把最近消息压成提示词窗口文本
-func heuristicMessageWindow(messages []maisaka.ContextMessage) string {
-	lines := make([]string, 0, len(messages))
-	for _, message := range messages {
-		text := strings.TrimSpace(message.Content)
+		text := strings.TrimSpace(replyerHistoryContent(message))
 		if text == "" {
 			continue
 		}
 		text = strings.ReplaceAll(strings.ReplaceAll(text, "\r", " "), "\n", " ")
-		runes := []rune(text)
-		if len(runes) > 220 {
-			text = strings.TrimRight(string(runes[:220]), " ") + "..."
+		if runes := []rune(text); len(runes) > 160 {
+			text = strings.TrimRight(string(runes[:160]), " ")
 		}
-		sender := message.MetadataString("sender_name")
-		if strings.TrimSpace(sender) == "" {
-			sender = firstNonEmptyString(message.UserID, "unknown_user")
-		}
-		lines = append(lines, "- "+sender+": "+text)
+		collected = append(collected, text)
 	}
-	if len(lines) == 0 {
-		return "no text messages available"
+	for left, right := 0, len(collected)-1; left < right; left, right = left+1, right-1 {
+		collected[left], collected[right] = collected[right], collected[left]
 	}
-	return strings.Join(lines, "\n")
-}
-
-// heuristicLocalImpression 模型不可用时的本地退化印象，只使用消息原文
-func heuristicLocalImpression(messages []maisaka.ContextMessage) string {
-	lines := make([]string, 0, 6)
-	start := len(messages) - 6
-	if start < 0 {
-		start = 0
-	}
-	for _, message := range messages[start:] {
-		text := strings.TrimSpace(message.Content)
-		if text == "" {
-			continue
-		}
-		lines = append(lines, text)
-	}
-	return strings.Join(lines, " / ")
+	return strings.Join(collected, " / ")
 }
 
 func firstPositiveInt(value, fallback int) int {

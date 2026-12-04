@@ -100,7 +100,7 @@ func (s *InMemoryExpressionVectorStore) Upsert(id uint, sessionID string, vector
 		vector:    vec,
 	}
 	s.mu.Unlock()
-	s.invalidateClusters()
+	s.assignClusterIncrementally(id, vec)
 }
 
 // UpsertExpression 写入向量并保留 WebUI 聚类所需的表达元数据
@@ -120,7 +120,7 @@ func (s *InMemoryExpressionVectorStore) UpsertExpression(meta ExpressionVectorMe
 		vector:     vec,
 	}
 	s.mu.Unlock()
-	s.invalidateClusters()
+	s.assignClusterIncrementally(meta.ID, vec)
 }
 
 func (s *InMemoryExpressionVectorStore) Remove(id uint) {
@@ -130,7 +130,7 @@ func (s *InMemoryExpressionVectorStore) Remove(id uint) {
 	s.mu.Lock()
 	delete(s.entries, id)
 	s.mu.Unlock()
-	s.invalidateClusters()
+	s.removeClusterEntry(id)
 }
 
 func (s *InMemoryExpressionVectorStore) Len() int {
@@ -232,6 +232,34 @@ func (s *InMemoryExpressionVectorStore) ReplaceWithClusters(items []persistentEx
 		s.clusterDirty = true
 	}
 	s.clusterMu.Unlock()
+}
+
+// SetClusterState 用已维护的簇划分与簇中心更新内存聚类状态，避免检索热路径同步重跑 k-means
+func (s *InMemoryExpressionVectorStore) SetClusterState(labels map[uint]int, centers [][]float32, dimension int) {
+	if s == nil {
+		return
+	}
+	s.clusterMu.Lock()
+	defer s.clusterMu.Unlock()
+	if len(centers) == 0 || len(labels) == 0 || dimension <= 0 {
+		s.clusterState = nil
+		s.clusterDirty = true
+		return
+	}
+	copiedLabels := make(map[uint]int, len(labels))
+	for id, label := range labels {
+		copiedLabels[id] = label
+	}
+	copiedCenters := make([][]float32, len(centers))
+	for i, center := range centers {
+		copiedCenters[i] = append([]float32(nil), center...)
+	}
+	s.clusterState = &expressionVectorClusterState{
+		labels:    copiedLabels,
+		centers:   copiedCenters,
+		dimension: dimension,
+	}
+	s.clusterDirty = false
 }
 
 // snapshotItems 按 ID 导出落盘条目，向量在写入索引后只读。

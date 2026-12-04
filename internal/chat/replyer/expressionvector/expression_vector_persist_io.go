@@ -522,6 +522,7 @@ func (s *PersistentExpressionVectorStore) saveLocked() error {
 	if err := s.writeExpressionVectorIndexLocked(activeMarker, now); err != nil {
 		return err
 	}
+	s.mem.SetClusterState(labels, centers, dimension)
 	s.pendingClusterChanges = nil
 	s.forceClusterRebuild = false
 	return nil

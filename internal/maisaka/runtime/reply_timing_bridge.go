@@ -181,15 +181,15 @@ func (a *Agent) observeInboundDebounce(msg *onebot.ConversationMessage) {
 }
 
 func (a *Agent) messageQuietRemaining(kind string, targetID int64, fallbackReceivedAt time.Time) time.Duration {
-	mode := a.groupDebounceMode()
-	if kind == memory.ConversationKindPrivate {
-		mode = a.privateDebounceMode()
-	}
-	if mode != debounce.ModeOff {
-		remain := a.turnSchedule.debounceRemaining(kind, targetID, time.Now())
-		if remain > 0 {
-			return remain
+	if a.instanceBotConfig() != nil {
+		mode := a.groupDebounceMode()
+		if kind == memory.ConversationKindPrivate {
+			mode = a.privateDebounceMode()
 		}
+		if mode == debounce.ModeOff {
+			return 0
+		}
+		return a.turnSchedule.debounceRemaining(kind, targetID, time.Now())
 	}
 	debounceMS := config.Snapshot().Agent.ThinkDebounceMS
 	if debounceMS <= 0 {

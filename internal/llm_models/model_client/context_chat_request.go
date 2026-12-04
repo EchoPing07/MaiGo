@@ -233,7 +233,7 @@ func chatAssistantContextArguments(call *ContextToolCall) string {
 	if call == nil || len(call.Args) == 0 {
 		return "{}"
 	}
-	encoded, err := sonic.Marshal(call.Args)
+	encoded, err := sonic.ConfigStd.Marshal(call.Args)
 	if err != nil {
 		return "{}"
 	}

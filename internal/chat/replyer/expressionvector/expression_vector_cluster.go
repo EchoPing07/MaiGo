@@ -152,7 +152,27 @@ func (s *InMemoryExpressionVectorStore) clusterStateFor(entries []expressionVect
 	if len(entries) > 0 {
 		dimension = len(entries[0].vector)
 	}
-	if !s.clusterDirty && s.clusterState != nil && len(s.clusterState.labels) == len(entries) && s.clusterState.dimension == dimension {
+	if !s.clusterDirty && s.clusterState != nil && len(s.clusterState.centers) > 0 && s.clusterState.dimension == dimension {
+		var nextLabels map[uint]int
+		for _, entry := range entries {
+			if _, ok := s.clusterState.labels[entry.id]; ok {
+				continue
+			}
+			if nextLabels == nil {
+				nextLabels = make(map[uint]int, len(s.clusterState.labels)+4)
+				for id, label := range s.clusterState.labels {
+					nextLabels[id] = label
+				}
+			}
+			nextLabels[entry.id] = selectNearestExpressionVectorCluster(entry.vector, s.clusterState.centers)
+		}
+		if nextLabels != nil {
+			s.clusterState = &expressionVectorClusterState{
+				labels:    nextLabels,
+				centers:   s.clusterState.centers,
+				dimension: s.clusterState.dimension,
+			}
+		}
 		return s.clusterState
 	}
 	s.clusterState = buildExpressionVectorClusters(entries)
@@ -192,6 +212,60 @@ func (s *InMemoryExpressionVectorStore) invalidateClusters() {
 	s.clusterMu.Lock()
 	s.clusterDirty = true
 	s.clusterMu.Unlock()
+}
+
+// assignClusterIncrementally 增量挂入最近簇中心，避免单条写入让热路径触发全量 k-means
+func (s *InMemoryExpressionVectorStore) assignClusterIncrementally(id uint, vector []float32) {
+	if s == nil || id == 0 || len(vector) == 0 {
+		return
+	}
+	s.clusterMu.Lock()
+	defer s.clusterMu.Unlock()
+	if s.clusterDirty || s.clusterState == nil || len(s.clusterState.centers) == 0 || s.clusterState.dimension != len(vector) {
+		s.clusterDirty = true
+		return
+	}
+	nextLabels := make(map[uint]int, len(s.clusterState.labels)+1)
+	for existingID, label := range s.clusterState.labels {
+		nextLabels[existingID] = label
+	}
+	nextLabels[id] = selectNearestExpressionVectorCluster(vector, s.clusterState.centers)
+	s.clusterState = &expressionVectorClusterState{
+		labels:    nextLabels,
+		centers:   s.clusterState.centers,
+		dimension: s.clusterState.dimension,
+	}
+}
+
+func (s *InMemoryExpressionVectorStore) removeClusterEntry(id uint) {
+	if s == nil || id == 0 {
+		return
+	}
+	s.clusterMu.Lock()
+	defer s.clusterMu.Unlock()
+	if s.clusterDirty || s.clusterState == nil {
+		s.clusterDirty = true
+		return
+	}
+	if _, ok := s.clusterState.labels[id]; !ok {
+		return
+	}
+	if len(s.clusterState.labels) <= 1 {
+		s.clusterState = nil
+		s.clusterDirty = true
+		return
+	}
+	nextLabels := make(map[uint]int, len(s.clusterState.labels)-1)
+	for existingID, label := range s.clusterState.labels {
+		if existingID != id {
+			nextLabels[existingID] = label
+		}
+	}
+	s.clusterState = &expressionVectorClusterState{
+		labels:    nextLabels,
+		centers:   s.clusterState.centers,
+		dimension: s.clusterState.dimension,
+	}
 }
 
 // buildExpressionVectorClusters 在归一化向量上执行确定性 cosine k-means

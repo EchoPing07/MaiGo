@@ -45,6 +45,19 @@ func selectExpressionCandidatesWithHookArgs(
 	candidates []ExpressionPick,
 	picker func(ctx context.Context, candidates []ExpressionPick) []ExpressionPick,
 ) (ExpressionSelectionResult, bool) {
+	if !hooks.HasGlobalHandlers(hookExpressionSelectBeforeSelect) && !hooks.HasGlobalHandlers(hookExpressionSelectAfterSelection) {
+		if len(candidates) == 0 {
+			return ExpressionSelectionResult{}, true
+		}
+		selectedPicks := append([]ExpressionPick(nil), picker(ctx, candidates)...)
+		selectedIDs := expressionPickIDs(selectedPicks)
+		touchExpressionLastActive(ctx, store, selectedIDs)
+		return ExpressionSelectionResult{
+			ExpressionHabits:      BuildExpressionHabitsBlock(selectedPicks),
+			SelectedExpressionIDs: selectedIDs,
+			SelectedExpressions:   selectedPicks,
+		}, true
+	}
 	hookKwargs := expressionSelectionHookKwargs(sessionID, messages, targetMessage, replyReason, replyToolArgs, candidates)
 
 	before := hooks.EmitGlobal(ctx, hookExpressionSelectBeforeSelect, hookKwargs)

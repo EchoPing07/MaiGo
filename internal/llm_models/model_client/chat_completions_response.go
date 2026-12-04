@@ -553,7 +553,7 @@ func chatPythonTypeName(value any) string {
 }
 
 func chatMarshalArguments(arguments map[string]any) string {
-	encoded, err := sonic.Marshal(arguments)
+	encoded, err := sonic.ConfigStd.Marshal(arguments)
 	if err != nil {
 		return "{}"
 	}

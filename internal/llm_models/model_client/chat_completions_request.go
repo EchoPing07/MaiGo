@@ -553,7 +553,7 @@ func chatAssistantArguments(call *schema.FunctionToolCall) string {
 		return raw
 	}
 	if repaired, err := parseChatToolArguments(raw, chatToolArgModeAuto); err == nil {
-		if encoded, marshalErr := sonic.Marshal(repaired); marshalErr == nil {
+		if encoded, marshalErr := sonic.ConfigStd.Marshal(repaired); marshalErr == nil {
 			return string(encoded)
 		}
 	}
@@ -580,7 +580,7 @@ func BuildChatToolDefinitions(tools []*schema.ToolInfo) ([]map[string]any, error
 				return nil, fmt.Errorf("工具 %q 参数 schema 无效: %w", tool.Name, err)
 			}
 			if jsonSchema != nil {
-				encoded, err := sonic.Marshal(jsonSchema)
+				encoded, err := sonic.ConfigStd.Marshal(jsonSchema)
 				if err != nil {
 					return nil, err
 				}
