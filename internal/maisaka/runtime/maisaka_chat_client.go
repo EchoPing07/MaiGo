@@ -86,10 +86,7 @@ func (c *maisakaChatClient) Chat(ctx context.Context, request maisaka.ChatReques
 		}
 	}
 	ctx = llm.WithModelUsageMetadata(ctx, request.ModelTaskName, request.RequestKind, request.SessionID)
-	var selection *llm.SuccessfulModel
-	if request.RequestKind == "planner" {
-		ctx, selection = llm.WithSuccessfulModel(ctx)
-	}
+	ctx, selection := llm.WithSuccessfulModel(ctx)
 	started := time.Now()
 	var reply *schema.AgenticMessage
 	var err error
@@ -109,20 +106,32 @@ func (c *maisakaChatClient) Chat(ctx context.Context, request maisaka.ChatReques
 	}
 	response := maisakaResponseFromAgentic(reply)
 	response.ModelName = c.modelName
-	if selection != nil && selection.Client != nil {
-		response.ModelName = selection.Name
-		response.RequestClient = &maisakaChatClient{model: selection.Client, modelName: selection.Name}
+	if selection != nil {
+		if name := strings.TrimSpace(selection.Name); name != "" {
+			response.ModelName = name
+		}
+		if selection.Client != nil {
+			response.RequestClient = &maisakaChatClient{
+				model:             selection.Client,
+				modelName:         response.ModelName,
+				saveReasoning:     c.saveReasoning,
+				keepPreviewBase64: c.keepPreviewBase64,
+			}
+		}
 	}
 	if c.saveReasoning && request.RequestKind == "planner" {
-		c.savePlannerPreview(ctx, request.SessionID, messages, reply, time.Since(started))
+		c.savePlannerPreview(ctx, request.SessionID, response.ModelName, messages, reply, time.Since(started))
 	}
 	return response, nil
 }
 
 // savePlannerPreview 落盘 Planner 发给模型的内容，沿用推理记录的图片保留设置。
-func (c *maisakaChatClient) savePlannerPreview(ctx context.Context, sessionID string, messages []*schema.AgenticMessage, reply *schema.AgenticMessage, elapsed time.Duration) {
+func (c *maisakaChatClient) savePlannerPreview(ctx context.Context, sessionID, modelName string, messages []*schema.AgenticMessage, reply *schema.AgenticMessage, elapsed time.Duration) {
 	if llm.RequestSnapshotsSuppressed(ctx) {
 		return
+	}
+	if strings.TrimSpace(modelName) == "" {
+		modelName = c.modelName
 	}
 	requestItems, err := modelclient.ContextItemsFromMessages(messages)
 	if err != nil {
@@ -147,7 +156,7 @@ func (c *maisakaChatClient) savePlannerPreview(ctx context.Context, sessionID st
 	payload, err := sonic.Marshal(map[string]any{
 		"schema_version": 6,
 		"request":        map[string]any{"kind": "planner"},
-		"metadata":       map[string]any{"model_name": c.modelName, "duration_ms": elapsed.Milliseconds()},
+		"metadata":       map[string]any{"model_name": modelName, "duration_ms": elapsed.Milliseconds()},
 		"request_items":  llm.SerializeContextItemsSnapshot(requestItems),
 		"output_items":   llm.SerializeContextItemsSnapshot(outputItems),
 	})

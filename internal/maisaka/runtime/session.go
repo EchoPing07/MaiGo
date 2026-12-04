@@ -364,14 +364,39 @@ func (s *Session) ApplyVisibleSeqs(seqs map[uint]uint64) {
 		}
 	}
 	kept := s.pending[:0]
+	moved := false
 	for _, user := range s.pending {
 		if seq, ok := seqs[user.TranscriptID]; ok {
 			s.seen = append(s.seen, sessionEntry{user: user, msg: user.Msg, transcriptID: user.TranscriptID, visibleSeq: seq})
+			moved = true
 			continue
 		}
 		kept = append(kept, user)
 	}
 	s.pending = kept
+	if !moved {
+		return
+	}
+	positions := make([]int, 0, len(seqs))
+	batch := make([]sessionEntry, 0, len(seqs))
+	for i, entry := range s.seen {
+		if entry.transcriptID == 0 {
+			continue
+		}
+		if _, ok := seqs[entry.transcriptID]; ok {
+			positions = append(positions, i)
+			batch = append(batch, entry)
+		}
+	}
+	if len(batch) <= 1 {
+		return
+	}
+	sort.SliceStable(batch, func(i, j int) bool {
+		return batch[i].visibleSeq < batch[j].visibleSeq
+	})
+	for idx, pos := range positions {
+		s.seen[pos] = batch[idx]
+	}
 }
 
 // annotateSessionUserMessage 把会话消息编号与发送者写入模型消息 Extra，

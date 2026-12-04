@@ -985,6 +985,9 @@ func (e *ReasoningEngine) handleToolCalls(ctx context.Context, toolCalls []ToolC
 	replyPause := ""
 	var replyWaitSeconds *int
 	replyPauseCallID := ""
+	if len(toolCalls) > 0 {
+		runtime.emitPlannerProgress(cycleDetail, state, monitorResults, toolCalls[0].CallID)
+	}
 
 	for index, call := range toolCalls {
 		e.logToolCallSource(call, index+1, len(toolCalls))

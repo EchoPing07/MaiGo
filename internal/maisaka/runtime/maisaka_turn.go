@@ -216,6 +216,7 @@ func (a *Agent) executeMaisakaTurn(ctx context.Context, kind string, targetID in
 			pending = append(pending, user)
 		}
 	}
+	initialPending := append([]*sessionUser(nil), pending...)
 	session.markTurnInputs(pending)
 	inputs := maisaka.TurnInputs{
 		Pending: func() bool { return len(session.pendingAfterTurn()) > 0 },
@@ -265,12 +266,11 @@ func (a *Agent) executeMaisakaTurn(ctx context.Context, kind string, targetID in
 		zap.L().Error("Maisaka 主循环思考失败", fields...)
 		return true
 	}
-	persistedIDs := a.persistMaisakaHistory(ctx, session, runtime.DrainTurnTranscript())
+	turnIDs := a.persistMaisakaHistory(ctx, session, runtime.DrainTurnTranscript())
 	a.captureMaisakaSummary(session, runtime.History())
-	if summaryID := a.persistMaisakaSummary(ctx, session); summaryID != 0 {
-		persistedIDs = append(persistedIDs, summaryID)
-	}
-	a.markMaisakaTurnVisible(ctx, session, pending, persistedIDs)
+	summaryID := a.persistMaisakaSummary(ctx, session)
+	orderedIDs := buildMaisakaTurnVisibleIDs(initialPending, turnIDs, pending, summaryID)
+	a.markMaisakaTurnVisible(ctx, session, pending, orderedIDs)
 	if session != nil {
 		a.saveFocusCheckpoint(ctx, session)
 	}
@@ -424,21 +424,70 @@ func (a *Agent) persistMaisakaHistory(ctx context.Context, session *Session, his
 			session.mu.Lock()
 			session.seen = append(session.seen, sessionEntry{msg: msg, transcriptID: entry.ID})
 			session.mu.Unlock()
+		default:
+			if message.TranscriptID != 0 {
+				ids = append(ids, message.TranscriptID)
+			}
 		}
 	}
 	return ids
 }
 
-// markMaisakaTurnVisible 提交本批输入与 assistant 的可见水位，消费待处理队列
-func (a *Agent) markMaisakaTurnVisible(ctx context.Context, session *Session, pending []*sessionUser, assistantIDs []uint) {
+// buildMaisakaTurnVisibleIDs 按本轮真实发生顺序装配可见水位序列：
+// 触发本轮的初始用户消息 -> 本轮轨迹（assistant/tool/guided_reply 及中途收集的新消息） -> 兜底待消费输入 -> 压缩摘要
+func buildMaisakaTurnVisibleIDs(initialPending []*sessionUser, turnIDs []uint, allPending []*sessionUser, summaryID uint) []uint {
+	ids := make([]uint, 0, len(initialPending)+len(turnIDs)+len(allPending)+1)
+	seen := make(map[uint]struct{}, len(initialPending)+len(turnIDs)+len(allPending)+1)
+	appendUnique := func(id uint) {
+		if id == 0 {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, user := range initialPending {
+		if user != nil {
+			appendUnique(user.TranscriptID)
+		}
+	}
+	for _, id := range turnIDs {
+		appendUnique(id)
+	}
+	for _, user := range allPending {
+		if user != nil {
+			appendUnique(user.TranscriptID)
+		}
+	}
+	appendUnique(summaryID)
+	return ids
+}
+
+// markMaisakaTurnVisible 提交本批输入与轮次产出的可见水位，消费待处理队列
+func (a *Agent) markMaisakaTurnVisible(ctx context.Context, session *Session, pending []*sessionUser, orderedIDs []uint) {
 	if session == nil || session.memory == nil {
 		return
 	}
-	ids := make([]uint, 0, len(pending)+len(assistantIDs))
-	ids = append(ids, assistantIDs...)
+	ids := make([]uint, 0, len(orderedIDs)+len(pending))
+	seen := make(map[uint]struct{}, len(orderedIDs)+len(pending))
+	appendUnique := func(id uint) {
+		if id == 0 {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, id := range orderedIDs {
+		appendUnique(id)
+	}
 	for _, user := range pending {
-		if user != nil && user.TranscriptID != 0 {
-			ids = append(ids, user.TranscriptID)
+		if user != nil {
+			appendUnique(user.TranscriptID)
 		}
 	}
 	if len(ids) == 0 {
