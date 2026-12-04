@@ -6,14 +6,14 @@ import (
 	"strings"
 	"sync"
 
-	"MaiGo/internal/plugin_runtime/capabilities"
+	"MaiGo/internal/plugin_runtime/protocol"
 
 	"go.uber.org/zap"
 )
 
 // InboundSink 入站投递面：只允许 ReceiveGatewayMessage
 type InboundSink interface {
-	ReceiveGatewayMessage(ctx context.Context, request capabilities.PluginGatewayInboundRequest, message map[string]any) (bool, map[string]any, error)
+	ReceiveGatewayMessage(ctx context.Context, request protocol.PluginGatewayInboundRequest, message map[string]any) (bool, map[string]any, error)
 }
 
 // Router 事件分派：identity 闸门 + 聊天/notice 入站
@@ -289,7 +289,7 @@ func (r *Router) deliverEvent(ctx context.Context, message map[string]any, exter
 	if r.sink == nil {
 		return fmt.Errorf("入站端口未接线")
 	}
-	request := capabilities.PluginGatewayInboundRequest{
+	request := protocol.PluginGatewayInboundRequest{
 		PluginID:          PluginID,
 		GatewayName:       GatewayName,
 		DriverID:          platformioDriverID(),

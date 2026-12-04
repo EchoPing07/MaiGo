@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -128,6 +130,7 @@ func writeControlResponse(conn net.Conn, payload map[string]any) {
 
 // RunHost 持有工作区运行锁启动宿主，直到信号或控制通道请求关闭
 func RunHost(ctx context.Context, workspace Workspace, confirmed map[string]struct{}) error {
+	applyHostMemoryTuning()
 	// 仅宿主入口提供此标记，Worker 不得自行升级共享环境
 	_ = os.Setenv("MAIBOT_PACKAGE_RUNNER", "1")
 	runLock, err := LockFilePath(filepath.Join(workspace.HostDirectory(), "run.lock"))
@@ -265,6 +268,72 @@ func publishControlDescriptor(path, endpoint string) error {
 		return err
 	}
 	return nil
+}
+
+const (
+	defaultHostMemoryLimitBytes = 40 << 20
+	defaultHostGCPercent        = 50
+)
+
+// applyHostMemoryTuning 为宿主进程收敛独立 GC 水位，不修改环境变量以免影响 Worker。
+func applyHostMemoryTuning() {
+	if raw := strings.TrimSpace(os.Getenv("MAIGO_HOST_GOMEMLIMIT")); raw != "" {
+		if limit, ok := parseMemoryLimitBytes(raw); ok {
+			debug.SetMemoryLimit(limit)
+		}
+	} else {
+		current := debug.SetMemoryLimit(-1)
+		if current <= 0 || current > defaultHostMemoryLimitBytes {
+			debug.SetMemoryLimit(defaultHostMemoryLimitBytes)
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("MAIGO_HOST_GOGC")); raw != "" {
+		if strings.EqualFold(raw, "off") {
+			debug.SetGCPercent(-1)
+		} else if percent, err := strconv.Atoi(raw); err == nil && percent >= 0 {
+			debug.SetGCPercent(percent)
+		}
+		return
+	}
+	if current := debug.SetGCPercent(-1); current < 0 || current > defaultHostGCPercent {
+		debug.SetGCPercent(defaultHostGCPercent)
+	} else {
+		debug.SetGCPercent(current)
+	}
+}
+
+func parseMemoryLimitBytes(raw string) (int64, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return 0, false
+	}
+	suffixes := []struct {
+		unit string
+		mult int64
+	}{
+		{"GiB", 1 << 30},
+		{"MiB", 1 << 20},
+		{"KiB", 1 << 10},
+		{"GB", 1000 * 1000 * 1000},
+		{"MB", 1000 * 1000},
+		{"KB", 1000},
+		{"B", 1},
+	}
+	for _, entry := range suffixes {
+		if strings.HasSuffix(value, entry.unit) {
+			num := strings.TrimSpace(strings.TrimSuffix(value, entry.unit))
+			n, err := strconv.ParseInt(num, 10, 64)
+			if err != nil || n <= 0 {
+				return 0, false
+			}
+			return n * entry.mult, true
+		}
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // ControlRequest 连接运行中的宿主执行一次控制请求

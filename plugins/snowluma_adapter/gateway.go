@@ -7,14 +7,14 @@ import (
 	"time"
 
 	"MaiGo/internal/platform_io"
-	"MaiGo/internal/plugin_runtime/capabilities"
+	"MaiGo/internal/plugin_runtime/protocol"
 	"MaiGo/plugins/sdk"
 	"MaiGo/plugins/snowluma_adapter/driver"
 )
 
 type gatewaySink struct{ host sdk.Context }
 
-func (s gatewaySink) ReceiveGatewayMessage(ctx context.Context, request capabilities.PluginGatewayInboundRequest, message map[string]any) (bool, map[string]any, error) {
+func (s gatewaySink) ReceiveGatewayMessage(ctx context.Context, request protocol.PluginGatewayInboundRequest, message map[string]any) (bool, map[string]any, error) {
 	host := s.host
 	host.Context = ctx
 	return host.RouteMessage(message, sdk.RouteMessageOptions{

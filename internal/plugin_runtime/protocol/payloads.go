@@ -143,3 +143,16 @@ type RunnerLogEntry struct {
 	ExceptionText string  `json:"exception_text"`
 	LogColorInHex *string `json:"log_color_in_hex"`
 }
+
+// PluginGatewayInboundRequest 插件消息网关注入入站消息时的路由归属
+type PluginGatewayInboundRequest struct {
+	PluginID          string
+	GatewayName       string
+	DriverID          string
+	Platform          string
+	AccountID         string
+	Scope             string
+	ExternalMessageID string
+	DedupeKey         string
+	RouteMetadata     map[string]any
+}

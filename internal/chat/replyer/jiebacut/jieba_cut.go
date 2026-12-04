@@ -5,12 +5,7 @@
 //   - re_skip_default : (\r\n|\s)
 //   - get_DAG / calc / __cut_DAG 逐行对应
 //   - DefaultDictionary 对应模块级 dt=Tokenizer()
-//
-// HMM 未登录词切分复用 github.com/wangbin/jiebago/finalseg 的 __cut（与 jieba finalseg 同源），
-// 但**不复用**它的分块正则：jiebago 的 reSkip 是 (\d+\.\d+|[a-zA-Z0-9]+)，
-// Python 是 ([a-zA-Z0-9]+(?:\.\d+)?%?)，且 Python 对非汉字段原样输出不再逐字拆。
-// 直接用 jiebago 的 Cut 会把 "50%" 拆成 "50"/"%"、把 "%-\." 拆成 "%"/"-"/"."
-// 与 Python 不一致，因此见 finalsegCut。
+//   - HMM 未登录词切分见 finalseg.go（懒加载发射概率表，分块正则对齐 Python jieba.finalseg）
 package jiebacut
 
 import (
@@ -28,8 +23,6 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
-
-	"github.com/wangbin/jiebago/finalseg"
 )
 
 //go:embed data/jieba_dict.txt.gz
@@ -449,14 +442,7 @@ func (d *Dictionary) flushBuffer(buf []rune) []string {
 	return out
 }
 
-// Python jieba finalseg 的分块正则，与 jiebago/finalseg 的实现不同：
-//
-//	Python : re_han = ([一-鿕]+)   re_skip = ([a-zA-Z0-9]+(?:\.\d+)?%?)
-//	jiebago: reHan  = \p{Han}+             reSkip  = (\d+\.\d+|[a-zA-Z0-9]+)
-//
-// 直接用 jiebago 的 Cut 会把 "50%" 拆成 "50" + "%"、"v1.2" 拆成 "v1" + "." + "2"，
-// 与 Python 原版不一致。这里按 Python 的正则自行分块，只把纯汉字段交给
-// jiebago 的 HMM（其 __cut 与 jieba finalseg 同源），非汉字段自己处理。
+// finalsegHan / finalsegSkip 对齐 Python jieba.finalseg 的分块正则
 var (
 	finalsegHan  = regexp.MustCompile(`([\x{4E00}-\x{9FD5}]+)`)
 	finalsegSkip = regexp.MustCompile(`([a-zA-Z0-9]+(?:\.[0-9]+)?%?)`)
@@ -470,9 +456,7 @@ func finalsegCut(sentence string) []string {
 	var out []string
 	for _, block := range splitKeepingSeparators(finalsegHan, sentence) {
 		if finalsegHan.MatchString(block) {
-			for word := range finalseg.Cut(block) {
-				out = append(out, word)
-			}
+			out = finalsegCutHan(block, out)
 			continue
 		}
 		for _, piece := range splitKeepingSeparators(finalsegSkip, block) {

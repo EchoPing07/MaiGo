@@ -8,6 +8,7 @@ import (
 	"MaiGo/internal/common/database"
 	"MaiGo/internal/emoji_system"
 	"MaiGo/internal/files"
+	"MaiGo/internal/plugin_runtime/protocol"
 )
 
 // HostCapabilityDeps Host 能力实现依赖
@@ -291,17 +292,7 @@ type PluginGatewayDriverPort interface {
 }
 
 // PluginGatewayInboundRequest 插件消息网关注入入站消息时的路由归属
-type PluginGatewayInboundRequest struct {
-	PluginID          string
-	GatewayName       string
-	DriverID          string
-	Platform          string
-	AccountID         string
-	Scope             string
-	ExternalMessageID string
-	DedupeKey         string
-	RouteMetadata     map[string]any
-}
+type PluginGatewayInboundRequest = protocol.PluginGatewayInboundRequest
 
 // PluginGatewayInboundPort 消息网关入站注入端口
 // 由 Platform IO 实现：先做适配器名单策略与去重，再交给主消息链

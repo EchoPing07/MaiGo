@@ -8,9 +8,19 @@ import (
 	"strings"
 
 	"MaiGo/internal/platform_io/drivers/onebot"
-	"MaiGo/internal/plugin_runtime/capabilities"
 	"MaiGo/plugins/sdk"
 	"MaiGo/plugins/snowluma_adapter/driver"
+)
+
+const (
+	capRuntimeSetStatusBadges     = "runtime.set_status_badges"
+	capComponentEnable            = "component.enable"
+	capComponentDisable           = "component.disable"
+	capMessageGetByID             = "message.get_by_id"
+	capChatOpenSession            = "chat.open_session"
+	capChatGetAllStreams          = "chat.get_all_streams"
+	capMaisakaContextResolveImage = "maisaka.context.resolve_image"
+	capSendForward                = "send.forward"
 )
 
 func (r *adapterRuntime) toolComponents() []sdk.Component {
@@ -87,9 +97,9 @@ func (r *adapterRuntime) updateTools(ctx *sdk.Context, adapter *snowluma.Adapter
 		"list_chat_streams": abilities.EnableForwardTool && extensions,
 		"forward_messages":  abilities.EnableForwardTool && extensions,
 	} {
-		capability := capabilities.CapComponentDisable
+		capability := capComponentDisable
 		if enabled {
-			capability = capabilities.CapComponentEnable
+			capability = capComponentEnable
 		}
 		_, _ = hostCall(ctx, capability, map[string]any{"name": snowluma.PluginID + "." + name, "component_type": "TOOL"})
 	}
@@ -235,7 +245,7 @@ func snowlumaLookup(ctx *sdk.Context, session, id string, includeRaw bool) (sour
 	if id == "" || session == "" {
 		return sourceMessage{}, fmt.Errorf("缺少目标消息 ID 或当前聊天流")
 	}
-	response, err := hostCall(ctx, capabilities.CapMessageGetByID, map[string]any{
+	response, err := hostCall(ctx, capMessageGetByID, map[string]any{
 		"stream_id": session, "message_id": id, "resolve_external_id": true, "include_raw_message": includeRaw,
 	})
 	if err != nil {
@@ -274,14 +284,14 @@ func snowlumaOpenSession(ctx *sdk.Context, adapter *snowluma.Adapter, group, use
 	if group != "" {
 		kind = "group"
 	}
-	return hostCall(ctx, capabilities.CapChatOpenSession, map[string]any{
+	return hostCall(ctx, capChatOpenSession, map[string]any{
 		"chat_type": kind, "group_id": group, "user_id": user, "platform": snowluma.PlatformQQ,
 		"account_id": adapter.Runtime().AccountID(), "scope": adapter.Runtime().Scope(),
 	})
 }
 
 func snowlumaStreams(ctx *sdk.Context) (map[string]any, error) {
-	data, err := hostCall(ctx, capabilities.CapChatGetAllStreams, map[string]any{"platform": snowluma.PlatformQQ})
+	data, err := hostCall(ctx, capChatGetAllStreams, map[string]any{"platform": snowluma.PlatformQQ})
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +385,7 @@ func snowlumaForward(ctx *sdk.Context, adapter *snowluma.Adapter, session string
 				return nil, fmt.Errorf("图片引用必须包含 msg_id 或 media_index，以及非负整数 index")
 			}
 			source := firstText(id, mediaIndex)
-			data, err := hostCall(ctx, capabilities.CapMaisakaContextResolveImage, map[string]any{"stream_id": session, "source_id": source, "index": index})
+			data, err := hostCall(ctx, capMaisakaContextResolveImage, map[string]any{"stream_id": session, "source_id": source, "index": index})
 			image, _ := data["image"].(map[string]any)
 			binary, _ := image["binary_data_base64"].(string)
 			if err != nil || binary == "" {
@@ -390,7 +400,7 @@ func snowlumaForward(ctx *sdk.Context, adapter *snowluma.Adapter, session string
 	if err != nil {
 		return nil, err
 	}
-	if _, err := hostCall(ctx, capabilities.CapSendForward, map[string]any{
+	if _, err := hostCall(ctx, capSendForward, map[string]any{
 		"stream_id": target["stream_id"], "messages": nodes, "storage_message": true, "sync_to_maisaka_history": true,
 	}); err != nil {
 		return nil, err

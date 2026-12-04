@@ -56,13 +56,16 @@ func (m *managedSupervisor) ensure(ctx context.Context) error {
 		m.mu.Unlock()
 		return errors.New("python_bridge 托管已关闭")
 	}
-	command := resolveManagedCommand(m.server.cfg)
+	m.started = true
+	m.mu.Unlock()
+
+	command := resolveManagedCommand(ctx, m.server.cfg)
 	if len(command) == 0 {
+		m.mu.Lock()
+		m.started = false
 		m.mu.Unlock()
 		return errors.New("未找到 python_bridge 入口，请设置 MAIGO_PYTHON_BRIDGE_BIN 或 MAIGO_PYTHON_BRIDGE_DIR")
 	}
-	m.started = true
-	m.mu.Unlock()
 
 	cmd, proc, err := m.spawn(ctx, command)
 	if err != nil {
@@ -253,7 +256,7 @@ func (m *managedSupervisor) environment() []string {
 	return env
 }
 
-func resolveManagedCommand(cfg Config) []string {
+func resolveManagedCommand(ctx context.Context, cfg Config) []string {
 	if bin := strings.TrimSpace(cfg.ManagedBin); bin != "" {
 		if strings.Contains(strings.ToLower(filepath.Base(bin)), "python") {
 			return []string{bin, "-m", "maigo_bridge"}
@@ -266,18 +269,58 @@ func resolveManagedCommand(cfg Config) []string {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "pyproject.toml")); err == nil {
 		if uv, err := exec.LookPath("uv"); err == nil {
+			syncTimeout := cfg.SpawnTimeout
+			if syncTimeout < 2*time.Minute {
+				syncTimeout = 2 * time.Minute
+			}
+			syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
+			defer cancel()
+			if err := syncManagedPythonEnv(syncCtx, uv, dir); err != nil {
+				zap.L().Warn("python_bridge 环境同步失败，尝试继续启动", zap.String("dir", dir), zap.Error(err))
+			}
+			if py := resolveManagedVenvPython(dir); py != "" {
+				return []string{py, "-m", "maigo_bridge"}
+			}
 			return []string{uv, "run", "--locked", "--no-dev", "--project", dir, "python", "-m", "maigo_bridge"}
 		}
 	}
-	for _, candidate := range []string{
-		filepath.Join(dir, ".venv", "Scripts", "python.exe"),
-		filepath.Join(dir, ".venv", "bin", "python"),
-	} {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return []string{candidate, "-m", "maigo_bridge"}
-		}
+	if py := resolveManagedVenvPython(dir); py != "" {
+		return []string{py, "-m", "maigo_bridge"}
 	}
 	return nil
+}
+
+func syncManagedPythonEnv(ctx context.Context, uvBin, dir string) error {
+	cmd := exec.CommandContext(ctx, uvBin, "sync", "--locked", "--no-dev", "--inexact", "--project", dir) // #nosec G204 -- 入口来自运维配置
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func resolveManagedVenvPython(dir string) string {
+	roots := make([]string, 0, 2)
+	if envDir := strings.TrimSpace(os.Getenv("UV_PROJECT_ENVIRONMENT")); envDir != "" {
+		if !filepath.IsAbs(envDir) && dir != "" {
+			envDir = filepath.Join(dir, envDir)
+		}
+		roots = append(roots, envDir)
+	}
+	if dir != "" {
+		roots = append(roots, filepath.Join(dir, ".venv"))
+	}
+	for _, root := range roots {
+		for _, rel := range []string{
+			filepath.Join("Scripts", "python.exe"),
+			filepath.Join("bin", "python"),
+			filepath.Join("bin", "python3"),
+		} {
+			candidate := filepath.Join(root, rel)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
 }
 
 func resolveManagedDir(cfg Config) string {

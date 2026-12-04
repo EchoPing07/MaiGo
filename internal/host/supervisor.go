@@ -527,6 +527,12 @@ func (s *Supervisor) environment(instance *SupervisedBot, endpoint string) []str
 	if _, confirmed := s.upgradeConfirmed[bot.BotID]; confirmed {
 		env = append(env, "MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1")
 	}
+	if limit := strings.TrimSpace(os.Getenv("MAIGO_WORKER_GOMEMLIMIT")); limit != "" {
+		env = append(env, "GOMEMLIMIT="+limit)
+	}
+	if gogc := strings.TrimSpace(os.Getenv("MAIGO_WORKER_GOGC")); gogc != "" {
+		env = append(env, "GOGC="+gogc)
+	}
 	return env
 }
 

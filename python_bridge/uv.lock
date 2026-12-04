@@ -172,7 +172,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "grpcio" },
-    { name = "grpcio-tools" },
     { name = "maibot-plugin-sdk" },
     { name = "packaging" },
     { name = "protobuf" },
@@ -182,6 +181,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "grpcio-tools" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
@@ -189,7 +189,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "grpcio", specifier = ">=1.71" },
-    { name = "grpcio-tools", specifier = ">=1.71" },
     { name = "maibot-plugin-sdk", specifier = "==2.23.0" },
     { name = "packaging", specifier = ">=23" },
     { name = "protobuf", specifier = ">=5.29" },
@@ -199,6 +198,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "grpcio-tools", specifier = ">=1.71" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
 ]

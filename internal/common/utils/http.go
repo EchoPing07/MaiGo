@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
@@ -22,11 +23,25 @@ const (
 )
 
 var (
-	// publicHTTPClient 是公网目标的 HTTP 客户端，代理环境沿用既有行为，TLS 与 HTTP/2 指纹交给 tls-client 维护
-	publicHTTPClient = newPublicHTTPClient(publicProxyFromEnv())
-	// publicDirectHTTPClient 供 loopback/localhost 目标直连，避免本地请求被转发到代理
-	publicDirectHTTPClient = newPublicHTTPClient("")
+	publicHTTPClientOnce       sync.Once
+	publicHTTPClient           tls_client.HttpClient
+	publicDirectHTTPClientOnce sync.Once
+	publicDirectHTTPClient     tls_client.HttpClient
 )
+
+func getPublicHTTPClient() tls_client.HttpClient {
+	publicHTTPClientOnce.Do(func() {
+		publicHTTPClient = newPublicHTTPClient(publicProxyFromEnv())
+	})
+	return publicHTTPClient
+}
+
+func getPublicDirectHTTPClient() tls_client.HttpClient {
+	publicDirectHTTPClientOnce.Do(func() {
+		publicDirectHTTPClient = newPublicHTTPClient("")
+	})
+	return publicDirectHTTPClient
+}
 
 func newPublicHTTPClient(proxy string) tls_client.HttpClient {
 	options := []tls_client.HttpClientOption{
@@ -72,9 +87,9 @@ func durationPtr(value time.Duration) *time.Duration { return &value }
 // loopback/localhost 跳过代理，对齐 net/http ProxyFromEnvironment 的本地地址语义；其他目标保持既有代理行为
 func publicHTTPClientForURL(u *url.URL) tls_client.HttpClient {
 	if isPublicLoopbackHost(u.Hostname()) {
-		return publicDirectHTTPClient
+		return getPublicDirectHTTPClient()
 	}
-	return publicHTTPClient
+	return getPublicHTTPClient()
 }
 
 // isPublicLoopbackHost 判断目标是否为 loopback IP 或 localhost

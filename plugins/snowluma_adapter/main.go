@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"MaiGo/internal/plugin_runtime/capabilities"
 	"MaiGo/plugins/sdk"
 	"MaiGo/plugins/snowluma_adapter/driver"
 
@@ -135,7 +134,7 @@ func (r *adapterRuntime) configure(ctx *sdk.Context) error {
 			defer cancel()
 			callback := host
 			callback.Context = callCtx
-			_, err := hostCall(&callback, capabilities.CapRuntimeSetStatusBadges, map[string]any{"badges": badges})
+			_, err := hostCall(&callback, capRuntimeSetStatusBadges, map[string]any{"badges": badges})
 			return err
 		},
 	})

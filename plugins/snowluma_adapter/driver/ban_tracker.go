@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
 
-	"MaiGo/internal/A_memorix/core/utils"
 	"go.uber.org/zap"
 )
 
@@ -63,11 +63,49 @@ func (b *banTracker) persistLocked() {
 	for _, key := range slices.Sorted(maps.Keys(b.records)) {
 		records = append(records, b.records[key])
 	}
-	if err := utils.AtomicWriteFile(b.path, 0o600, func(out *os.File) error {
+	if err := atomicWriteFile(b.path, 0o600, func(out *os.File) error {
 		return json.NewEncoder(out).Encode(records)
 	}); err != nil {
 		zap.L().Warn("保存 OneBot 禁言状态失败", zap.Error(err))
 	}
+}
+
+func atomicWriteFile(path string, perm os.FileMode, write func(*os.File) error) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := write(tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (b *banTracker) record(payload map[string]any) {

@@ -29,11 +29,11 @@ const DefaultTimeout = 30 * time.Second
 
 const (
 	// maxOpenConns 每份连接句柄的物理连接上限；读写与后台任务可并行取用
-	maxOpenConns = 8
+	maxOpenConns = 4
 	// maxIdleConns 空闲物理连接保留数
-	maxIdleConns = 2
+	maxIdleConns = 1
 	// connMaxIdleTime 空闲物理连接回收时间
-	connMaxIdleTime = 5 * time.Minute
+	connMaxIdleTime = 2 * time.Minute
 )
 
 // managedState 一次顶层事务的受管状态，对齐 Python ManagedSQLiteConnection 实例字段。

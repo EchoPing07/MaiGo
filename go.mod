@@ -111,7 +111,6 @@ require (
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.2
 	github.com/vmihailenco/msgpack/v5 v5.4.1
-	github.com/wangbin/jiebago v0.3.2
 	go.uber.org/zap v1.28.0
 	golang.org/x/image v0.25.0
 	golang.org/x/net v0.59.0
@@ -121,6 +120,7 @@ require (
 	gonum.org/v1/gonum v0.17.0
 	google.golang.org/grpc v1.71.0
 	google.golang.org/protobuf v1.36.6
+	gorm.io/driver/sqlite v1.6.0
 )
 
 require google.golang.org/genproto/googleapis/rpc v0.0.0-20250115164207-1a7da9e5054f // indirect

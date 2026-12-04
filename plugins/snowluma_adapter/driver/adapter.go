@@ -11,7 +11,6 @@ import (
 	"go.uber.org/zap"
 
 	"MaiGo/internal/platform_io"
-	"MaiGo/internal/plugin_runtime/capabilities"
 	"MaiGo/internal/plugin_runtime/protocol"
 )
 
@@ -432,4 +431,4 @@ func (a *Adapter) Dialed() bool {
 }
 
 var _ = protocol.MessageGatewayStateUpdatePayload{}
-var _ = capabilities.PluginGatewayInboundRequest{}
+var _ = protocol.PluginGatewayInboundRequest{}
