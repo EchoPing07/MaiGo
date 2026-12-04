@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 )
@@ -110,6 +111,9 @@ func inheritJargonMigrationGroup(ctx context.Context, q querier, groupID string,
 		WHERE archived=FALSE AND scope_kind='group' AND scope_id=?`, groupID); err != nil {
 		return err
 	}
+	if err := q.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_jargon_join_sources_term ON jargon_join_sources(term)`); err != nil {
+		return err
+	}
 	if err := q.Exec(ctx, `CREATE TEMP TABLE jargon_winners AS
 		SELECT id,term,scope_kind FROM (
 			SELECT j.id,s.term,j.scope_kind,row_number() OVER (PARTITION BY s.term ORDER BY
@@ -152,11 +156,7 @@ func inheritJargonMigrationGroup(ctx context.Context, q querier, groupID string,
 			return err
 		}
 	} else {
-		if err := q.Exec(ctx, `UPDATE jargons AS target SET contributing_chats=(
-			SELECT coalesce(json_group_array(chat),'[]') FROM (
-				SELECT DISTINCT source.scope_id AS chat FROM jargon_join_sources s
-				JOIN jargons source ON source.id=s.id WHERE source.scope_kind='chat' AND s.term=lower(trim(target.content))
-			)) WHERE target.scope_kind='group' AND target.scope_id=?`, groupID); err != nil {
+		if err := updateMigrationContributingChats(ctx, q, groupID); err != nil {
 			return err
 		}
 	}
@@ -170,6 +170,74 @@ func inheritJargonMigrationGroup(ctx context.Context, q querier, groupID string,
 		"DROP TABLE jargon_migration_chats",
 	} {
 		if err := q.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func updateMigrationContributingChats(ctx context.Context, q querier, groupID string) error {
+	rows, err := q.Query(ctx, `SELECT s.term AS term,source.scope_id AS chat
+		FROM jargon_join_sources s JOIN jargons source ON source.id=s.id
+		WHERE source.scope_kind='chat'`)
+	if err != nil {
+		return err
+	}
+	owners := make(map[string]map[string]struct{})
+	for rows.Next() {
+		var term, chat string
+		if err := rows.Scan(&term, &chat); err != nil {
+			rows.Close()
+			return err
+		}
+		if owners[term] == nil {
+			owners[term] = make(map[string]struct{})
+		}
+		owners[term][chat] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	targets, err := q.Query(ctx, `SELECT id,lower(trim(content)) FROM jargons
+		WHERE scope_kind='group' AND scope_id=?`, groupID)
+	if err != nil {
+		return err
+	}
+	type targetRow struct {
+		id   int64
+		term string
+	}
+	targetList := make([]targetRow, 0)
+	for targets.Next() {
+		var row targetRow
+		if err := targets.Scan(&row.id, &row.term); err != nil {
+			targets.Close()
+			return err
+		}
+		targetList = append(targetList, row)
+	}
+	if err := targets.Err(); err != nil {
+		targets.Close()
+		return err
+	}
+	if err := targets.Close(); err != nil {
+		return err
+	}
+	for _, target := range targetList {
+		chats := make([]string, 0, len(owners[target.term]))
+		for chat := range owners[target.term] {
+			chats = append(chats, chat)
+		}
+		sort.Strings(chats)
+		raw, err := json.Marshal(chats)
+		if err != nil {
+			return err
+		}
+		if err := q.Exec(ctx, "UPDATE jargons SET contributing_chats=? WHERE id=?", string(raw), target.id); err != nil {
 			return err
 		}
 	}
