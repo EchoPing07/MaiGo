@@ -212,16 +212,18 @@ func buildExpressionVectorClusters(entries []expressionVectorClusterSample) *exp
 	}
 	entries = filtered
 	vectors := make([][]float32, len(entries))
+	norms := make([]float32, len(entries))
 	for index, entry := range entries {
-		vectors[index] = normalizeVectorForClustering(entry.vector)
+		vectors[index] = entry.vector
+		norms[index] = pythonRowL2Norm(entry.vector)
 	}
 	clusterCount := chooseExpressionVectorClusterCount(len(entries), 0)
-	centers := initializeClusterCenters(vectors, clusterCount)
+	centers := initializeClusterCenters(vectors, norms, clusterCount)
 	labels := make([]int, len(vectors))
 	for iteration := 0; iteration < 100; iteration++ {
-		nextLabels := assignClusterLabels(vectors, centers)
-		repairEmptyClusterLabels(nextLabels, vectors, centers)
-		nextCenters := buildClusterCenters(vectors, nextLabels, centers)
+		nextLabels := assignClusterLabels(vectors, norms, centers)
+		repairEmptyClusterLabels(nextLabels, vectors, norms, centers)
+		nextCenters := buildClusterCenters(vectors, norms, nextLabels, centers)
 		converged := true
 		for index := range labels {
 			if labels[index] != nextLabels[index] {
@@ -248,16 +250,16 @@ func buildExpressionVectorClusters(entries []expressionVectorClusterSample) *exp
 
 // initializeClusterCenters 对齐 Python _run_kmeans 的 k-means++ 初始化
 // 使用 numpy PCG64 seed 20260621，首中心 rng.integers(n)，后续按距离概率 rng.choice
-func initializeClusterCenters(vectors [][]float32, clusterCount int) [][]float32 {
-	indices := initializeClusterCenterIndices(vectors, clusterCount)
+func initializeClusterCenters(vectors [][]float32, norms []float32, clusterCount int) [][]float32 {
+	indices := initializeClusterCenterIndices(vectors, norms, clusterCount)
 	centers := make([][]float32, 0, len(indices))
 	for _, index := range indices {
-		centers = append(centers, append([]float32(nil), vectors[index]...))
+		centers = append(centers, normalizeVectorWithNorm(vectors[index], norms[index]))
 	}
 	return centers
 }
 
-func initializeClusterCenterIndices(vectors [][]float32, clusterCount int) []int {
+func initializeClusterCenterIndices(vectors [][]float32, norms []float32, clusterCount int) []int {
 	if len(vectors) == 0 || clusterCount <= 0 {
 		return nil
 	}
@@ -271,9 +273,11 @@ func initializeClusterCenterIndices(vectors [][]float32, clusterCount int) []int
 	first := int(rng.bounded32(uint32(len(vectors) - 1)))
 	indices := make([]int, 0, clusterCount)
 	indices = append(indices, first)
+	centerBuf := make([]float32, len(vectors[first]))
+	normalizeRowInto(centerBuf, vectors[first], norms[first])
 	closestDistances := make([]float32, len(vectors))
 	for index, vector := range vectors {
-		closestDistances[index] = max(1-dotProduct(vector, vectors[first]), 0)
+		closestDistances[index] = max(1-dotProductNormalizedRow(vector, norms[index], centerBuf), 0)
 	}
 	closestDistances[first] = 0
 	selected := make([]bool, len(vectors))
@@ -298,8 +302,9 @@ func initializeClusterCenterIndices(vectors [][]float32, clusterCount int) []int
 		}
 		indices = append(indices, nextIndex)
 		selected[nextIndex] = true
+		normalizeRowInto(centerBuf, vectors[nextIndex], norms[nextIndex])
 		for index, vector := range vectors {
-			distance := max(1-dotProduct(vector, vectors[nextIndex]), 0)
+			distance := max(1-dotProductNormalizedRow(vector, norms[index], centerBuf), 0)
 			if distance < closestDistances[index] {
 				closestDistances[index] = distance
 			}
@@ -344,13 +349,14 @@ func expressionVectorChoice(rng *expressionVectorPCG64, probabilities []float32)
 	return len(cdf) - 1
 }
 
-func assignClusterLabels(vectors, centers [][]float32) []int {
+func assignClusterLabels(vectors [][]float32, norms []float32, centers [][]float32) []int {
 	labels := make([]int, len(vectors))
 	for index, vector := range vectors {
+		norm := norms[index]
 		bestCluster := 0
 		bestScore := float32(math.Inf(-1))
 		for clusterID, center := range centers {
-			score := dotProduct(vector, center)
+			score := dotProductNormalizedRow(vector, norm, center)
 			if score > bestScore {
 				bestScore = score
 				bestCluster = clusterID
@@ -361,7 +367,7 @@ func assignClusterLabels(vectors, centers [][]float32) []int {
 	return labels
 }
 
-func repairEmptyClusterLabels(labels []int, vectors, centers [][]float32) {
+func repairEmptyClusterLabels(labels []int, vectors [][]float32, norms []float32, centers [][]float32) {
 	counts := make([]int, len(centers))
 	for _, label := range labels {
 		if label >= 0 && label < len(counts) {
@@ -378,7 +384,7 @@ func repairEmptyClusterLabels(labels []int, vectors, centers [][]float32) {
 			if counts[label] <= 1 {
 				continue
 			}
-			score := dotProduct(vectors[index], centers[label])
+			score := dotProductNormalizedRow(vectors[index], norms[index], centers[label])
 			if score < donorScore {
 				donorScore = score
 				donorIndex = index
@@ -393,7 +399,7 @@ func repairEmptyClusterLabels(labels []int, vectors, centers [][]float32) {
 	}
 }
 
-func buildClusterCenters(vectors [][]float32, labels []int, previous [][]float32) [][]float32 {
+func buildClusterCenters(vectors [][]float32, norms []float32, labels []int, previous [][]float32) [][]float32 {
 	centers := make([][]float32, len(previous))
 	for clusterID := range centers {
 		center := make([]float32, len(vectors[0]))
@@ -403,8 +409,15 @@ func buildClusterCenters(vectors [][]float32, labels []int, previous [][]float32
 				continue
 			}
 			members++
-			for dimension, value := range vectors[index] {
-				center[dimension] += value
+			norm := norms[index]
+			if norm != 0 {
+				for dimension, value := range vectors[index] {
+					center[dimension] += value / norm
+				}
+			} else {
+				for dimension, value := range vectors[index] {
+					center[dimension] += value
+				}
 			}
 		}
 		if members == 0 {
@@ -417,6 +430,33 @@ func buildClusterCenters(vectors [][]float32, labels []int, previous [][]float32
 		centers[clusterID] = normalizeVectorCenter(center)
 	}
 	return centers
+}
+
+func dotProductNormalizedRow(row []float32, norm float32, unit []float32) float32 {
+	if norm == 0 {
+		return dotProduct(row, unit)
+	}
+	var sum float32
+	for i := range row {
+		sum += (row[i] / norm) * unit[i]
+	}
+	return sum
+}
+
+func normalizeRowInto(dst, row []float32, norm float32) {
+	if norm == 0 {
+		copy(dst, row)
+		return
+	}
+	for i, value := range row {
+		dst[i] = value / norm
+	}
+}
+
+func normalizeVectorWithNorm(vector []float32, norm float32) []float32 {
+	out := make([]float32, len(vector))
+	normalizeRowInto(out, vector, norm)
+	return out
 }
 
 // normalizeVectorForClustering 对齐 Python l2_normalize 的逐行 float32 范数

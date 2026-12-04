@@ -66,7 +66,7 @@ func newConn(path string, timeout time.Duration) (*Conn, error) {
 	}
 	db, err := sqlite.Open(path,
 		fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()),
-		"journal_mode(WAL)", "synchronous(NORMAL)", "cache_size(-8192)",
+		"journal_mode(WAL)", "synchronous(NORMAL)", "cache_size(-2048)",
 		"temp_store(MEMORY)", "foreign_keys(1)")
 	if err != nil {
 		return nil, err

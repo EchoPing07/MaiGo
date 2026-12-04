@@ -85,11 +85,11 @@ func chooseExpressionVectorClusterCount(sampleCount, previousClusterCount int) i
 
 // selectNearestExpressionVectorCluster 对齐 Python _select_nearest_clusters
 func selectNearestExpressionVectorCluster(vector []float32, normalizedCenters [][]float32) int {
-	normalized := normalizeVectorForClustering(vector)
+	norm := pythonRowL2Norm(vector)
 	bestCluster := 0
 	bestScore := float32(-1 << 30)
 	for clusterID, center := range normalizedCenters {
-		score := dotProduct(normalized, center)
+		score := dotProductNormalizedRow(vector, norm, center)
 		if score > bestScore {
 			bestScore = score
 			bestCluster = clusterID
@@ -125,6 +125,10 @@ func compactExpressionVectorClusterLabels(labels []int) []int {
 
 // buildExpressionVectorClusterCenters 按标签计算归一化簇中心，空簇与零向量报错
 func buildExpressionVectorClusterCenters(vectors [][]float32, labels []int, clusterCount int, normalizeRows bool) ([][]float32, error) {
+	return buildExpressionVectorClusterCentersWithNorms(vectors, nil, labels, clusterCount, normalizeRows)
+}
+
+func buildExpressionVectorClusterCentersWithNorms(vectors [][]float32, norms []float32, labels []int, clusterCount int, normalizeRows bool) ([][]float32, error) {
 	centers := make([][]float32, clusterCount)
 	members := make([]int, clusterCount)
 	for index, label := range labels {
@@ -137,7 +141,9 @@ func buildExpressionVectorClusterCenters(vectors [][]float32, labels []int, clus
 		members[label]++
 		vector := vectors[index]
 		var norm float32
-		if normalizeRows {
+		if index < len(norms) {
+			norm = norms[index]
+		} else if normalizeRows {
 			norm = pythonRowL2Norm(vector)
 		}
 		if norm != 0 {
@@ -193,11 +199,15 @@ func rebuildExpressionVectorClusters(entries []expressionVectorClusterSample, pr
 	if len(entries) == 0 {
 		return labels, nil, nil
 	}
-	vectors := expressionVectorClusterVectors(entries)
-	for index, vector := range vectors {
-		if pythonRowL2Norm(vector) == 0 {
-			return nil, nil, fmt.Errorf("表达向量索引包含零向量: id=%d", entries[index].id)
+	vectors := make([][]float32, len(entries))
+	norms := make([]float32, len(entries))
+	for index, entry := range entries {
+		norm := pythonRowL2Norm(entry.vector)
+		if norm == 0 {
+			return nil, nil, fmt.Errorf("表达向量索引包含零向量: id=%d", entry.id)
 		}
+		vectors[index] = entry.vector
+		norms[index] = norm
 	}
 
 	// _choose_cluster_count 始终参考上一次簇数。
@@ -206,7 +216,7 @@ func rebuildExpressionVectorClusters(entries []expressionVectorClusterSample, pr
 	var centers [][]float32
 	if clusterCount == 1 {
 		var err error
-		centers, err = buildExpressionVectorClusterCenters(vectors, assigned, clusterCount, false)
+		centers, err = buildExpressionVectorClusterCentersWithNorms(vectors, norms, assigned, clusterCount, true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -222,15 +232,15 @@ func rebuildExpressionVectorClusters(entries []expressionVectorClusterSample, pr
 			}
 		}
 		if len(centers) == 0 {
-			centers = initializeClusterCenters(vectors, clusterCount)
+			centers = initializeClusterCenters(vectors, norms, clusterCount)
 		}
 
 		var previousLabels []int
 		for iteration := 0; iteration < 100; iteration++ {
-			assigned = assignClusterLabels(vectors, centers)
-			repairEmptyClusterLabels(assigned, vectors, centers)
+			assigned = assignClusterLabels(vectors, norms, centers)
+			repairEmptyClusterLabels(assigned, vectors, norms, centers)
 			var err error
-			centers, err = buildExpressionVectorClusterCenters(vectors, assigned, clusterCount, false)
+			centers, err = buildExpressionVectorClusterCentersWithNorms(vectors, norms, assigned, clusterCount, true)
 			if err != nil {
 				return nil, nil, err
 			}

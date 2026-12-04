@@ -34,7 +34,10 @@ func parseSQLiteDetailedTime(raw string) (time.Time, error) {
 	if value == "" {
 		return time.Time{}, fmt.Errorf("SQLite 时间字段为空")
 	}
-	layouts := []string{
+	if parsed, ok := parseSQLiteDetailedTimeFast(value); ok {
+		return parsed, nil
+	}
+	layouts := [...]string{
 		"2006-01-02 15:04:05.999999999-07:00",
 		"2006-01-02T15:04:05.999999999-07:00",
 		time.RFC3339Nano,
@@ -50,6 +53,81 @@ func parseSQLiteDetailedTime(raw string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("无法解析 SQLite 时间 %q", raw)
+}
+
+func parseSQLiteDetailedTimeFast(s string) (time.Time, bool) {
+	if len(s) < 19 {
+		return time.Time{}, false
+	}
+	if s[4] != '-' || s[7] != '-' || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' {
+		return time.Time{}, false
+	}
+	year, ok1 := parseDigits(s[0:4])
+	month, ok2 := parseDigits(s[5:7])
+	day, ok3 := parseDigits(s[8:10])
+	hour, ok4 := parseDigits(s[11:13])
+	minute, ok5 := parseDigits(s[14:16])
+	second, ok6 := parseDigits(s[17:19])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		return time.Time{}, false
+	}
+	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, false
+	}
+	pos := 19
+	nsec := 0
+	if pos < len(s) && s[pos] == '.' {
+		pos++
+		fracStart := pos
+		scale := 100000000
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			if scale > 0 {
+				nsec += int(s[pos]-'0') * scale
+				scale /= 10
+			}
+			pos++
+		}
+		if pos == fracStart || pos-fracStart > 9 {
+			return time.Time{}, false
+		}
+	}
+	rest := s[pos:]
+	if rest == "" {
+		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.Local), true
+	}
+	if rest == "Z" {
+		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
+	}
+	if len(rest) == 6 && (rest[0] == '+' || rest[0] == '-') && rest[3] == ':' {
+		offH, okH := parseDigits(rest[1:3])
+		offM, okM := parseDigits(rest[4:6])
+		if !okH || !okM || offH > 23 || offM > 59 {
+			return time.Time{}, false
+		}
+		offset := (offH*60 + offM) * 60
+		if rest[0] == '-' {
+			offset = -offset
+		}
+		loc := time.FixedZone("", offset)
+		t := time.Date(year, time.Month(month), day, hour, minute, second, nsec, loc)
+		if _, localOffset := t.In(time.Local).Zone(); localOffset == offset {
+			return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.Local), true
+		}
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func parseDigits(s string) (int, bool) {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, len(s) > 0
 }
 
 func (p *sqliteDetailedProvider) EarliestStatisticsTime(ctx context.Context) (time.Time, bool, error) {
@@ -107,7 +185,18 @@ func (p *sqliteDetailedProvider) UsageSince(ctx context.Context, start time.Time
 		return nil, err
 	}
 	defer rows.Close()
-	out := []DetailedUsage{}
+	out := make([]DetailedUsage, 0, 256)
+	intern := make(map[string]string, 64)
+	internStr := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		if existing, ok := intern[s]; ok {
+			return existing
+		}
+		intern[s] = s
+		return s
+	}
 	var row DetailedUsage
 	var timestamp string
 	for rows.Next() {
@@ -120,6 +209,12 @@ func (p *sqliteDetailedProvider) UsageSince(ctx context.Context, start time.Time
 		if err != nil {
 			return nil, err
 		}
+		row.RequestType = internStr(row.RequestType)
+		row.ProviderName = internStr(row.ProviderName)
+		row.ModelAssignName = internStr(row.ModelAssignName)
+		row.ModelName = internStr(row.ModelName)
+		row.SessionID = internStr(row.SessionID)
+		row.TaskName = internStr(row.TaskName)
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {

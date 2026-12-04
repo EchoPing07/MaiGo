@@ -17,12 +17,12 @@ type CacheInfo struct {
 	RemainingSeconds int  `json:"remaining_seconds"`
 }
 
-// marketCacheEntry 缓存值携带写入时刻。TTL 由调用方按请求传入，
-// 因此条目以 ttlcache.NoTTL 保存、过期判断在 Get 内完成，
-// 与 Python 一样允许同一份缓存上并存不同 TTL 的条目。
+// marketCacheEntry 缓存值携带写入时刻与过期时刻；
+// 按请求 TTL 写入 ttlcache 并调度过期驱逐，同时在 Get 内按调用方 TTL 复检。
 type marketCacheEntry struct {
-	storedAt time.Time
-	value    any
+	storedAt  time.Time
+	expiresAt time.Time
+	value     any
 }
 
 // marketCacheFlight singleflight 的返回值，带上写入时刻供调用方计算剩余时间
@@ -40,10 +40,12 @@ type MarketCache struct {
 	items *ttlcache.Cache[string, marketCacheEntry]
 	group singleflight.Group
 
-	// mu 保护 inflight 与 gen
-	mu       sync.Mutex
-	inflight map[string]struct{}
-	gen      map[string]uint64
+	// mu 保护 inflight、gen 与过期清理定时器
+	mu         sync.Mutex
+	inflight   map[string]struct{}
+	gen        map[string]uint64
+	pruneTimer *time.Timer
+	pruneAt    time.Time
 
 	now func() time.Time
 }
@@ -90,7 +92,7 @@ func (c *MarketCache) Get(key string, loader func() (any, error), ttl time.Durat
 		}
 		// TTL 从拉取完成时计算，慢请求不消耗缓存有效期。
 		storedAt := c.now()
-		c.store(key, generation, storedAt, value)
+		c.store(key, generation, storedAt, ttl, value)
 		return marketCacheFlight{storedAt: storedAt, value: value}, nil
 	})
 	if err != nil {
@@ -140,8 +142,17 @@ func (c *MarketCache) load(key string, ttl time.Duration) (marketCacheEntry, boo
 	if item == nil {
 		return marketCacheEntry{}, false
 	}
+	if item.IsExpired() {
+		c.items.Delete(key)
+		return marketCacheEntry{}, false
+	}
 	entry := item.Value()
-	if c.now().Sub(entry.storedAt) >= ttl {
+	now := c.now()
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		c.items.Delete(key)
+		return marketCacheEntry{}, false
+	}
+	if now.Sub(entry.storedAt) >= ttl {
 		return marketCacheEntry{}, false
 	}
 	return entry, true
@@ -149,13 +160,72 @@ func (c *MarketCache) load(key string, ttl time.Duration) (marketCacheEntry, boo
 
 // store 在代数未变时写入；Invalidate 已把代数推进则丢弃这次结果。
 // 检查与写入在同一把锁内完成，避免 Invalidate 与回填交错。
-func (c *MarketCache) store(key string, generation uint64, storedAt time.Time, value any) {
+func (c *MarketCache) store(key string, generation uint64, storedAt time.Time, ttl time.Duration, value any) {
+	if ttl <= 0 {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gen[key] != generation {
 		return
 	}
-	c.items.Set(key, marketCacheEntry{storedAt: storedAt, value: value}, ttlcache.NoTTL)
+	c.items.Set(key, marketCacheEntry{
+		storedAt:  storedAt,
+		expiresAt: storedAt.Add(ttl),
+		value:     value,
+	}, ttl)
+	c.schedulePruneLocked(ttl)
+}
+
+func (c *MarketCache) schedulePruneLocked(delay time.Duration) {
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	target := time.Now().Add(delay)
+	if c.pruneTimer != nil && !c.pruneAt.IsZero() && !target.Before(c.pruneAt) {
+		return
+	}
+	if c.pruneTimer != nil {
+		c.pruneTimer.Stop()
+	}
+	c.pruneAt = target
+	c.pruneTimer = time.AfterFunc(delay, c.pruneExpired)
+}
+
+func (c *MarketCache) pruneExpired() {
+	c.items.DeleteExpired()
+	now := c.now()
+	var soonest time.Duration
+	hasRemaining := false
+	for _, key := range c.items.Keys() {
+		item := c.items.Get(key)
+		if item == nil {
+			continue
+		}
+		if item.IsExpired() {
+			c.items.Delete(key)
+			continue
+		}
+		entry := item.Value()
+		if !entry.expiresAt.IsZero() {
+			remaining := entry.expiresAt.Sub(now)
+			if remaining <= 0 {
+				c.items.Delete(key)
+				continue
+			}
+			if !hasRemaining || remaining < soonest {
+				soonest = remaining
+				hasRemaining = true
+			}
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneTimer = nil
+	c.pruneAt = time.Time{}
+	if hasRemaining {
+		c.schedulePruneLocked(soonest)
+	}
 }
 
 func (c *MarketCache) info(ttl time.Duration, storedAt time.Time, hit, shared bool) CacheInfo {

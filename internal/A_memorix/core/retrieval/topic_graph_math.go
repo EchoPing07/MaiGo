@@ -247,6 +247,30 @@ func populationStd(values []float64) float64 {
 	return math.Sqrt(variance / float64(len(values)))
 }
 
+func populationStdDenseMasked(matrix *denseMatrix, valid []int) float64 {
+	total := len(valid) * matrix.cols
+	if total == 0 {
+		return 0
+	}
+	mean := 0.0
+	for _, row := range valid {
+		values := matrix.row(row)
+		for _, value := range values {
+			mean += float64(value)
+		}
+	}
+	mean /= float64(total)
+	variance := 0.0
+	for _, row := range valid {
+		values := matrix.row(row)
+		for _, value := range values {
+			delta := float64(value) - mean
+			variance += delta * delta
+		}
+	}
+	return math.Sqrt(variance / float64(total))
+}
+
 func quantilesPerRow(sims []float64, rows, cols int, q float64) []float64 {
 	out := make([]float64, rows)
 	if cols == 0 {
@@ -285,11 +309,17 @@ func deterministicSampleIndices(total, maxCount int) []int {
 
 func softmaxRows(sims []float64, rows, cols int, temperature float64) []float64 {
 	out := make([]float64, rows*cols)
+	copy(out, sims[:rows*cols])
+	softmaxRowsInPlace(out, rows, cols, temperature)
+	return out
+}
+
+func softmaxRowsInPlace(values []float64, rows, cols int, temperature float64) {
 	if cols == 0 {
-		return out
+		return
 	}
 	for i := 0; i < rows; i++ {
-		base := sims[i*cols : (i+1)*cols]
+		base := values[i*cols : (i+1)*cols]
 		maxValue := base[0]
 		for _, value := range base[1:] {
 			if value > maxValue {
@@ -306,17 +336,16 @@ func softmaxRows(sims []float64, rows, cols int, temperature float64) []float64 
 				shifted = 0
 			}
 			weight := math.Exp(shifted)
-			out[i*cols+j] = weight
+			base[j] = weight
 			sum += weight
 		}
 		if sum < 1e-8 {
 			sum = 1e-8
 		}
 		for j := 0; j < cols; j++ {
-			out[i*cols+j] /= sum
+			base[j] /= sum
 		}
 	}
-	return out
 }
 
 func parallelFor(total int, fn func(start, end int)) {
