@@ -10,9 +10,9 @@ import (
 	"sync"
 
 	"MaiGo/internal/common/database"
+	"MaiGo/internal/common/media"
 
 	"github.com/disintegration/imaging"
-	genwebp "github.com/gen2brain/webp"
 )
 
 const (
@@ -71,7 +71,7 @@ func GenerateThumbnail(sourcePath, hash string) (string, error) {
 		_ = tmp.Close()
 		_ = os.Remove(tmp.Name())
 	}()
-	if err := genwebp.Encode(tmp, resized, genwebp.Options{Quality: thumbnailQuality}); err != nil {
+	if err := media.EncodeWebP(tmp, resized, thumbnailQuality); err != nil {
 		return "", err
 	}
 	if err := tmp.Close(); err != nil {

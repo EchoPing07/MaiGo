@@ -17,8 +17,10 @@ import (
 	"strings"
 	"time"
 
+	"MaiGo/internal/common/media"
+
 	"github.com/disintegration/imaging"
-	"github.com/gen2brain/webp"
+	xwebp "golang.org/x/image/webp"
 )
 
 const maxConvertedBytes = 50 << 20
@@ -140,11 +142,11 @@ func (a *Adapter) prepareInboundMedia(ctx context.Context, payload map[string]an
 
 func decodeImage(binary []byte) (image.Image, error) {
 	if len(binary) >= 12 && string(binary[:4]) == "RIFF" && string(binary[8:12]) == "WEBP" {
-		cfg, err := webp.DecodeConfig(bytes.NewReader(binary))
+		cfg, err := xwebp.DecodeConfig(bytes.NewReader(binary))
 		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 64<<20 {
 			return nil, fmt.Errorf("Telegram 图片尺寸无效")
 		}
-		return webp.Decode(bytes.NewReader(binary))
+		return xwebp.Decode(bytes.NewReader(binary))
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(binary))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 64<<20 {
@@ -228,7 +230,7 @@ func prepareImage(binary []byte, sticker bool) (string, UploadField, error) {
 			fitted = imaging.Fit(img, 512, 512, imaging.Lanczos)
 		}
 		canvas := imaging.PasteCenter(image.NewNRGBA(image.Rect(0, 0, 512, 512)), fitted)
-		if err := webp.Encode(&out, canvas, webp.Options{Quality: 90}); err != nil {
+		if err := media.EncodeWebP(&out, canvas, 90); err != nil {
 			return "", UploadField{}, err
 		}
 		if out.Len() > 512<<10 {

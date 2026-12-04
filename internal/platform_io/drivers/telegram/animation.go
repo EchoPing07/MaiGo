@@ -12,7 +12,9 @@ import (
 	"image/gif"
 	"image/png"
 
-	"github.com/gen2brain/webp"
+	"MaiGo/internal/common/media"
+
+	xwebp "golang.org/x/image/webp"
 )
 
 const maxAnimationFrames = 200
@@ -33,7 +35,7 @@ func prepareAnimatedImage(data []byte) ([]byte, error) {
 	case len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP":
 		count, err = webpFrameCount(data)
 		if err == nil && count > 1 {
-			layout, err = webp.DecodeConfig(bytes.NewReader(data))
+			layout, err = xwebp.DecodeConfig(bytes.NewReader(data))
 		}
 	}
 	if err != nil || count <= 1 {
@@ -50,14 +52,15 @@ func prepareAnimatedImage(data []byte) ([]byte, error) {
 	if isPNG {
 		err = apng.appendGIFFrames(animation, canvas)
 	} else {
-		var decoded *webp.WEBP
-		decoded, err = webp.DecodeAll(bytes.NewReader(data))
+		var frames []image.Image
+		var delays []int
+		frames, delays, err = media.DecodeAnimatedWebP(data)
 		if err == nil {
-			if len(decoded.Image) != count || len(decoded.Delay) != count {
+			if len(frames) != count || len(delays) != count {
 				return nil, fmt.Errorf("Telegram WebP 动图帧数与头部不一致")
 			}
-			for i, frame := range decoded.Image {
-				appendGIFFrame(animation, frame, decoded.Delay[i]/10)
+			for i, frame := range frames {
+				appendGIFFrame(animation, frame, delays[i]/10)
 			}
 		}
 	}

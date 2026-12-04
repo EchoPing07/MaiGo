@@ -15,13 +15,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/status"
 
-	pb "MaiGo/internal/plugin_runtime/grpcbridge/pb"
 	"MaiGo/internal/plugin_runtime/host"
 	"MaiGo/internal/plugin_runtime/protocol"
 )
@@ -29,19 +23,16 @@ import (
 const (
 	// maxBridgeFrameBytes 单帧上限 32 MiB，兼容 render.html2png 的 base64 图片。
 	maxBridgeFrameBytes = 32 << 20
-	bridgeKeepaliveTime = 20 * time.Second
+	bridgeHelloTimeout  = 15 * time.Second
 )
 
-// Server 主核侧 gRPC Bridge：接收 python_bridge 拨号并作为 Host 的插件后端。
+// Server 主核侧 Python Bridge：接收 python_bridge 拨号并作为 Host 的插件后端。
 type Server struct {
-	pb.UnimplementedPluginBridgeServiceServer
-
 	runtimeHost *host.Host
 	cfg         Config
 	token       string
 
 	mu       sync.RWMutex
-	grpcSrv  *grpc.Server
 	listener net.Listener
 	addr     string
 	started  bool
@@ -55,7 +46,7 @@ type Server struct {
 // New 构造 Bridge，并在配置启用时注册为 Host 的插件后端。
 func New(runtimeHost *host.Host, cfg Config) (*Server, error) {
 	if runtimeHost == nil {
-		return nil, errors.New("gRPC Bridge 需要插件运行时 Host")
+		return nil, errors.New("Python Bridge 需要插件运行时 Host")
 	}
 	normalized, err := cfg.normalized()
 	if err != nil {
@@ -127,40 +118,25 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	if s.cfg.Mode == ModeRemote && strings.TrimSpace(s.cfg.Token) == "" && !isLoopbackListen(listen) {
 		return "", fmt.Errorf("远程 Bridge 监听 %s 需要 MAIGO_GRPC_BRIDGE_TOKEN", listen)
 	}
-	listener, address, err := listenBridge(listen)
+	rawListener, address, err := listenBridge(listen)
 	if err != nil {
 		return "", err
 	}
-	options := []grpc.ServerOption{
-		grpc.MaxRecvMsgSize(maxBridgeFrameBytes),
-		grpc.MaxSendMsgSize(maxBridgeFrameBytes),
-		grpc.KeepaliveParams(keepalive.ServerParameters{
-			Time:    bridgeKeepaliveTime,
-			Timeout: 10 * time.Second,
-		}),
-		grpc.ChainStreamInterceptor(s.streamAuthInterceptor),
-	}
-	if creds, err := s.transportCredentials(); err != nil {
-		_ = listener.Close()
+	listener := rawListener
+	if tlsCfg, err := s.tlsConfig(); err != nil {
+		_ = rawListener.Close()
 		return "", err
-	} else if creds != nil {
-		options = append(options, grpc.Creds(creds))
+	} else if tlsCfg != nil {
+		listener = tls.NewListener(rawListener, tlsCfg)
 	}
-	grpcServer := grpc.NewServer(options...)
-	pb.RegisterPluginBridgeServiceServer(grpcServer, s)
 
 	s.mu.Lock()
-	s.grpcSrv = grpcServer
 	s.listener = listener
 	s.addr = address
 	s.started = true
 	s.mu.Unlock()
 
-	go func() {
-		if serveErr := grpcServer.Serve(listener); serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
-			zap.L().Warn("gRPC Bridge 监听退出", zap.String("address", address), zap.Error(serveErr))
-		}
-	}()
+	go s.acceptLoop(listener, address)
 	s.available.Store(true)
 	s.runtimeHost.SetPythonBridgeAvailable(true)
 
@@ -170,10 +146,40 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 			zap.L().Warn("python_bridge 托管子进程启动失败", zap.Error(err))
 		}
 	}
-	zap.L().Info("gRPC 插件 Bridge 已启动",
+	zap.L().Info("Python 插件 Bridge 已启动",
 		zap.String("mode", string(s.cfg.Mode)),
 		zap.String("address", address))
 	return address, nil
+}
+
+func (s *Server) acceptLoop(listener net.Listener, address string) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			if s.available.Load() && !errors.Is(err, net.ErrClosed) {
+				zap.L().Warn("Python Bridge 监听退出", zap.String("address", address), zap.Error(err))
+			}
+			return
+		}
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.SetKeepAlive(true)
+			_ = tcpConn.SetKeepAlivePeriod(20 * time.Second)
+		}
+		go s.serveConn(conn)
+	}
+}
+
+func (s *Server) serveConn(conn net.Conn) {
+	if !s.available.Load() {
+		_ = conn.Close()
+		return
+	}
+	session := newBridgeSession(s, conn)
+	s.addSession(session)
+	defer s.removeSession(session)
+	if err := session.run(); err != nil && !errors.Is(err, net.ErrClosed) {
+		zap.L().Debug("Python Bridge 会话结束", zap.Error(err))
+	}
 }
 
 // Stop 关闭监听与所有会话，并通知 Host 后端不可用。
@@ -188,25 +194,20 @@ func (s *Server) Stop(_ context.Context) error {
 			s.managed.Stop()
 		}
 		s.mu.Lock()
-		grpcServer := s.grpcSrv
 		listener := s.listener
 		sessions := make([]*bridgeSession, 0, len(s.sessions))
 		for session := range s.sessions {
 			sessions = append(sessions, session)
 		}
-		s.grpcSrv = nil
 		s.listener = nil
 		s.started = false
 		s.mu.Unlock()
 
-		for _, session := range sessions {
-			session.close(codes.Unavailable, "gRPC Bridge 已关闭", true)
-		}
-		if grpcServer != nil {
-			grpcServer.Stop()
-		}
 		if listener != nil {
 			_ = listener.Close()
+		}
+		for _, session := range sessions {
+			session.close("Python Bridge 已关闭", true)
 		}
 	})
 	return nil
@@ -221,7 +222,7 @@ func (s *Server) Handles(pluginID string) bool {
 func (s *Server) SendRequest(ctx context.Context, method, pluginID string, payload map[string]any, timeoutMS int64) (protocol.Envelope, error) {
 	session := s.sessionFor(pluginID)
 	if session == nil {
-		return protocol.Envelope{}, fmt.Errorf("插件 %s 未连接到 gRPC Bridge", pluginID)
+		return protocol.Envelope{}, fmt.Errorf("插件 %s 未连接到 Python Bridge", pluginID)
 	}
 	return session.sendRequest(ctx, method, pluginID, payload, timeoutMS)
 }
@@ -253,18 +254,7 @@ func (s *Server) removeSession(session *bridgeSession) {
 	s.mu.Unlock()
 }
 
-// Connect 实现 PluginBridgeServiceServer。
-func (s *Server) Connect(stream pb.PluginBridgeService_ConnectServer) error {
-	if !s.available.Load() {
-		return status.Error(codes.Unavailable, "gRPC Bridge 未启动")
-	}
-	session := newBridgeSession(s, stream)
-	s.addSession(session)
-	defer s.removeSession(session)
-	return session.run()
-}
-
-func (s *Server) transportCredentials() (credentials.TransportCredentials, error) {
+func (s *Server) tlsConfig() (*tls.Config, error) {
 	if strings.TrimSpace(s.cfg.TLSCertFile) == "" {
 		return nil, nil
 	}
@@ -288,7 +278,7 @@ func (s *Server) transportCredentials() (credentials.TransportCredentials, error
 		config.ClientCAs = pool
 		config.ClientAuth = tls.RequireAndVerifyClientCert
 	}
-	return credentials.NewTLS(config), nil
+	return config, nil
 }
 
 func listenBridge(address string) (net.Listener, string, error) {

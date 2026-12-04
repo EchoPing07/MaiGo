@@ -488,30 +488,34 @@ class PluginManager:
 
     # ---- 下行请求 ----
 
-    async def handle_downstream(self, frame: Any) -> Any:
-        kind = frame.WhichOneof("body")
-        plugin_id = frame.plugin_id
+    async def handle_downstream(self, frame: dict[str, Any]) -> Any:
+        kind = str(frame.get("kind") or "")
+        plugin_id = str(frame.get("plugin_id") or "")
         if kind == "lifecycle":
-            return await self._lifecycle(plugin_id, frame.lifecycle.action, self._loads(frame.lifecycle.args_json))
+            body = frame.get("lifecycle") or {}
+            return await self._lifecycle(plugin_id, str(body.get("action") or ""), self._as_dict(body.get("args")))
         if kind == "config_updated":
-            return await self._config_updated(plugin_id, frame.config_updated)
+            return await self._config_updated(plugin_id, frame.get("config_updated") or {})
         if kind == "config_widgets":
-            return await self._config_widgets(plugin_id, frame.config_widgets)
+            return await self._config_widgets(plugin_id, frame.get("config_widgets") or {})
         if kind == "webui_reload":
             return await self._webui_reload(plugin_id)
         if kind == "desktop_pet_buttons":
-            return await self._desktop_pet_buttons(plugin_id, frame.desktop_pet_buttons)
+            return await self._desktop_pet_buttons(plugin_id, frame.get("desktop_pet_buttons") or {})
         if kind == "invoke_component":
-            return await self._invoke_component(plugin_id, frame.invoke_component)
+            return await self._invoke_component(plugin_id, frame.get("invoke_component") or {})
         if kind == "invoke_llm_provider":
-            return await self._invoke_provider(plugin_id, frame.invoke_llm_provider)
+            return await self._invoke_provider(plugin_id, frame.get("invoke_llm_provider") or {})
         raise ValueError(f"不支持的 Host 下行帧: {kind}")
 
     @staticmethod
-    def _loads(raw: bytes) -> dict[str, Any]:
-        if not raw:
+    def _as_dict(value: Any) -> dict[str, Any]:
+        if value is None:
             return {}
-        value = json.loads(raw.decode("utf-8"))
+        if isinstance(value, (bytes, bytearray)):
+            if not value:
+                return {}
+            value = json.loads(value.decode("utf-8"))
         return value if isinstance(value, dict) else {"value": value}
 
     async def _lifecycle(self, plugin_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -647,16 +651,16 @@ class PluginManager:
             raise sdk_compat_error("E_PLUGIN_LOAD_FAILED", f"插件加载失败: {plugin_id}")
         return prepared
 
-    async def _config_updated(self, plugin_id: str, request: Any) -> dict[str, Any]:
+    async def _config_updated(self, plugin_id: str, request: dict[str, Any]) -> dict[str, Any]:
         loaded = await self._require_loaded(plugin_id)
         async with self._lifecycle_lock:
             return await self._apply_config_update(loaded, request)
 
-    async def _apply_config_update(self, loaded: LoadedPlugin, request: Any) -> dict[str, Any]:
+    async def _apply_config_update(self, loaded: LoadedPlugin, request: dict[str, Any]) -> dict[str, Any]:
         plugin_id = loaded.plugin_id
-        scope = request.config_scope or "self"
-        version = request.config_version
-        data = self._loads(request.config_json)
+        scope = str(request.get("config_scope") or "self")
+        version = str(request.get("config_version") or "")
+        data = self._as_dict(request.get("config"))
         if scope == "self":
             error = loaded.plugin.set_config(data)
             loaded.config_data = data
@@ -677,10 +681,10 @@ class PluginManager:
                 loader.reset_current_plugin(token)
         return {"acknowledged": True}
 
-    async def _config_widgets(self, plugin_id: str, request: Any) -> dict[str, Any]:
+    async def _config_widgets(self, plugin_id: str, request: dict[str, Any]) -> dict[str, Any]:
         loaded = await self._require_loaded(plugin_id)
-        action_id = request.action_id
-        args = self._loads(request.args_json)
+        action_id = str(request.get("action_id") or "")
+        args = self._as_dict(request.get("args"))
         handler = getattr(loaded.plugin, "config_widgets", None) or getattr(loaded.plugin, "get_config_widgets", None)
         if callable(handler):
             result = handler(action_id, args)
@@ -702,23 +706,23 @@ class PluginManager:
             result = await result
         return {"documents": list(result or [])}
 
-    async def _desktop_pet_buttons(self, plugin_id: str, request: Any) -> dict[str, Any]:
+    async def _desktop_pet_buttons(self, plugin_id: str, request: dict[str, Any]) -> dict[str, Any]:
         loaded = await self._require_loaded(plugin_id)
         states: dict[str, Any] = {}
         handler = getattr(loaded.plugin, "desktop_pet_button_states", None)
         if callable(handler):
-            result = handler(request.button_id)
+            result = handler(str(request.get("button_id") or ""))
             if inspect.isawaitable(result):
                 result = await result
             if isinstance(result, dict):
                 states = result
         return {"buttons": [], "states": states}
 
-    async def _invoke_component(self, plugin_id: str, request: Any) -> Any:
+    async def _invoke_component(self, plugin_id: str, request: dict[str, Any]) -> Any:
         loaded = await self._require_loaded(plugin_id)
-        method = request.method
-        name = request.component_name
-        args = self._loads(request.args_json)
+        method = str(request.get("method") or "")
+        name = str(request.get("component_name") or "")
+        args = self._as_dict(request.get("args"))
         expected_kind = COMPONENT_KIND_BY_METHOD.get(method)
         entry = loaded.handlers.get(name)
         if entry is None and method == "plugin.invoke_api":
@@ -775,15 +779,16 @@ class PluginManager:
             return result
         return {"success": True, "result": result}
 
-    async def _invoke_provider(self, plugin_id: str, request: Any) -> Any:
+    async def _invoke_provider(self, plugin_id: str, request: dict[str, Any]) -> Any:
         loaded = await self._require_loaded(plugin_id)
-        handler = loaded.provider_handlers.get(request.client_type)
+        client_type = str(request.get("client_type") or "")
+        handler = loaded.provider_handlers.get(client_type)
         if handler is None:
-            raise sdk_compat_error("E_PROVIDER_NOT_FOUND", f"LLM Provider 不存在: {request.client_type}")
-        request_data = self._loads(request.request_json)
+            raise sdk_compat_error("E_PROVIDER_NOT_FOUND", f"LLM Provider 不存在: {client_type}")
+        request_data = self._as_dict(request.get("request"))
         token = loader.set_current_plugin(loaded.plugin)
         try:
-            result = handler(request.operation, request_data)
+            result = handler(str(request.get("operation") or ""), request_data)
             if inspect.isawaitable(result):
                 result = await result
         except Exception as exc:  # noqa: BLE001

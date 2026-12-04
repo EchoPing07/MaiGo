@@ -11,8 +11,9 @@ import (
 	_ "image/jpeg"
 	"strings"
 
+	"MaiGo/internal/common/media"
+
 	"github.com/disintegration/imaging"
-	genwebp "github.com/gen2brain/webp"
 )
 
 const (
@@ -97,7 +98,7 @@ func buildToolThumbnail(rawData string) ([]byte, error) {
 	rgba := image.NewNRGBA(resized.Bounds())
 	draw.Draw(rgba, rgba.Bounds(), resized, resized.Bounds().Min, draw.Src)
 	var buffer bytes.Buffer
-	if err := genwebp.Encode(&buffer, rgba, genwebp.Options{Quality: ThumbnailQuality}); err != nil {
+	if err := media.EncodeWebP(&buffer, rgba, ThumbnailQuality); err != nil {
 		return nil, err
 	}
 	return buffer.Bytes(), nil

@@ -36,18 +36,16 @@ python_bridge/
 ├── pyproject.toml / uv.lock
 ├── Dockerfile
 ├── maigo_bridge/
-│   ├── client.py            # gRPC 双向流客户端、心跳、重连
+│   ├── client.py            # 长度前缀 JSON 双向帧客户端、心跳、重连
 │   ├── manager.py           # 插件发现、依赖排序、注册与生命周期
 │   ├── sdk_compat/          # maibot_sdk 兼容层
 │   ├── env_manager.py       # 插件依赖安装（uv pip）
 │   └── manifest.py / log_bridge.py
 └── tests/
 
-proto/maigo_plugin/v1/bridge.proto
-
 internal/plugin_runtime/
 ├── host/                    # Host、注册表、能力授权、组件与网关
-├── grpcbridge/              # gRPC Bridge 服务端、会话、托管进程
+├── grpcbridge/              # Python Bridge 服务端、帧协议、会话与托管进程
 ├── capabilities/            # 105 项宿主能力与上传额度
 ├── hooks/                   # Hook 规格与分发
 ├── hostports/               # 主程序端口桥接
@@ -107,7 +105,7 @@ internal/plugin_runtime/
 3. 远程模式（`remote`）：主核监听固定地址，外部 `python_bridge` 主动拨号并注册插件。
 4. `plugin_market` 在安装、升级与启停时调用 `Host.EnsurePythonBridgePlugin`，等待目标插件注册完成。
 
-gRPC 契约位于 `proto/maigo_plugin/v1/bridge.proto`：单条双向流复用多个插件，控制字段强类型，`args`/`result`/`config_data` 等动态负载使用 UTF-8 JSON，避免大整数丢失精度。
+帧协议契约见 `internal/plugin_runtime/grpcbridge/wire.go` 与 `python_bridge/maigo_bridge/client.py`：单条双向帧连接（UDS / TCP+TLS）复用多个插件，控制字段强类型，`args`/`result`/`config_data` 等动态负载使用 UTF-8 JSON，避免大整数丢失精度。
 
 ---
 

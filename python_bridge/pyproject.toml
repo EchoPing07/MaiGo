@@ -6,9 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "AGPL-3.0" }
 dependencies = [
-    "grpcio>=1.71",
     "maibot-plugin-sdk==2.23.0",
-    "protobuf>=5.29",
     "pydantic>=2.7",
     "packaging>=23",
     "tomli-w>=1.0",
@@ -19,7 +17,6 @@ maigo-bridge = "maigo_bridge.__main__:main"
 
 [dependency-groups]
 dev = [
-    "grpcio-tools>=1.71",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
 ]

@@ -1,21 +1,23 @@
-"""grpc.aio 双向流客户端：多路复用、心跳、断线重连与优雅取消。"""
+"""轻量级双向帧客户端（UDS / TCP+TLS）：多路复用、心跳、断线重连与优雅取消。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import ssl
+import struct
 import time
+import urllib.parse
 import uuid
 from typing import Any, Awaitable
 
-import grpc
-
 from .config import BridgeConfig
-from .pb import bridge_pb2, bridge_pb2_grpc
 
 LOGGER = logging.getLogger("maigo_bridge.client")
 MAX_HOST_TIMEOUT_MS = (2**63 - 1) // 1_000_000  # Go time.Duration stores nanoseconds in an int64.
+MAX_FRAME_BYTES = 32 * 1024 * 1024
+_FRAME_HEADER = struct.Struct("!I")
 
 
 class BridgeRPCError(RuntimeError):
@@ -30,19 +32,25 @@ class BridgeDisconnected(RuntimeError):
     pass
 
 
-def _encode(payload: Any) -> bytes:
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _decode(raw: bytes) -> Any:
-    if not raw:
-        return {}
-    return json.loads(raw.decode("utf-8"))
+def _encode_frame(frame: dict[str, Any]) -> bytes:
+    raw = json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if not raw or len(raw) > MAX_FRAME_BYTES:
+        raise ValueError(f"Bridge 帧长度超出限制: {len(raw)}")
+    return _FRAME_HEADER.pack(len(raw)) + raw
 
 
 def is_disconnect_error(error: BaseException | None) -> bool:
-    """grpc.aio.EOF 是哨兵对象，断线与取消都不应向上抛出。"""
-    return error is None or error is grpc.aio.EOF or isinstance(error, asyncio.CancelledError)
+    return error is None or isinstance(
+        error,
+        (BridgeDisconnected, EOFError, ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError),
+    )
+
+
+def _parse_tcp_target(target: str) -> tuple[str, int]:
+    parsed = urllib.parse.urlsplit("//" + target)
+    if not parsed.hostname or parsed.port is None:
+        raise ValueError(f"无效的 Bridge 目标地址: {target}")
+    return parsed.hostname, parsed.port
 
 
 class BridgeClient:
@@ -52,8 +60,8 @@ class BridgeClient:
         self.bridge_id = f"bridge-{uuid.uuid4().hex[:12]}"
         self._stop = asyncio.Event()
         self._ready = asyncio.Event()
-        self._call: Any = None
-        self._pending: dict[int, asyncio.Future[bridge_pb2.HostResponse]] = {}
+        self._writer: asyncio.StreamWriter | None = None
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._downstream: dict[int, asyncio.Task[None]] = {}
         self._write_lock = asyncio.Lock()
         self._request_id = 0
@@ -69,8 +77,12 @@ class BridgeClient:
 
     async def stop(self) -> None:
         self._stop.set()
-        if self._call is not None:
-            self._call.cancel()
+        writer = self._writer
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
         if self._run_task is not None:
             try:
                 await self._run_task
@@ -111,21 +123,31 @@ class BridgeClient:
                 pass
             backoff = min(backoff * 2, 30.0)
 
+    async def _open_stream(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        target = self.config.target.strip()
+        if target.startswith("unix://") or target.startswith("/") or target.endswith(".sock"):
+            path = target[len("unix://") :] if target.startswith("unix://") else target
+            return await asyncio.open_unix_connection(path, limit=MAX_FRAME_BYTES)
+        host, port = _parse_tcp_target(target)
+        ssl_ctx: ssl.SSLContext | None = None
+        if self.config.tls_ca:
+            ssl_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=self.config.tls_ca)
+            if self.config.tls_cert and self.config.tls_key:
+                ssl_ctx.load_cert_chain(certfile=self.config.tls_cert, keyfile=self.config.tls_key)
+        return await asyncio.open_connection(host, port, ssl=ssl_ctx, limit=MAX_FRAME_BYTES)
+
     async def _serve_connection(self) -> None:
-        channel = self._build_channel()
-        stub = bridge_pb2_grpc.PluginBridgeServiceStub(channel)
-        metadata = (("authorization", f"Bearer {self.config.token}"),)
-        call = stub.Connect(metadata=metadata)
-        self._call = call
-        reader = asyncio.create_task(self._read_loop(call), name="maigo-bridge-reader")
+        reader, writer = await self._open_stream()
+        self._writer = writer
+        read_task = asyncio.create_task(self._read_loop(reader, writer), name="maigo-bridge-reader")
         try:
-            await self._hello(call)
+            await self._hello(writer)
             self._connected = True
             self._ready.set()
-            beat = asyncio.create_task(self._heartbeat_loop(call), name="maigo-bridge-heartbeat")
+            beat = asyncio.create_task(self._heartbeat_loop(writer), name="maigo-bridge-heartbeat")
             try:
                 await self.manager.on_connected()
-                done, _ = await asyncio.wait({reader, beat}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({read_task, beat}, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     error = task.exception()
                     if not is_disconnect_error(error):
@@ -135,114 +157,119 @@ class BridgeClient:
                 await asyncio.gather(beat, return_exceptions=True)
         finally:
             self._connected = False
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
-            call.cancel()
+            read_task.cancel()
+            await asyncio.gather(read_task, return_exceptions=True)
+            for task in list(self._downstream.values()):
+                if not task.done():
+                    task.cancel()
+            if self._downstream:
+                await asyncio.gather(*self._downstream.values(), return_exceptions=True)
+            self._downstream.clear()
             await self.manager.on_disconnected()
-            self._call = None
-            await channel.close()
+            self._writer = None
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except OSError:
+                pass
 
-    def _build_channel(self) -> grpc.aio.Channel:
-        options = [
-            ("grpc.max_receive_message_length", 32 * 1024 * 1024),
-            ("grpc.max_send_message_length", 32 * 1024 * 1024),
-            ("grpc.keepalive_time_ms", 20000),
-            ("grpc.keepalive_timeout_ms", 10000),
-            ("grpc.keepalive_permit_without_calls", 1),
-        ]
-        target = self.config.target
-        if target.startswith("/") or target.endswith(".sock"):
-            target = "unix://" + target
-        if self.config.tls_ca:
-            root = open(self.config.tls_ca, "rb").read()
-            key = open(self.config.tls_key, "rb").read() if self.config.tls_key else None
-            cert = open(self.config.tls_cert, "rb").read() if self.config.tls_cert else None
-            credentials = grpc.ssl_channel_credentials(
-                root_certificates=root, private_key=key, certificate_chain=cert
-            )
-            return grpc.aio.secure_channel(target, credentials, options=options)
-        return grpc.aio.insecure_channel(target, options=options)
+    async def _hello(self, writer: asyncio.StreamWriter) -> None:
+        frame = {
+            "kind": "hello",
+            "hello": {
+                "bridge_id": self.bridge_id,
+                "sdk_version": self.config.sdk_version,
+                "mode": self.config.mode,
+                "session_token": self.config.token,
+                "supports_file_proxy": self.config.supports_file_proxy,
+                "discovered_plugin_ids": self.manager.discovered_plugin_ids(),
+            },
+        }
+        response = await self._send(writer, frame, self.config.request_timeout)
+        payload = response.get("json_payload")
+        if not isinstance(payload, dict) or not payload.get("accepted", False):
+            reason = payload.get("reason") if isinstance(payload, dict) else None
+            raise BridgeRPCError("E_HELLO_REJECTED", reason or "bridge.hello 被拒绝")
 
-    async def _hello(self, call: Any) -> None:
-        hello = bridge_pb2.BridgeHelloRequest(
-            bridge_id=self.bridge_id,
-            sdk_version=self.config.sdk_version,
-            mode=self.config.mode,
-            session_token=self.config.token,
-            supports_file_proxy=self.config.supports_file_proxy,
-            discovered_plugin_ids=self.manager.discovered_plugin_ids(),
-        )
-        response = await self._send(call, bridge_pb2.BridgeToHostFrame(hello=hello), self.config.request_timeout)
-        payload = _decode(response.json_payload)
-        if not payload.get("accepted", False):
-            raise BridgeRPCError("E_HELLO_REJECTED", payload.get("reason") or "bridge.hello 被拒绝")
-
-    async def _heartbeat_loop(self, call: Any) -> None:
+    async def _heartbeat_loop(self, writer: asyncio.StreamWriter) -> None:
         while not self._stop.is_set():
             try:
                 await asyncio.wait_for(self._stop.wait(), self.config.heartbeat_interval)
                 return
             except asyncio.TimeoutError:
                 pass
-            frame = bridge_pb2.BridgeToHostFrame(
-                heartbeat=bridge_pb2.HeartbeatPayload(
-                    uptime_ms=int((time.monotonic() - self._started_at) * 1000),
-                    loaded_plugins=self.manager.active_plugin_ids(),
-                )
-            )
+            frame = {
+                "kind": "heartbeat",
+                "timestamp_ms": int(time.time() * 1000),
+                "heartbeat": {
+                    "uptime_ms": int((time.monotonic() - self._started_at) * 1000),
+                    "loaded_plugins": self.manager.active_plugin_ids(),
+                },
+            }
             try:
-                await self._write(call, frame)
+                await self._write(writer, frame)
             except Exception:  # noqa: BLE001 - 读循环会感知断线
                 return
 
-    async def _read_loop(self, call: Any) -> None:
+    async def _read_loop(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
-            frame = await call.read()
-            if frame is grpc.aio.EOF:
-                raise BridgeDisconnected("Bridge 流已关闭")
-            await self._dispatch_frame(call, frame)
+            try:
+                header = await reader.readexactly(4)
+                (size,) = _FRAME_HEADER.unpack(header)
+                if size == 0 or size > MAX_FRAME_BYTES:
+                    raise BridgeDisconnected(f"Bridge 帧长度非法: {size}")
+                raw = await reader.readexactly(size)
+            except asyncio.IncompleteReadError as exc:
+                raise BridgeDisconnected("Bridge 流已关闭") from exc
+            frame = json.loads(raw.decode("utf-8"))
+            if not isinstance(frame, dict):
+                continue
+            await self._dispatch_frame(writer, frame)
 
-    async def _dispatch_frame(self, call: Any, frame: bridge_pb2.HostToBridgeFrame) -> None:
-        kind = frame.WhichOneof("body")
+    async def _dispatch_frame(self, writer: asyncio.StreamWriter, frame: dict[str, Any]) -> None:
+        kind = frame.get("kind", "")
+        request_id = int(frame.get("request_id") or 0)
         if kind == "response":
-            self._resolve(frame.request_id, frame.response)
+            response = frame.get("response")
+            if isinstance(response, dict):
+                self._resolve(request_id, response)
             return
         if kind == "cancel":
-            self._cancel_downstream(frame.cancel.target_request_id)
+            cancel = frame.get("cancel") or {}
+            self._cancel_downstream(int(cancel.get("target_request_id") or 0))
             return
         if kind == "heartbeat":
             return
-        task = asyncio.create_task(self._handle_downstream(call, frame), name=f"bridge-downstream-{frame.request_id}")
-        self._downstream[frame.request_id] = task
-        task.add_done_callback(lambda _task, rid=frame.request_id: self._downstream.pop(rid, None))
+        task = asyncio.create_task(self._handle_downstream(writer, frame), name=f"bridge-downstream-{request_id}")
+        self._downstream[request_id] = task
+        task.add_done_callback(lambda _task, rid=request_id: self._downstream.pop(rid, None))
 
-    async def _handle_downstream(self, call: Any, frame: bridge_pb2.HostToBridgeFrame) -> None:
-        timeout = frame.timeout_ms / 1000 if frame.timeout_ms > 0 else self.config.request_timeout
+    async def _handle_downstream(self, writer: asyncio.StreamWriter, frame: dict[str, Any]) -> None:
+        timeout_ms = int(frame.get("timeout_ms") or 0)
+        timeout = timeout_ms / 1000 if timeout_ms > 0 else self.config.request_timeout
         try:
             payload = await asyncio.wait_for(self.manager.handle_downstream(frame), timeout)
-            response = bridge_pb2.BridgeResponse(ok=True, json_payload=_encode(payload if payload is not None else {}))
+            response: dict[str, Any] = {"ok": True, "json_payload": payload if payload is not None else {}}
         except asyncio.CancelledError:
             raise
         except BridgeRPCError as exc:
-            response = bridge_pb2.BridgeResponse(
-                ok=False,
-                error=bridge_pb2.RpcError(code=exc.code, message=exc.message, details_json=_encode(exc.details or {})),
-            )
+            response = {
+                "ok": False,
+                "error": {"code": exc.code, "message": exc.message, "details": exc.details or {}},
+            }
         except asyncio.TimeoutError:
-            response = bridge_pb2.BridgeResponse(
-                ok=False, error=bridge_pb2.RpcError(code="E_TIMEOUT", message="插件处理超时")
-            )
+            response = {"ok": False, "error": {"code": "E_TIMEOUT", "message": "插件处理超时"}}
         except Exception as exc:  # noqa: BLE001 - 异常回传 Host
-            response = bridge_pb2.BridgeResponse(
-                ok=False, error=bridge_pb2.RpcError(code="E_PLUGIN_ERROR", message=str(exc))
-            )
-        outbound = bridge_pb2.BridgeToHostFrame(
-            request_id=frame.request_id,
-            plugin_id=frame.plugin_id,
-            response=response,
-        )
+            response = {"ok": False, "error": {"code": "E_PLUGIN_ERROR", "message": str(exc)}}
+        outbound = {
+            "request_id": int(frame.get("request_id") or 0),
+            "plugin_id": frame.get("plugin_id") or "",
+            "timestamp_ms": int(time.time() * 1000),
+            "kind": "response",
+            "response": response,
+        }
         try:
-            await self._write(call, outbound)
+            await self._write(writer, outbound)
         except Exception:  # noqa: BLE001 - 读循环负责断线处理
             return
 
@@ -257,26 +284,28 @@ class BridgeClient:
         self._request_id += 1
         return self._request_id
 
-    async def _write(self, call: Any, frame: bridge_pb2.BridgeToHostFrame) -> None:
+    async def _write(self, writer: asyncio.StreamWriter, frame: dict[str, Any]) -> None:
+        encoded = _encode_frame(frame)
         async with self._write_lock:
-            await call.write(frame)
+            writer.write(encoded)
+            await writer.drain()
 
     async def _send(
-        self, call: Any, frame: bridge_pb2.BridgeToHostFrame, timeout: float
-    ) -> bridge_pb2.HostResponse:
+        self, writer: asyncio.StreamWriter, frame: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
         request_id = self._next_id()
-        frame.request_id = request_id
-        frame.timestamp_ms = int(time.time() * 1000)
-        future: asyncio.Future[bridge_pb2.HostResponse] = asyncio.get_running_loop().create_future()
+        frame["request_id"] = request_id
+        frame["timestamp_ms"] = int(time.time() * 1000)
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
             async with asyncio.timeout(timeout):
-                await self._write(call, frame)
+                await self._write(writer, frame)
                 return await future
         finally:
             self._pending.pop(request_id, None)
 
-    def _resolve(self, request_id: int, response: bridge_pb2.HostResponse) -> None:
+    def _resolve(self, request_id: int, response: dict[str, Any]) -> None:
         future = self._pending.get(request_id)
         if future is not None and not future.done():
             future.set_result(response)
@@ -287,23 +316,25 @@ class BridgeClient:
                 future.set_exception(BridgeDisconnected(message))
         self._pending.clear()
 
-    async def _request(self, frame: bridge_pb2.BridgeToHostFrame, timeout: float | None = None) -> dict[str, Any]:
-        call = self._call
-        if call is None or not self._connected:
+    async def _request(self, frame: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        writer = self._writer
+        if writer is None or not self._connected:
             raise BridgeDisconnected("Bridge 尚未连接主核")
-        response = await self._send(call, frame, timeout or self.config.request_timeout)
-        if not response.ok:
-            error = response.error
+        response = await self._send(writer, frame, timeout or self.config.request_timeout)
+        if not response.get("ok", False):
+            error = response.get("error") or {}
             raise BridgeRPCError(
-                error.code or "E_UNKNOWN",
-                error.message or "主核请求失败",
-                _decode(error.details_json) if error.details_json else None,
+                error.get("code") or "E_UNKNOWN",
+                error.get("message") or "主核请求失败",
+                error.get("details"),
             )
-        payload = _decode(response.json_payload)
+        payload = response.get("json_payload")
+        if payload is None:
+            return {}
         return payload if isinstance(payload, dict) else {"result": payload}
 
     async def _plugin_request(
-        self, frame: bridge_pb2.BridgeToHostFrame, timeout_ms: int | None,
+        self, frame: dict[str, Any], timeout_ms: int | None,
     ) -> dict[str, Any]:
         if timeout_ms is None:
             timeout_ms = int(self.config.request_timeout * 1000)
@@ -313,59 +344,64 @@ class BridgeClient:
             raise ValueError(f"RPC timeout_ms 无效: {timeout_ms}") from exc
         if not 0 < timeout_ms <= MAX_HOST_TIMEOUT_MS:
             raise ValueError(f"RPC timeout_ms 超出有效范围: {timeout_ms}")
-        frame.timeout_ms = timeout_ms
+        frame["timeout_ms"] = timeout_ms
         return await self._request(frame, timeout_ms / 1000)
 
     async def cap_call(
         self, plugin_id: str, capability: str, args: dict[str, Any], *, timeout_ms: int | None = None,
     ) -> Any:
         payload = await self._plugin_request(
-            bridge_pb2.BridgeToHostFrame(
-                plugin_id=plugin_id,
-                cap_call=bridge_pb2.CapCallRequest(capability=capability, args_json=_encode(args)),
-            ),
+            {
+                "plugin_id": plugin_id,
+                "kind": "cap_call",
+                "cap_call": {"capability": capability, "args": args},
+            },
             timeout_ms,
         )
         return payload.get("result")
 
     async def register_plugin(self, plugin_id: str, registration: dict[str, Any]) -> dict[str, Any]:
         return await self._request(
-            bridge_pb2.BridgeToHostFrame(
-                plugin_id=plugin_id,
-                register_plugin=bridge_pb2.RegisterPluginRequest(registration_json=_encode(registration)),
-            )
+            {
+                "plugin_id": plugin_id,
+                "kind": "register_plugin",
+                "register_plugin": {"registration": registration},
+            }
         )
 
     async def unregister_plugin(self, plugin_id: str, reason: str) -> dict[str, Any]:
         return await self._request(
-            bridge_pb2.BridgeToHostFrame(
-                plugin_id=plugin_id,
-                unregister_plugin=bridge_pb2.UnregisterPluginRequest(reason=reason),
-            )
+            {
+                "plugin_id": plugin_id,
+                "kind": "unregister_plugin",
+                "unregister_plugin": {"reason": reason},
+            }
         )
 
     async def bootstrap_plugin(
         self, plugin_id: str, plugin_version: str, plugin_type: str, capabilities: list[str]
     ) -> dict[str, Any]:
         return await self._request(
-            bridge_pb2.BridgeToHostFrame(
-                plugin_id=plugin_id,
-                bootstrap_plugin=bridge_pb2.BootstrapPluginRequest(
-                    plugin_version=plugin_version,
-                    plugin_type=plugin_type,
-                    capabilities_required=list(capabilities),
-                ),
-            )
+            {
+                "plugin_id": plugin_id,
+                "kind": "bootstrap_plugin",
+                "bootstrap_plugin": {
+                    "plugin_version": plugin_version,
+                    "plugin_type": plugin_type,
+                    "capabilities_required": list(capabilities),
+                },
+            }
         )
 
     async def route_message(
         self, plugin_id: str, payload: dict[str, Any], *, timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         return await self._plugin_request(
-            bridge_pb2.BridgeToHostFrame(
-                plugin_id=plugin_id,
-                route_message=bridge_pb2.RouteMessageRequest(payload_json=_encode(payload)),
-            ),
+            {
+                "plugin_id": plugin_id,
+                "kind": "route_message",
+                "route_message": {"payload": payload},
+            },
             timeout_ms,
         )
 
@@ -373,35 +409,40 @@ class BridgeClient:
         self, plugin_id: str, payload: dict[str, Any], *, timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         return await self._plugin_request(
-            bridge_pb2.BridgeToHostFrame(
-                plugin_id=plugin_id,
-                gateway_state_update=bridge_pb2.GatewayStateUpdateRequest(payload_json=_encode(payload)),
-            ),
+            {
+                "plugin_id": plugin_id,
+                "kind": "gateway_state_update",
+                "gateway_state_update": {"payload": payload},
+            },
             timeout_ms,
         )
 
     async def report_status(self, plugin_id: str, status: str, reason: str = "") -> None:
-        call = self._call
-        if call is None:
+        writer = self._writer
+        if writer is None:
             return
         try:
             await self._write(
-                call,
-                bridge_pb2.BridgeToHostFrame(
-                    plugin_id=plugin_id,
-                    plugin_status=bridge_pb2.PluginStatusEvent(status=status, reason=reason),
-                ),
+                writer,
+                {
+                    "plugin_id": plugin_id,
+                    "timestamp_ms": int(time.time() * 1000),
+                    "kind": "plugin_status",
+                    "plugin_status": {"status": status, "reason": reason},
+                },
             )
         except Exception:  # noqa: BLE001 - 状态上报不阻断插件
             return
 
     async def send_log_batch(self, entries: list[dict[str, Any]]) -> None:
-        call = self._call
-        if call is None or not entries:
+        writer = self._writer
+        if writer is None or not entries:
             return
         await self._write(
-            call,
-            bridge_pb2.BridgeToHostFrame(
-                log_batch=bridge_pb2.LogBatchEvent(entries_json=_encode(entries)),
-            ),
+            writer,
+            {
+                "timestamp_ms": int(time.time() * 1000),
+                "kind": "log_batch",
+                "log_batch": {"entries": entries},
+            },
         )

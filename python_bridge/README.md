@@ -1,6 +1,6 @@
 # python_bridge
 
-MaiGo 的独立 Python 插件运行时。它以 gRPC 双向流主动拨号到 MaiGo 主核，在同一进程内承载遵循 `maibot-plugin-sdk 2.23.0` 契约的 Python 插件。
+MaiGo 的独立 Python 插件运行时。它通过长度前缀 JSON 双向帧通道（UDS / TCP+TLS）主动拨号到 MaiGo 主核，在同一进程内承载遵循 `maibot-plugin-sdk 2.23.0` 契约的 Python 插件。
 
 ## 运行模式
 
@@ -25,15 +25,12 @@ uv run maigo-bridge \
 ```sh
 cd python_bridge
 uv sync
-uv run python scripts/gen_pb.py   # 重新生成 pb（proto 变更时）
 uv run pytest
 ```
 
-`maigo_bridge/pb/` 由 `proto/maigo_plugin/v1/bridge.proto` 生成，不得手改 Wire 字段号。
-
 ## 目录
 
-- `maigo_bridge/client.py`：gRPC 双向流客户端，多路复用、心跳、断线重连与取消。
+- `maigo_bridge/client.py`：长度前缀 JSON 双向帧客户端（UDS / TCP+TLS），多路复用、心跳、断线重连与取消。
 - `maigo_bridge/manager.py`：插件发现、依赖排序、注册、激活、热更新与生命周期。
 - `maigo_bridge/sdk_compat/`：`maibot_sdk` 兼容层（装饰器、配置模型、上下文、加载器）。
 - `maigo_bridge/manifest.py`：`_manifest.json` 读取与依赖提取。
