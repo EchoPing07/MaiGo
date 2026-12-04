@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -41,7 +42,8 @@ type ProfileAdminDeps struct {
 // ProfileAdminService 人物画像管理服务
 type ProfileAdminService struct {
 	*Base
-	deps ProfileAdminDeps
+	deps              ProfileAdminDeps
+	refreshScheduling sync.Map
 }
 
 // NewProfileAdminService 构造人物画像管理服务
@@ -90,6 +92,10 @@ func (s *ProfileAdminService) MarkPersonActive(ctx context.Context, personID str
 
 // EnqueuePersonProfileRefresh 入队画像刷新
 func (s *ProfileAdminService) EnqueuePersonProfileRefresh(ctx context.Context, personID string, reason string) bool {
+	return s.enqueuePersonProfileRefresh(personID, reason, false)
+}
+
+func (s *ProfileAdminService) enqueuePersonProfileRefresh(personID, reason string, preserveOutstanding bool) bool {
 	store := s.store()
 	if store == nil || !pyTruthy(s.cfg("enabled", true)) {
 		return false
@@ -98,7 +104,9 @@ func (s *ProfileAdminService) EnqueuePersonProfileRefresh(ctx context.Context, p
 	if token == "" {
 		token = "memory_ingest"
 	}
-	payload, err := store.EnqueuePersonProfileRefresh(storage.PersonProfileRefreshEnqueueInput{PersonID: personID, Reason: token})
+	payload, err := store.EnqueuePersonProfileRefresh(storage.PersonProfileRefreshEnqueueInput{
+		PersonID: personID, Reason: token, PreserveOutstanding: preserveOutstanding,
+	})
 	if err != nil {
 		s.LoggerWarn("人物画像刷新入队失败: %v", err)
 		return false
@@ -141,7 +149,7 @@ func emptyPersonProfileResponse(personID string, personName string) map[string]a
 	}
 }
 
-func (s *ProfileAdminService) queryWithFeedbackRefresh(ctx context.Context, personID string, personKeyword string, limit int, forceRefresh bool, sourceNote string) (map[string]any, error) {
+func (s *ProfileAdminService) queryWithFeedbackRefresh(ctx context.Context, personID string, personKeyword string, limit int, forceRefresh bool, sourceNote string, cacheOnly bool) (map[string]any, error) {
 	store := s.store()
 	service := s.profileService()
 	if store == nil || service == nil {
@@ -153,6 +161,28 @@ func (s *ProfileAdminService) queryWithFeedbackRefresh(ctx context.Context, pers
 		if err == nil {
 			pid = resolved
 		}
+	}
+	ttl := 0.0
+	if s.deps.ProfileTTLSeconds != nil {
+		ttl = s.deps.ProfileTTLSeconds()
+	}
+	if cacheOnly {
+		if pid == "" {
+			return map[string]any{"success": false, "error": "person_id 无效，且未能通过别名解析"}, nil
+		}
+		profile, stale, err := service.ReadPersonProfileSnapshot(ctx, pid, ttl)
+		if err != nil {
+			return nil, err
+		}
+		if stale {
+			if _, busy := s.refreshScheduling.LoadOrStore(pid, struct{}{}); !busy {
+				go func() {
+					defer s.refreshScheduling.Delete(pid)
+					s.enqueuePersonProfileRefresh(pid, "planner_profile_read", true)
+				}()
+			}
+		}
+		return profile, nil
 	}
 	var dirtyRequest map[string]any
 	if pid != "" {
@@ -168,10 +198,6 @@ func (s *ProfileAdminService) queryWithFeedbackRefresh(ctx context.Context, pers
 		if status == "pending" || status == "running" || status == "failed" {
 			shouldForce = true
 		}
-	}
-	ttl := 0.0
-	if s.deps.ProfileTTLSeconds != nil {
-		ttl = s.deps.ProfileTTLSeconds()
 	}
 	profile, err := service.QueryPersonProfile(ctx, pid, strings.TrimSpace(personKeyword), max(1, limit), ttl, shouldForce, sourceNote)
 	if err != nil {
@@ -299,7 +325,7 @@ func (s *ProfileAdminService) GetPersonProfile(ctx context.Context, personID str
 		return nil, err
 	}
 	s.MarkPersonActive(ctx, personID)
-	profile, err := s.queryWithFeedbackRefresh(ctx, personID, "", max(4, limit), false, "sdk_memory_kernel.get_person_profile")
+	profile, err := s.queryWithFeedbackRefresh(ctx, personID, "", max(4, limit), false, "sdk_memory_kernel.get_person_profile", false)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +369,7 @@ func (s *ProfileAdminService) QueryPersonProfileWithFeedbackRefresh(ctx context.
 	if err := s.initialize(ctx); err != nil {
 		return nil, err
 	}
-	return s.queryWithFeedbackRefresh(ctx, personID, "", max(1, limit), false, "sdk_memory_kernel.query_person_profile")
+	return s.queryWithFeedbackRefresh(ctx, personID, "", max(1, limit), false, "sdk_memory_kernel.query_person_profile", false)
 }
 
 // ProcessPersonProfileRefreshQueueBatch 对齐 _process_feedback_profile_refresh_batch 的公开入口
@@ -385,7 +411,8 @@ func (s *ProfileAdminService) MemoryProfileAdmin(ctx context.Context, action str
 		}
 		return result, nil
 	case "query":
-		profile, err := s.queryWithFeedbackRefresh(ctx, asString(payload["person_id"]), firstNonEmptyString(asString(payload["person_keyword"]), asString(payload["keyword"])), max(1, intOr(firstAny(payload["limit"], payload["top_k"]), 12, 1)), pyTruthy(payload["force_refresh"]), "sdk_memory_kernel.memory_profile_admin.query")
+		forceRefresh := pyTruthy(payload["force_refresh"])
+		profile, err := s.queryWithFeedbackRefresh(ctx, asString(payload["person_id"]), firstNonEmptyString(asString(payload["person_keyword"]), asString(payload["keyword"])), max(1, intOr(firstAny(payload["limit"], payload["top_k"]), 12, 1)), forceRefresh, "sdk_memory_kernel.memory_profile_admin.query", !forceRefresh && pyTruthy(payload["cache_only"]))
 		if err != nil {
 			return nil, err
 		}
@@ -393,6 +420,7 @@ func (s *ProfileAdminService) MemoryProfileAdmin(ctx context.Context, action str
 			return map[string]any{"success": false, "error": "invalid profile payload"}, nil
 		}
 		personID := strings.TrimSpace(asString(profile["person_id"]))
+		s.MarkPersonActive(ctx, personID)
 		if pyTruthy(profile["success"]) && personID != "" {
 			for key, value := range s.uncertainProfileCandidates(personID, asString(payload["context_text"])) {
 				profile[key] = value
@@ -782,7 +810,7 @@ func (s *ProfileAdminService) ProfileEvidenceAdmin(ctx context.Context, personID
 }
 
 func (s *ProfileAdminService) profileEvidenceAdmin(ctx context.Context, personID string, personKeyword string, limit int, forceRefresh bool) (map[string]any, error) {
-	profile, err := s.queryWithFeedbackRefresh(ctx, personID, personKeyword, max(1, limit), forceRefresh, "sdk_memory_kernel.memory_profile_admin.evidence")
+	profile, err := s.queryWithFeedbackRefresh(ctx, personID, personKeyword, max(1, limit), forceRefresh, "sdk_memory_kernel.memory_profile_admin.evidence", false)
 	if err != nil {
 		return nil, err
 	}

@@ -1148,7 +1148,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 				item["due_at_local"] = schedules.FormatLocalDueAt(due)
 			}
 		}
-		encoded, err := sonic.Marshal(items)
+		encoded, err := sonic.ConfigStd.Marshal(items)
 		if err != nil {
 			return ""
 		}

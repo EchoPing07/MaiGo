@@ -68,6 +68,34 @@ func (s *PersonProfileService) ApplyManualOverride(personID string, profilePaylo
 	return payload
 }
 
+// ReadPersonProfileSnapshot 读取画像快照并返回过期状态。
+func (s *PersonProfileService) ReadPersonProfileSnapshot(ctx context.Context, personID string, ttlSeconds float64) (map[string]any, bool, error) {
+	latest, err := s.store.GetLatestPersonProfileSnapshot(personID)
+	if err != nil {
+		return nil, false, err
+	}
+	stale := s.IsSnapshotStale(latest, ttlSeconds)
+	if len(latest) == 0 {
+		return map[string]any{"success": false, "person_id": personID}, stale, nil
+	}
+	aliases, primaryName := s.derivedPersonAliases(ctx, personID)
+	return s.cachedPersonProfile(personID, latest, aliases, primaryName), stale, nil
+}
+
+func (s *PersonProfileService) cachedPersonProfile(personID string, latest map[string]any, aliases []string, primaryName string) map[string]any {
+	payload := map[string]any{
+		"success":     true,
+		"person_id":   personID,
+		"person_name": primaryName,
+		"from_cache":  true,
+	}
+	payload = mergePersonProfilePayload(payload, latest)
+	if len(aliases) > 0 && personProfileValueMissing(payload["aliases"]) {
+		payload["aliases"] = aliases
+	}
+	return s.ApplyManualOverride(personID, payload)
+}
+
 // QueryPersonProfile 对齐 query_person_profile，查询或刷新人物画像
 // topK 为 0 时取 Python 默认 12，ttlSeconds 为 0 表示不写过期时间
 func (s *PersonProfileService) QueryPersonProfile(ctx context.Context, personID string, personKeyword string, topK int, ttlSeconds float64, forceRefresh bool, sourceNote string) (map[string]any, error) {
@@ -99,17 +127,7 @@ func (s *PersonProfileService) QueryPersonProfile(ctx context.Context, personID 
 	}
 	if !forceRefresh && !s.IsSnapshotStale(latest, ttlSeconds) {
 		aliases, primaryName := s.GetPersonAliases(ctx, pid)
-		payload := map[string]any{
-			"success":     true,
-			"person_id":   pid,
-			"person_name": primaryName,
-			"from_cache":  true,
-		}
-		payload = mergePersonProfilePayload(payload, latest)
-		if len(aliases) > 0 && personProfileValueMissing(payload["aliases"]) {
-			payload["aliases"] = aliases
-		}
-		return s.ApplyManualOverride(pid, payload), nil
+		return s.cachedPersonProfile(pid, latest, aliases, primaryName), nil
 	}
 
 	aliases, primaryName := s.GetPersonAliases(ctx, pid)

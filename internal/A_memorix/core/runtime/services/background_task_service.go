@@ -555,8 +555,15 @@ func (s *BackgroundTaskService) PersonProfileRefreshLoop(ctx context.Context) er
 		activeWindowHours := mathMax(1.0, pyFloatOr(s.cfg("person_profile.active_window_hours", 72.0), 72.0))
 		maxRefresh := max(1, pyIntOr(s.cfg("person_profile.max_refresh_per_cycle", 50), 50, 1))
 		cutoff := float64(time.Now().UnixNano())/1e9 - activeWindowHours*3600.0
-		candidates := make([]string, 0)
-		if s.deps.ActivePersonTimestamps != nil {
+		var candidates []string
+		if store := s.Meta(); store != nil {
+			var err error
+			candidates, err = store.GetActivePersonIDsForEnabledSwitches(&cutoff, maxRefresh)
+			if err != nil {
+				s.LoggerWarn("读取画像活跃人物失败: %v", err)
+			}
+		}
+		if candidates == nil && s.deps.ActivePersonTimestamps != nil {
 			type entry struct {
 				id     string
 				seenAt float64

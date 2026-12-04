@@ -172,7 +172,7 @@ func (s *Store) GetEnabledPersonProfileSwitches(limit int) ([]map[string]any, er
 
 // MarkPersonProfileActive 记录活跃人物（供定时按需刷新），对齐 Python mark_person_profile_active
 func (s *Store) MarkPersonProfileActive(streamID, userID, personID string, seenAt *float64) error {
-	if streamID == "" || userID == "" || personID == "" {
+	if personID == "" || (streamID == "") != (userID == "") {
 		return nil
 	}
 	ts := nowTimestamp()
@@ -194,15 +194,14 @@ func (s *Store) MarkPersonProfileActive(streamID, userID, personID string, seenA
 	return c.Commit()
 }
 
-// GetActivePersonIDsForEnabledSwitches 获取已开启开关范围内的活跃人物集合，
-// 对齐 Python get_active_person_ids_for_enabled_switches
+// GetActivePersonIDsForEnabledSwitches 获取全局活跃人物和已开启开关范围内的活跃人物。
 func (s *Store) GetActivePersonIDsForEnabledSwitches(activeAfter *float64, limit int) ([]string, error) {
 	query := `
 		SELECT a.person_id, MAX(a.last_seen_at) AS last_seen
 		FROM person_profile_active_persons a
-		JOIN person_profile_switches s
+		LEFT JOIN person_profile_switches s
 		  ON a.stream_id = s.stream_id AND a.user_id = s.user_id
-		WHERE s.enabled = 1`
+		WHERE (s.enabled = 1 OR (a.stream_id = '' AND a.user_id = ''))`
 	args := make([]any, 0, 2)
 	if activeAfter != nil {
 		query += " AND a.last_seen_at >= ?"

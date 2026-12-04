@@ -79,6 +79,8 @@ type PersonProfileRefreshEnqueueInput struct {
 	Reason string
 	// SourceQueryToolID 触发查询工具 ID，空白等价于 NULL
 	SourceQueryToolID string
+	// PreserveOutstanding 保留现有请求及其重试状态，避免重复读取推迟刷新。
+	PreserveOutstanding bool
 	// Conn 指定连接，nil 表示使用存储主连接；传入时不自行提交
 	Conn *Conn
 }
@@ -105,7 +107,7 @@ func (s *Store) EnqueuePersonProfileRefresh(input PersonProfileRefreshEnqueueInp
 	if sourceToolID != "" {
 		sourceToolValue = sourceToolID
 	}
-	if _, err := c.Exec(`
+	query := `
 		INSERT INTO person_profile_refresh_queue (
 			person_id, status, reason, source_query_tool_id, retry_count, last_error, requested_at, updated_at
 		) VALUES (?, 'pending', ?, ?, 0, NULL, ?, ?)
@@ -117,7 +119,11 @@ func (s *Store) EnqueuePersonProfileRefresh(input PersonProfileRefreshEnqueueInp
 			last_error = NULL,
 			requested_at = excluded.requested_at,
 			updated_at = excluded.updated_at
-	`, token, reasonValue, sourceToolValue, now, now); err != nil {
+`
+	if input.PreserveOutstanding {
+		query += " WHERE person_profile_refresh_queue.status = 'done'"
+	}
+	if _, err := c.Exec(query, token, reasonValue, sourceToolValue, now, now); err != nil {
 		return nil, err
 	}
 	if input.Conn == nil {

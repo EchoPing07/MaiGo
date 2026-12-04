@@ -201,7 +201,7 @@ func (s *focusPersonProfileService) ResolvePersonID(platform, userID, personName
 
 func (s *focusPersonProfileService) ProfileAdmin(personID string, limit int, contextText string) (map[string]any, error) {
 	return personinfo.DefaultRegistry().RawProfileAdmin(s.ctx, "query", map[string]any{
-		"person_id": personID, "limit": limit, "context_text": contextText,
+		"person_id": personID, "limit": limit, "context_text": contextText, "cache_only": true,
 	})
 }
 

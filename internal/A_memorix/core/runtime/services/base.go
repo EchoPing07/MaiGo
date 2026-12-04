@@ -185,6 +185,7 @@ type Metadata interface {
 	ReenqueueAuthoritativeRelationGraphProjectionJobs(jobs []map[string]any, enqueuedAt *float64) (int, error)
 	EnqueueEpisodeSourceRebuilds(sources []string, reason string, opts storage.EpisodeEnqueueOptions) int
 	EnqueuePersonProfileRefresh(input storage.PersonProfileRefreshEnqueueInput) (map[string]any, error)
+	GetActivePersonIDsForEnabledSwitches(activeAfter *float64, limit int) ([]string, error)
 
 	SetRelationVectorState(hashValue string, state string, errText *string, bumpRetry bool) (bool, error)
 	FtsUpsertTokenizedParagraph(paragraphHash string, conn *storage.Conn) bool
