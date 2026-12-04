@@ -23,6 +23,46 @@ fi
 PLUGINS_ROOT="${MAIBOT_INSTANCE_DIR:-$ROOT/app}/plugins"
 mkdir -p "$PLUGINS_ROOT"
 
+bundled_bin_needs_sync() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib, json, os, re, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+
+def load_ver(root):
+    try:
+        m = json.load(open(os.path.join(root, '_manifest.json'), encoding='utf-8'))
+        raw = str(m.get('version') or (m.get('plugin_info') or {}).get('version') or '')
+        nums = [int(x) for x in re.findall(r'\d+', raw)]
+        return tuple(nums)
+    except Exception:
+        return ()
+
+def bin_hashes(root):
+    base = os.path.join(root, 'bin')
+    out = {}
+    if not os.path.isdir(base):
+        return out
+    for dirpath, _, filenames in os.walk(base):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, base)
+            h = hashlib.sha256()
+            with open(full, 'rb') as f:
+                for chunk in iter(lambda: f.read(65536), b''):
+                    h.update(chunk)
+            out[rel] = h.hexdigest()
+    return out
+
+sv, dv = load_ver(src), load_ver(dst)
+if dv and sv and dv > sv:
+    sys.exit(1)
+if sv and (not dv or sv > dv):
+    sys.exit(0)
+sys.exit(0 if bin_hashes(src) != bin_hashes(dst) else 1)
+PY
+}
+
 sync_one() {
     local src="$1"
     local manifest="$src/_manifest.json"
@@ -49,9 +89,13 @@ PY
     local seed=""
     if [ -d "$src/bin" ]; then
         seed="$PLUGINS_ROOT/.bundled/$dest_name"
-        [ ! -f "$seed" ] || return 0
         mkdir -p "$(dirname "$seed")"
-        if [ -d "$dest/bin" ]; then
+        # 已卸载的随包插件不自动重新安装
+        if [ -f "$seed" ] && [ ! -d "$dest" ]; then
+            return 0
+        fi
+        # 已安装且二进制与版本均最新时跳过；不覆盖更高版本
+        if [ -d "$dest/bin" ] && ! bundled_bin_needs_sync "$src" "$dest"; then
             touch "$seed"
             return 0
         fi
