@@ -174,6 +174,7 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 		paragraphContentLower = append(paragraphContentLower, rowString(row, "content_low"))
 		timestamps = append(timestamps, rowFloat(row, "eff_time"))
 	}
+	paraRows = nil
 	numParagraphs := len(paragraphHashes)
 	paragraphHashToIdx := make(map[string]int, numParagraphs)
 	for i, hash := range paragraphHashes {
@@ -184,10 +185,12 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 
 	nodeNames := append([]string(nil), snapshot.NodeNames...)
 	numNodes := len(nodeNames)
+	nodeNamesLower := make([]string, numNodes)
 	nodeNameToIdx := make(map[string]int, numNodes)
 	nodeHashes := make([]string, numNodes)
 	nodeHashToIdx := make(map[string]int, numNodes)
 	for i, name := range nodeNames {
+		nodeNamesLower[i] = strings.ToLower(name)
 		nodeNameToIdx[name] = i
 		hash, hashErr := utils.ComputeHash(name)
 		if hashErr != nil {
@@ -226,8 +229,8 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 			}
 			mention := maxInt(1, rowInt(row, "mention_count"))
 			grounded := false
-			name := nodeNames[uIdx]
-			if name != "" && strings.Contains(paragraphContentLower[pIdx], strings.ToLower(name)) {
+			nameLow := nodeNamesLower[uIdx]
+			if nameLow != "" && strings.Contains(paragraphContentLower[pIdx], nameLow) {
 				grounded = true
 			}
 			factor := 0.55
@@ -354,6 +357,8 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 			paragraphRelationLists[pIdx] = append(paragraphRelationLists[pIdx], relationGrounding{relation: rIdx, weight: float32(weight)})
 		}
 	}
+	paragraphContentLower = nil
+	nodeNamesLower = nil
 	var paragraphRelationMatrix *csrMatrix
 	if len(prWeights) > 0 {
 		entries := make([]csrEntry, 0, len(prWeights))
@@ -475,12 +480,22 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 		rpMask, reMask, eeMask, rrMask, s.config.CSLSDebiasWeight, dimension)
 
 	_, normPropagation, colStochastic, danglingMask := s.buildAugmentedGraph(snapshot.RawAdj, nodeNames, nodeVectors, nodeHasVector, nodeCSLSBias, groundedParagraphs, graphVectorStore, nodeHashes)
-	contextualNodeVecs, smoothedParaVecs := s.computeGraphSmoothedRepresentations(paragraphVectors, paragraphHasVector, nodeVectors, nodeHasVector, rawPN, normPropagation, dimension)
+	// 若向量库支持只读流式加权累加，预先计算段落去锥偏移并允许原地平滑，
+	// 避免同时在 Go 堆保留 paragraphVectors 与 smoothedParaVecs 两份 113 MiB 矩阵。
+	accStore, canStreamParaAcc := paragraphVectorStore.(topicGraphDeconedAccStore)
+	var precomputedPConeShift []float32
+	if canStreamParaAcc {
+		precomputedPConeShift = computeParagraphConeShift(paragraphVectors, paragraphHasVector, dimension)
+	}
+	contextualNodeVecs, smoothedParaVecs := s.computeGraphSmoothedRepresentations(paragraphVectors, paragraphHasVector, nodeVectors, nodeHasVector, rawPN, normPropagation, dimension, canStreamParaAcc)
+	if canStreamParaAcc {
+		paragraphVectors = nil
+	}
 	topicCentroids, softResponsibilities := s.discoverSoftTopics(smoothedParaVecs, paragraphHasVector)
 	topicCount := topicCentroids.rows
 
 	globalPR, nodeTopicImportance, paragraphTopicImportance, topicQueryCentroids, summaries := s.solveTopicImportance(
-		topicCentroids, softResponsibilities, paragraphHashes, paragraphVectors, paragraphHasVector,
+		topicCentroids, softResponsibilities, paragraphHashes, paragraphVectors, accStore, precomputedPConeShift, paragraphHasVector,
 		paragraphFreshness, smoothedParaVecs, nodeNames, nodeVectors, nodeHasVector, contextualNodeVecs,
 		nodeIDF, relationEndpoints, relationWeights, relationVectors, relationHasVector,
 		paragraphNodeMatrix, paragraphRelationMatrix, colStochastic, danglingMask, queryConeShift, dimension)

@@ -71,6 +71,7 @@ func (s *TopicImportanceSolver) ProjectIncremental(existing *TopicImportanceInde
 		contentByHash[hash] = rowString(row, "content_low")
 		timeByHash[hash] = rowFloat(row, "eff_time")
 	}
+	paraRows = nil
 	newParagraphHashes := append(append([]string(nil), existing.ParagraphHashes...), addedHashes...)
 	numParagraphs := len(newParagraphHashes)
 	paragraphHashToIdx := make(map[string]int, numParagraphs)
@@ -98,6 +99,10 @@ func (s *TopicImportanceSolver) ProjectIncremental(existing *TopicImportanceInde
 		nodeHashToIdx[nodeHashes[i]] = i
 	}
 
+	nodeNamesLower := make([]string, numNodes)
+	for i, name := range nodeNames {
+		nodeNamesLower[i] = strings.ToLower(name)
+	}
 	nodeDF := make([]float32, numNodes)
 	peP := make([]int, 0)
 	peU := make([]int, 0)
@@ -122,7 +127,7 @@ func (s *TopicImportanceSolver) ProjectIncremental(existing *TopicImportanceInde
 				continue
 			}
 			mention := maxInt(1, rowInt(row, "mention_count"))
-			grounded := strings.Contains(contentByHash[pHash], strings.ToLower(nodeNames[uIdx]))
+			grounded := strings.Contains(contentByHash[pHash], nodeNamesLower[uIdx])
 			factor := 0.55
 			if grounded {
 				factor = 1.0

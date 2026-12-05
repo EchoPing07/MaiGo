@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync"
 
+	"MaiGo/internal/A_memorix/core/storage"
+
 	"gonum.org/v1/gonum/blas"
 	"gonum.org/v1/gonum/blas/blas32"
 )
@@ -51,36 +53,152 @@ func (m *denseMatrix) multiply(other *denseMatrix) *denseMatrix {
 	if m.rows == 0 || out.cols == 0 || m.cols == 0 {
 		return out
 	}
-	work := m.rows * m.cols * other.cols
-	if work >= 500_000 {
-		left := blas32.General{Data: m.data, Rows: m.rows, Cols: m.cols, Stride: m.cols}
-		right := blas32.General{Data: other.data, Rows: other.rows, Cols: other.cols, Stride: other.cols}
-		target := blas32.General{Data: out.data, Rows: out.rows, Cols: out.cols, Stride: out.cols}
-		blas32.Gemm(blas.NoTrans, blas.NoTrans, 1, left, right, 0, target)
+	// 针对短高×长宽矩阵（如 K×N 乘 N×D，K<=64）使用多核 AVX2 AXPY，避免单线程纯 Go BLAS 瓶颈
+	if m.rows <= 64 && other.cols >= 64 && m.cols >= 128 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 8 {
+			workers = 8
+		}
+		if workers > m.rows {
+			workers = m.rows
+		}
+		if workers <= 1 {
+			multiplyAxpyRange(m, other, out, 0, m.rows)
+			return out
+		}
+		var wg sync.WaitGroup
+		chunk := (m.rows + workers - 1) / workers
+		for start := 0; start < m.rows; start += chunk {
+			end := start + chunk
+			if end > m.rows {
+				end = m.rows
+			}
+			wg.Add(1)
+			go func(s, e int) {
+				defer wg.Done()
+				multiplyAxpyRange(m, other, out, s, e)
+			}(start, end)
+		}
+		wg.Wait()
 		return out
 	}
-	multiplyRows := func(start, end int) {
-		for i := start; i < end; i++ {
-			left := m.row(i)
-			target := out.row(i)
-			for k, value := range left {
-				if value == 0 {
-					continue
-				}
-				right := other.data[k*other.cols : (k+1)*other.cols]
-				for j := 0; j < len(right); j++ {
-					target[j] += value * right[j]
-				}
+	work := m.rows * m.cols * other.cols
+	if work >= 500_000 {
+		parallelSGEMMRows(m.data, m.rows, m.cols, other.data, other.rows, other.cols, blas.NoTrans, out.data)
+		return out
+	}
+	for i := 0; i < m.rows; i++ {
+		left := m.row(i)
+		target := out.row(i)
+		for k, value := range left {
+			if value == 0 {
+				continue
 			}
+			storage.AxpyFloat32(target, other.row(k), value)
 		}
+	}
+	return out
+}
+
+// weightedSumRows 按输入行切分多核并行计算 out[k] = sum_i w(i, k) * X[i]。
+// 每个 worker 仅维护 outRows*dim 的 L2 局部累加器，全进程只扫描 1 遍输入矩阵 X。
+func weightedSumRows(numItems, outRows, dim int, accumulate func(start, end int, localOut []float32)) *denseMatrix {
+	out := newDenseMatrix(outRows, dim)
+	if numItems <= 0 || outRows <= 0 || dim <= 0 {
+		return out
 	}
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 8 {
 		workers = 8
 	}
-	if work < 2_000_000 || workers <= 1 {
-		multiplyRows(0, m.rows)
+	if workers <= 1 || numItems < 1024 {
+		accumulate(0, numItems, out.data)
 		return out
+	}
+	partials := make([][]float32, workers)
+	var wg sync.WaitGroup
+	chunk := (numItems + workers - 1) / workers
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		if start >= numItems {
+			break
+		}
+		end := start + chunk
+		if end > numItems {
+			end = numItems
+		}
+		partials[w] = make([]float32, outRows*dim)
+		wg.Add(1)
+		go func(wi, s, e int) {
+			defer wg.Done()
+			accumulate(s, e, partials[wi])
+		}(w, start, end)
+	}
+	wg.Wait()
+	for _, partial := range partials {
+		if partial != nil {
+			storage.AxpyFloat32(out.data, partial, 1)
+		}
+	}
+	return out
+}
+
+func multiplyAxpyRange(m, other, out *denseMatrix, rStart, rEnd int) {
+	inner := m.cols
+	for k := 0; k < inner; k++ {
+		src := other.row(k)
+		for i := rStart; i < rEnd; i++ {
+			if w := m.data[i*inner+k]; w != 0 {
+				storage.AxpyFloat32(out.row(i), src, w)
+			}
+		}
+	}
+}
+
+// multiplyTransB 计算 m * other^T，使用多核 4 路 SIMD 点积加速且不构造转置副本
+func (m *denseMatrix) multiplyTransB(other *denseMatrix) *denseMatrix {
+	if m.cols != other.cols {
+		return newDenseMatrix(m.rows, other.rows)
+	}
+	out := newDenseMatrix(m.rows, other.rows)
+	m.multiplyTransBInto(other, out)
+	return out
+}
+
+func (m *denseMatrix) multiplyTransBInto(other *denseMatrix, out *denseMatrix) {
+	if m.rows == 0 || other.rows == 0 || m.cols == 0 {
+		return
+	}
+	outCols := other.rows
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	runRows := func(start, end int) {
+		var batch [4]float32
+		for i := start; i < end; i++ {
+			left := m.row(i)
+			dst := out.data[i*outCols : (i+1)*outCols]
+			j := 0
+			for ; j+3 < outCols; j += 4 {
+				storage.DotFloat32Batch4(left, other.row(j), other.row(j+1), other.row(j+2), other.row(j+3), &batch)
+				dst[j] = batch[0]
+				dst[j+1] = batch[1]
+				dst[j+2] = batch[2]
+				dst[j+3] = batch[3]
+			}
+			for ; j < outCols; j++ {
+				dst[j] = storage.DotFloat32(left, other.row(j))
+			}
+		}
+	}
+	work := m.rows * m.cols * outCols
+	if workers <= 1 || m.rows < 32 || work < 250_000 {
+		runRows(0, m.rows)
+		return
+	}
+	if workers > m.rows {
+		workers = m.rows
 	}
 	var wg sync.WaitGroup
 	chunk := (m.rows + workers - 1) / workers
@@ -90,27 +208,65 @@ func (m *denseMatrix) multiply(other *denseMatrix) *denseMatrix {
 			end = m.rows
 		}
 		wg.Add(1)
-		go func(start, end int) {
+		go func(s, e int) {
 			defer wg.Done()
-			multiplyRows(start, end)
+			runRows(s, e)
 		}(start, end)
 	}
 	wg.Wait()
-	return out
+}
+
+func parallelSGEMMRows(aData []float32, aRows, aCols int, bData []float32, bRows, bCols int, transB blas.Transpose, outData []float32) {
+	outCols := bCols
+	if transB == blas.Trans {
+		outCols = bRows
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	work := aRows * aCols * outCols
+	if workers <= 1 || aRows < 64 || work < 1_000_000 {
+		left := blas32.General{Data: aData, Rows: aRows, Cols: aCols, Stride: aCols}
+		right := blas32.General{Data: bData, Rows: bRows, Cols: bCols, Stride: bCols}
+		target := blas32.General{Data: outData, Rows: aRows, Cols: outCols, Stride: outCols}
+		blas32.Gemm(blas.NoTrans, transB, 1, left, right, 0, target)
+		return
+	}
+	if workers > aRows {
+		workers = aRows
+	}
+	var wg sync.WaitGroup
+	chunk := (aRows + workers - 1) / workers
+	for start := 0; start < aRows; start += chunk {
+		end := start + chunk
+		if end > aRows {
+			end = aRows
+		}
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			rows := e - s
+			left := blas32.General{Data: aData[s*aCols : e*aCols], Rows: rows, Cols: aCols, Stride: aCols}
+			right := blas32.General{Data: bData, Rows: bRows, Cols: bCols, Stride: bCols}
+			target := blas32.General{Data: outData[s*outCols : e*outCols], Rows: rows, Cols: outCols, Stride: outCols}
+			blas32.Gemm(blas.NoTrans, transB, 1, left, right, 0, target)
+		}(start, end)
+	}
+	wg.Wait()
 }
 
 func (m *denseMatrix) multiplyVector(vec []float32) []float32 {
 	out := make([]float32, m.rows)
-	if m.rows == 0 || m.cols == 0 {
+	if m.rows == 0 || m.cols == 0 || len(vec) < m.cols {
 		return out
 	}
-	if len(vec) < m.cols {
-		return out
-	}
-	matrix := blas32.General{Data: m.data, Rows: m.rows, Cols: m.cols, Stride: m.cols}
-	input := blas32.Vector{Data: vec, N: m.cols, Inc: 1}
-	output := blas32.Vector{Data: out, N: m.rows, Inc: 1}
-	blas32.Gemv(blas.NoTrans, 1, matrix, input, 0, output)
+	v := vec[:m.cols]
+	parallelFor(m.rows, func(start, end int) {
+		for i := start; i < end; i++ {
+			out[i] = storage.DotFloat32(m.row(i), v)
+		}
+	})
 	return out
 }
 
@@ -222,12 +378,19 @@ func median(values []float64) float64 {
 		return 0
 	}
 	sorted := append([]float64(nil), values...)
-	sort.Float64s(sorted)
-	n := len(sorted)
-	if n%2 == 1 {
-		return sorted[n/2]
+	return medianInPlace(sorted)
+}
+
+func medianInPlace(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
 	}
-	return (sorted[n/2-1] + sorted[n/2]) / 2
+	sort.Float64s(values)
+	n := len(values)
+	if n%2 == 1 {
+		return values[n/2]
+	}
+	return (values[n/2-1] + values[n/2]) / 2
 }
 
 func populationStd(values []float64) float64 {

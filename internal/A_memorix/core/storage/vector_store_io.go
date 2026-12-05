@@ -218,6 +218,8 @@ func truncateAndSync(path string, size int64) error {
 
 // rollbackAppendTailLocked 把成对文件回滚到指定长度，对齐 _rollback_append_tail_unlocked
 func (s *VectorStore) rollbackAppendTailLocked(journal map[string]any, vectorBytes int64, idBytes int64) error {
+	s.closeReadFileLocked()
+	s.invalidateScanSnapshotLocked()
 	targetVectorBytes, _ := jsonInteger(journal["target_vector_bytes"])
 	targetIDBytes, _ := jsonInteger(journal["target_id_bytes"])
 	actualVectorBytes, err := fileSizeOrZero(s.binPath())
@@ -418,6 +420,7 @@ func (s *VectorStore) appendPairLocked(vectorBytes []byte, idsBytes []byte, vect
 		s.entries[intID] = entry
 		s.entryOrder = append(s.entryOrder, intID)
 	}
+	s.invalidateScanSnapshotLocked()
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	memorixutils "MaiGo/internal/A_memorix/core/utils"
 )
@@ -343,7 +344,36 @@ type VectorStore struct {
 	entryOrder  []int64
 	vectorDtype string
 
+	scanSnap *vectorScanSnapshot
+
+	ioMu         sync.RWMutex
+	readFile     *os.File
+	readFilePath string
+	readMapping  *readOnlyMapping
+	mappedSize   int64
+
 	lock *reentrantMutex
+}
+
+// vectorScanSnapshot 是按磁盘物理偏移排序的不可变活跃条目视图，
+// 供并发 Search / SearchBatch 无锁共享扫描并缓存单条向量的归一化因子。
+type vectorScanSnapshot struct {
+	rows        []vectorScanRow
+	invNormBits []uint32
+	hasDeleted  bool
+	rowSize     int
+	dimension   int
+	binSize     int64
+	vectorDtype string
+}
+
+type vectorScanRow struct {
+	intID       int64
+	hash        string
+	offset      int64
+	seq         int32
+	deleted     bool
+	unquantized []float32
 }
 
 type vectorIndexEntry struct {
@@ -448,7 +478,39 @@ func (s *VectorStore) indexPath() string { return filepath.Join(s.dataDir, "vect
 func (s *VectorStore) generateID(key string) int64 { return GenerateVectorID(key) }
 
 // invalidateIDMap 让 int64 -> 字符串反查表失效
-func (s *VectorStore) invalidateIDMap() { s.knownHashesRevision++ }
+func (s *VectorStore) invalidateIDMap() {
+	s.knownHashesRevision++
+	s.scanSnap = nil
+}
+
+// invalidateScanSnapshotLocked 使缓存的扫描快照失效
+func (s *VectorStore) invalidateScanSnapshotLocked() {
+	s.scanSnap = nil
+}
+
+// closeReadFileLocked 关闭持久化只读文件句柄与内存映射，确保压缩/回滚/重载前无文件占用
+func (s *VectorStore) closeReadFileLocked() {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if s.readMapping != nil {
+		_ = s.readMapping.Close()
+		s.readMapping = nil
+		s.mappedSize = 0
+	}
+	if s.readFile != nil {
+		_ = s.readFile.Close()
+		s.readFile = nil
+		s.readFilePath = ""
+	}
+}
+
+// Close 释放持久化只读文件句柄
+func (s *VectorStore) Close() error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.closeReadFileLocked()
+	return nil
+}
 
 // invalidateIDOffsets 让磁盘行号映射失效
 func (s *VectorStore) invalidateIDOffsets() {

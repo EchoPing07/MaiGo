@@ -10,6 +10,69 @@ import (
 	"go.uber.org/zap"
 )
 
+type prCSRTransition struct {
+	n       int
+	indptr  []int32
+	srcIdx  []int32
+	weights []float32
+}
+
+func (g *GraphStore) ensurePageRankTransition() *prCSRTransition {
+	n := len(g.nodes)
+	if g.prTransition != nil && g.prTransitionRev == g.graphRevision && !g.adjacencyDirty && g.prTransition.n == n {
+		return g.prTransition
+	}
+	adjacency := g.adjacency
+	outDegreesInv := make([]float32, n)
+	for idx := 0; idx < n; idx++ {
+		if idx < adjacency.size {
+			if degree := adjacency.sumRow(idx); degree != 0 {
+				outDegreesInv[idx] = 1.0 / degree
+			}
+		}
+	}
+	counts := make([]int32, n)
+	totalNNZ := 0
+	for source := 0; source < adjacency.size; source++ {
+		for _, entry := range adjacency.rows[source] {
+			if int(entry.col) >= n {
+				continue
+			}
+			counts[entry.col]++
+			totalNNZ++
+		}
+	}
+	indptr := make([]int32, n+1)
+	for i := 0; i < n; i++ {
+		indptr[i+1] = indptr[i] + counts[i]
+	}
+	srcIdx := make([]int32, totalNNZ)
+	weights := make([]float32, totalNNZ)
+	cursor := make([]int32, n)
+	copy(cursor, indptr[:n])
+	for source := 0; source < adjacency.size; source++ {
+		inv := outDegreesInv[source]
+		for _, entry := range adjacency.rows[source] {
+			target := int(entry.col)
+			if target >= n {
+				continue
+			}
+			pos := cursor[target]
+			cursor[target] = pos + 1
+			srcIdx[pos] = int32(source)
+			weights[pos] = entry.weight * inv
+		}
+	}
+	g.prTransition = &prCSRTransition{
+		n:       n,
+		indptr:  indptr,
+		srcIdx:  srcIdx,
+		weights: weights,
+	}
+	g.prTransitionRev = g.graphRevision
+	return g.prTransition
+}
+
 // ComputePageRank 计算个性化 PageRank，参数与 Python 版本一一对应
 func (g *GraphStore) ComputePageRank(personalization map[string]float64, alpha float64, maxIter int, tol float64) map[string]float64 {
 	if g.adjacency == nil || len(g.nodes) == 0 {
@@ -17,47 +80,22 @@ func (g *GraphStore) ComputePageRank(personalization map[string]float64, alpha f
 		return map[string]float64{}
 	}
 	n := len(g.nodes)
-	adjacency := g.adjacency
+	tr := g.ensurePageRankTransition()
 
-	// 出度按 float32 求和，与 scipy sum(axis=1) 的 dtype 保持一致
-	outDegrees := make([]float32, n)
-	for idx := 0; idx < n; idx++ {
-		if idx < adjacency.size {
-			outDegrees[idx] = adjacency.sumRow(idx)
-		}
-	}
-	outDegreesInv := make([]float32, n)
-	for idx, degree := range outDegrees {
-		if degree != 0 {
-			outDegreesInv[idx] = 1.0 / degree
-		}
-	}
-
-	// 转移矩阵按目标行组织：M[target, source] = float32(weight * inv[source])
-	transition := make([][]matrixEntry, n)
-	for source := 0; source < adjacency.size; source++ {
-		for _, entry := range adjacency.rows[source] {
-			if int(entry.col) >= n {
-				continue
-			}
-			value := entry.weight * outDegreesInv[source]
-			transition[entry.col] = append(transition[entry.col], matrixEntry{col: int32(source), weight: value})
-		}
-	}
-
-	var p []float64
+	p := make([]float64, n)
 	if personalization == nil {
-		p = make([]float64, n)
+		uniform := 1.0 / float64(n)
 		for idx := range p {
-			p[idx] = 1.0 / float64(n)
+			p[idx] = uniform
 		}
 	} else {
-		p = make([]float64, n)
 		keys := make([]string, 0, len(personalization))
 		for node := range personalization {
 			keys = append(keys, node)
 		}
-		sort.Strings(keys)
+		if len(keys) > 1 {
+			sort.Strings(keys)
+		}
 		for _, node := range keys {
 			canon := g.canonicalize(node)
 			weight := personalization[node]
@@ -70,30 +108,37 @@ func (g *GraphStore) ComputePageRank(personalization map[string]float64, alpha f
 			sum += value
 		}
 		if sum == 0 {
+			uniform := 1.0 / float64(n)
 			for idx := range p {
-				p[idx] = 1.0 / float64(n)
+				p[idx] = uniform
 			}
 		} else {
+			invSum := 1.0 / sum
 			for idx := range p {
-				p[idx] /= sum
+				p[idx] *= invSum
 			}
 		}
 	}
-	pOrig := append([]float64(nil), p...)
+	pOrig := make([]float64, n)
+	copy(pOrig, p)
+	pNew := make([]float64, n)
 
+	oneMinusAlpha := 1 - alpha
+	indptr := tr.indptr
+	srcIdx := tr.srcIdx
+	weights := tr.weights
 	converged := false
 	for iteration := 0; iteration < maxIter; iteration++ {
-		pNew := make([]float64, n)
+		var currentSum float64
 		for target := 0; target < n; target++ {
 			var total float64
-			for _, entry := range transition[target] {
-				total += float64(entry.weight) * p[entry.col]
+			start, end := indptr[target], indptr[target+1]
+			for pos := start; pos < end; pos++ {
+				total += float64(weights[pos]) * p[srcIdx[pos]]
 			}
-			pNew[target] = alpha*total + (1-alpha)*pOrig[target]
-		}
-		var currentSum float64
-		for _, value := range pNew {
-			currentSum += value
+			val := alpha*total + oneMinusAlpha*pOrig[target]
+			pNew[target] = val
+			currentSum += val
 		}
 		if currentSum < 1.0 {
 			diff := 1.0 - currentSum
@@ -105,13 +150,12 @@ func (g *GraphStore) ComputePageRank(personalization map[string]float64, alpha f
 		for idx := range pNew {
 			delta += math.Abs(pNew[idx] - p[idx])
 		}
+		p, pNew = pNew, p
 		if delta < tol {
 			zap.L().Debug("PageRank 已收敛", zap.Int("iterations", iteration+1))
-			p = pNew
 			converged = true
 			break
 		}
-		p = pNew
 	}
 	if !converged {
 		zap.L().Warn("PageRank 未在限定迭代次数内收敛", zap.Int("max_iter", maxIter))

@@ -17,6 +17,7 @@ func (s *VectorStore) Delete(ids []string) (int, error) {
 		return 0, err
 	}
 	count := 0
+	var removed map[int64]struct{}
 	for _, hashValue := range ids {
 		if _, known := s.knownHashes[hashValue]; !known {
 			continue
@@ -27,8 +28,22 @@ func (s *VectorStore) Delete(ids []string) (int, error) {
 		}
 		s.deletedIDs[intID] = struct{}{}
 		s.savedMetadata = nil
-		s.removeEntryLocked(intID)
+		delete(s.entries, intID)
+		if removed == nil {
+			removed = make(map[int64]struct{}, len(ids))
+		}
+		removed[intID] = struct{}{}
 		count++
+	}
+	if len(removed) > 0 {
+		kept := s.entryOrder[:0]
+		for _, value := range s.entryOrder {
+			if _, drop := removed[value]; !drop {
+				kept = append(kept, value)
+			}
+		}
+		s.entryOrder = kept
+		s.invalidateScanSnapshotLocked()
 	}
 	s.totalDeleted += count
 	if err := s.checkRebuildNeededLocked(); err != nil {
@@ -145,6 +160,9 @@ func (s *VectorStore) Restore(ids []string) (int, error) {
 	for _, intID := range added {
 		delete(s.deletedIDs, intID)
 		s.savedMetadata = nil
+	}
+	if len(added) > 0 {
+		s.invalidateScanSnapshotLocked()
 	}
 	return len(added), nil
 }

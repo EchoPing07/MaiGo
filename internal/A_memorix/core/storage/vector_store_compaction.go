@@ -89,6 +89,7 @@ func (s *VectorStore) rebuildIndexLocked() error {
 	if err := writeJSONObject(s.compactionJournalPath(), journal); err != nil {
 		return err
 	}
+	s.closeReadFileLocked()
 	if err := s.replaceCompactionTmpPairLocked(tmpBinPath, tmpIDsPath); err != nil {
 		return err
 	}
@@ -103,6 +104,7 @@ func (s *VectorStore) rebuildIndexLocked() error {
 	s.invalidateIDOffsets()
 	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
+	s.invalidateScanSnapshotLocked()
 	s.trained = false
 
 	// 压缩已剔除 tombstone 行，对应哈希一并从成员集移除
@@ -243,6 +245,7 @@ func (s *VectorStore) recoverInterruptedCompactionLocked() error {
 		return s.finalizeCompactionCommitLocked()
 	}
 
+	s.closeReadFileLocked()
 	if err := s.restoreCompactionBackupLocked(journal); err != nil {
 		return err
 	}

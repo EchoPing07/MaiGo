@@ -94,10 +94,12 @@ type GraphStore struct {
 	nodeToIdx map[string]int
 	nodeAttrs map[string]map[string]any
 
-	adjacency      *sparseMatrix
-	adjacencyT     *sparseMatrix
-	adjacencyDirty bool
-	saliencyCache  map[string]float64
+	adjacency       *sparseMatrix
+	adjacencyT      *sparseMatrix
+	adjacencyDirty  bool
+	saliencyCache   map[string]float64
+	prTransition    *prCSRTransition
+	prTransitionRev int64
 
 	totalNodesAdded   int64
 	totalEdgesAdded   int64

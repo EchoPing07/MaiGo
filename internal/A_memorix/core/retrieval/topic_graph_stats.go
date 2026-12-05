@@ -4,6 +4,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"MaiGo/internal/A_memorix/core/storage"
 )
 
 func estimateQueryNullDistribution(queryVecs, probeVecs *denseMatrix, fallback [2]float64, probeCSLSBias []float32, cslsWeight float64) ([]float32, []float32) {
@@ -199,13 +201,30 @@ func computeCSLSItemBias(itemVectors *denseMatrix, itemValid []bool, refProbes *
 		return out
 	}
 	itemBg := make([]float64, itemVectors.rows)
-	for i := 0; i < itemVectors.rows; i++ {
-		values := make([]float64, refProbes.rows)
-		for j := 0; j < refProbes.rows; j++ {
-			values[j] = dotProduct(itemVectors.row(i), refProbes.row(j))
+	probeCount := refProbes.rows
+	parallelFor(itemVectors.rows, func(rangeStart, rangeEnd int) {
+		scratch := make([]float64, probeCount)
+		var batch [4]float32
+		for i := rangeStart; i < rangeEnd; i++ {
+			if !itemValid[i] {
+				continue
+			}
+			row := itemVectors.row(i)
+			j := 0
+			for ; j+3 < probeCount; j += 4 {
+				storage.DotFloat32Batch4(row, refProbes.row(j), refProbes.row(j+1), refProbes.row(j+2), refProbes.row(j+3), &batch)
+				scratch[j] = float64(batch[0])
+				scratch[j+1] = float64(batch[1])
+				scratch[j+2] = float64(batch[2])
+				scratch[j+3] = float64(batch[3])
+			}
+			for ; j < probeCount; j++ {
+				scratch[j] = float64(storage.DotFloat32(row, refProbes.row(j)))
+			}
+			sort.Float64s(scratch)
+			itemBg[i] = quantileSorted(scratch, 0.45)
 		}
-		itemBg[i] = quantile(values, 0.45)
-	}
+	})
 	validBg := make([]float64, 0, validCount)
 	for i, valid := range itemValid {
 		if valid {
@@ -271,6 +290,11 @@ func fetchVectorsMatrix(store TopicGraphVectorStore, ids []string, dimension int
 	valid := make([]bool, len(ids))
 	if len(ids) == 0 || store == nil || dimension <= 0 {
 		return matrix, valid
+	}
+	if directStore, ok := store.(topicGraphDirectFillStore); ok {
+		if err := directStore.FillVectorsByIDs(ids, typedPrefix, matrix.data, valid, dimension); err == nil {
+			return matrix, valid
+		}
 	}
 	position := make(map[string]int, len(ids))
 	for i, id := range ids {

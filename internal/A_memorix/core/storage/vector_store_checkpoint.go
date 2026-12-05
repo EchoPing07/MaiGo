@@ -205,6 +205,7 @@ func (s *VectorStore) rollbackCleanupCheckpointLocked(token string) error {
 		return fmt.Errorf("cleanup checkpoint 期间出现了不允许的向量压缩事务")
 	}
 
+	s.closeReadFileLocked()
 	if err := truncateAndSync(s.binPath(), checkpoint.vectorBytes); err != nil {
 		return err
 	}
@@ -231,6 +232,7 @@ func (s *VectorStore) rollbackCleanupCheckpointLocked(token string) error {
 
 	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
+	s.invalidateScanSnapshotLocked()
 	s.knownHashes = map[string]struct{}{}
 	s.deletedIDs = map[int64]struct{}{}
 	s.invalidateIDMap()

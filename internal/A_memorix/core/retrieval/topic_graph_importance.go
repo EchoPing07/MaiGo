@@ -2,10 +2,30 @@ package retrieval
 
 import (
 	"math"
-	"sync"
+
+	"MaiGo/internal/A_memorix/core/storage"
 )
 
-func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix, softResponsibilities *denseMatrix, paragraphHashes []string, paragraphVectors *denseMatrix, paragraphHasVector []bool, paragraphFreshness []float32, smoothedParaVecs *denseMatrix, nodeNames []string, nodeVectors *denseMatrix, nodeHasVector []bool, contextualNodeVecs *denseMatrix, nodeIDF []float32, relationEndpoints [][2]int32, relationWeights []float32, relationVectors *denseMatrix, relationHasVector []bool, paragraphNodeMatrix *csrMatrix, paragraphRelationMatrix *csrMatrix, colStochastic *csrMatrix, danglingMask []bool, queryConeShift []float32, dimension int) ([]float32, *denseMatrix, *denseMatrix, *denseMatrix, []TopicClusterSummary) {
+func computeParagraphConeShift(paragraphVectors *denseMatrix, paragraphHasVector []bool, dimension int) []float32 {
+	pConeShift := make([]float32, dimension)
+	validPCount := 0
+	for _, valid := range paragraphHasVector {
+		if valid {
+			validPCount++
+		}
+	}
+	if validPCount >= 4 {
+		meanP := meanMasked(paragraphVectors, paragraphHasVector)
+		if dotProduct(meanP, meanP) > 0.14 {
+			for i := range pConeShift {
+				pConeShift[i] = 0.88 * meanP[i]
+			}
+		}
+	}
+	return pConeShift
+}
+
+func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix, softResponsibilities *denseMatrix, paragraphHashes []string, paragraphVectors *denseMatrix, paraAccStore topicGraphDeconedAccStore, precomputedPConeShift []float32, paragraphHasVector []bool, paragraphFreshness []float32, smoothedParaVecs *denseMatrix, nodeNames []string, nodeVectors *denseMatrix, nodeHasVector []bool, contextualNodeVecs *denseMatrix, nodeIDF []float32, relationEndpoints [][2]int32, relationWeights []float32, relationVectors *denseMatrix, relationHasVector []bool, paragraphNodeMatrix *csrMatrix, paragraphRelationMatrix *csrMatrix, colStochastic *csrMatrix, danglingMask []bool, queryConeShift []float32, dimension int) ([]float32, *denseMatrix, *denseMatrix, *denseMatrix, []TopicClusterSummary) {
 	numParagraphs := len(paragraphHashes)
 	numNodes := len(nodeNames)
 	topicCount := topicCentroids.rows
@@ -15,7 +35,7 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 	var globalPR []float32
 	nodeTopicImportance := newDenseMatrix(numNodes, topicCount)
 	if numNodes > 0 {
-		rawAffinity := contextualNodeVecs.multiply(topicCentroids.transpose())
+		rawAffinity := contextualNodeVecs.multiplyTransB(topicCentroids)
 		specAffinity := newDenseMatrix(numNodes, topicCount)
 		for i := 0; i < numNodes; i++ {
 			row := make([]float64, topicCount)
@@ -187,20 +207,9 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 	}
 
 	topicQueryCentroids := newDenseMatrix(topicCount, dimension)
-	validPCount := 0
-	for _, valid := range paragraphHasVector {
-		if valid {
-			validPCount++
-		}
-	}
-	pConeShift := make([]float32, dimension)
-	if validPCount >= 4 {
-		meanP := meanMasked(paragraphVectors, paragraphHasVector)
-		if dotProduct(meanP, meanP) > 0.14 {
-			for i := range pConeShift {
-				pConeShift[i] = 0.88 * meanP[i]
-			}
-		}
+	pConeShift := precomputedPConeShift
+	if pConeShift == nil {
+		pConeShift = computeParagraphConeShift(paragraphVectors, paragraphHasVector, dimension)
 	}
 	var resN *denseMatrix
 	if numNodes > 0 {
@@ -215,55 +224,103 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 	} else {
 		resN = nodeVectors
 	}
-	for t := 0; t < topicCount; t++ {
-		acc := make([]float32, dimension)
-		weightSum := 0.0
-		partialAcc := make([][]float32, 0)
-		partialSum := make([]float64, 0)
-		var partialMu sync.Mutex
-		parallelFor(numParagraphs, func(start, end int) {
-			localAcc := make([]float32, dimension)
-			localSum := 0.0
-			localBuffer := make([]float32, dimension)
+	paraTopicAcc := newDenseMatrix(topicCount, dimension)
+	topicWeightSum := make([]float64, topicCount)
+	streamed := false
+	if paragraphVectors == nil && paraAccStore != nil {
+		if err := paraAccStore.AccumulateDeconedWeightedByIDs(
+			paragraphHashes,
+			softResponsibilities.data,
+			topicCount,
+			pConeShift,
+			paraTopicAcc.data,
+			topicWeightSum,
+		); err == nil {
+			streamed = true
+		}
+	}
+	if !streamed && paragraphVectors != nil {
+		hasPConeShift := false
+		for _, v := range pConeShift {
+			if v != 0 {
+				hasPConeShift = true
+				break
+			}
+		}
+		pInvNorm := make([]float32, numParagraphs)
+		if hasPConeShift {
+			parallelFor(numParagraphs, func(start, end int) {
+				for i := start; i < end; i++ {
+					if !paragraphHasVector[i] {
+						continue
+					}
+					row := paragraphVectors.row(i)
+					var sumSq float64
+					for d := 0; d < dimension; d++ {
+						diff := float64(row[d] - pConeShift[d])
+						sumSq += diff * diff
+					}
+					norm := math.Sqrt(sumSq)
+					if norm > 1e-8 {
+						pInvNorm[i] = float32(1.0 / norm)
+					}
+				}
+			})
+		} else {
+			for i := 0; i < numParagraphs; i++ {
+				if paragraphHasVector[i] {
+					pInvNorm[i] = 1
+				}
+			}
+		}
+		topicScaledSum := make([]float64, topicCount)
+		for i := 0; i < numParagraphs; i++ {
+			if !paragraphHasVector[i] {
+				continue
+			}
+			inv := float64(pInvNorm[i])
+			respRow := softResponsibilities.row(i)
+			for t := 0; t < topicCount; t++ {
+				w := float64(respRow[t])
+				topicWeightSum[t] += w
+				topicScaledSum[t] += w * inv
+			}
+		}
+		paraTopicAcc = weightedSumRows(numParagraphs, topicCount, dimension, func(start, end int, localOut []float32) {
 			for i := start; i < end; i++ {
 				if !paragraphHasVector[i] {
 					continue
 				}
-				weight := float64(softResponsibilities.at(i, t))
-				localSum += weight
-				copy(localBuffer, paragraphVectors.row(i))
-				for j := range localBuffer {
-					localBuffer[j] -= pConeShift[j]
+				inv := pInvNorm[i]
+				if inv == 0 {
+					continue
 				}
-				norm := float32(vectorNorm(localBuffer))
-				if norm > 1e-8 {
-					for j := range localBuffer {
-						localBuffer[j] /= norm
+				src := paragraphVectors.row(i)
+				respRow := softResponsibilities.row(i)
+				for t := 0; t < topicCount; t++ {
+					if scaled := respRow[t] * inv; scaled != 0 {
+						storage.AxpyFloat32(localOut[t*dimension:(t+1)*dimension], src, scaled)
 					}
-				} else {
-					for j := range localBuffer {
-						localBuffer[j] = 0
-					}
-				}
-				for j := range localAcc {
-					localAcc[j] += float32(weight * float64(localBuffer[j]))
 				}
 			}
-			partialMu.Lock()
-			partialAcc = append(partialAcc, localAcc)
-			partialSum = append(partialSum, localSum)
-			partialMu.Unlock()
 		})
-		for i := range partialAcc {
-			weightSum += partialSum[i]
-			for j := range acc {
-				acc[j] += partialAcc[i][j]
+		if hasPConeShift {
+			for t := 0; t < topicCount; t++ {
+				if topicScaledSum[t] != 0 {
+					storage.AxpyFloat32(paraTopicAcc.row(t), pConeShift, -float32(topicScaledSum[t]))
+				}
 			}
 		}
-		if weightSum > 1e-8 {
+	}
+	for t := 0; t < topicCount; t++ {
+		acc := paraTopicAcc.row(t)
+		if topicWeightSum[t] > 1e-8 {
+			invW := float32(1.0 / topicWeightSum[t])
 			for j := range acc {
-				acc[j] = float32(float64(acc[j]) / weightSum)
+				acc[j] *= invW
 			}
+		} else {
+			clear(acc)
 		}
 		if numNodes > 0 {
 			weights := make([]float32, numNodes)
@@ -329,7 +386,7 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 				}
 			}
 			l2NormalizeRows(resR)
-			rawRelSem := resR.multiply(topicQueryCentroids.transpose())
+			rawRelSem := resR.multiplyTransB(topicQueryCentroids)
 			relSem := newDenseMatrix(numRelations, topicCount)
 			for r := 0; r < numRelations; r++ {
 				if topicCount > 1 {
@@ -381,27 +438,30 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 	}
 	normalizeColumns(paraGraphImp)
 
-	rawParaSem := smoothedParaVecs.multiply(topicCentroids.transpose())
+	rawParaSem := smoothedParaVecs.multiplyTransB(topicCentroids)
 	paraSem := newDenseMatrix(numParagraphs, topicCount)
-	for i := 0; i < numParagraphs; i++ {
-		if topicCount > 1 {
-			values := make([]float64, topicCount)
-			for t := 0; t < topicCount; t++ {
-				values[t] = float64(rawParaSem.at(i, t))
+	parallelFor(numParagraphs, func(start, end int) {
+		scratch := make([]float64, topicCount)
+		for i := start; i < end; i++ {
+			rawRow := rawParaSem.row(i)
+			outRow := paraSem.row(i)
+			respRow := softResponsibilities.row(i)
+			if topicCount > 1 {
+				for t := 0; t < topicCount; t++ {
+					scratch[t] = float64(rawRow[t])
+				}
+				base := math.Max(0, math.Min(0.88, medianInPlace(scratch)))
+				invDenom := 1.0 / math.Max(0.12, 1-base)
+				for t := 0; t < topicCount; t++ {
+					sem := math.Max(0, (float64(rawRow[t])-base)*invDenom)
+					outRow[t] = float32(0.65*sem) + 0.35*respRow[t]
+				}
+			} else {
+				sem := math.Max(0, float64(rawRow[0]))
+				outRow[0] = float32(0.65*sem) + 0.35*respRow[0]
 			}
-			base := math.Max(0, math.Min(0.88, median(values)))
-			for t, value := range values {
-				paraSem.set(i, t, float32(math.Max(0, (value-base)/math.Max(0.12, 1-base))))
-			}
-		} else {
-			paraSem.set(i, 0, float32(math.Max(0, float64(rawParaSem.at(i, 0)))))
 		}
-	}
-	for i := 0; i < numParagraphs; i++ {
-		for t := 0; t < topicCount; t++ {
-			paraSem.set(i, t, 0.65*paraSem.at(i, t)+0.35*softResponsibilities.at(i, t))
-		}
-	}
+	})
 	normalizeColumns(paraSem)
 
 	combined := paraSem

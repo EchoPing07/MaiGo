@@ -71,6 +71,7 @@ func (s *VectorStore) indexPersistedIDsLocked(ids []int64) {
 		s.entries[id] = vectorIndexEntry{offset: int64(index) * itemSize, normalize: true}
 		s.entryOrder = append(s.entryOrder, id)
 	}
+	s.invalidateScanSnapshotLocked()
 }
 
 // bootstrapFallbackLocked 从磁盘自举回退索引，对齐 _bootstrap_fallback_from_disk_unlocked

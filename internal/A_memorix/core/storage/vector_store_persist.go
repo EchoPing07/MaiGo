@@ -294,6 +294,8 @@ func (s *VectorStore) loadLocked(dataDir string, expectedEmbeddingFingerprint ma
 		return fmt.Errorf("VectorStore 只能从初始化时绑定的 data_dir 加载")
 	}
 	s.savedMetadata = nil
+	s.closeReadFileLocked()
+	s.invalidateScanSnapshotLocked()
 
 	// 先按元数据确定行宽，否则 float16 / float32 成对文件无法正确判长
 	metaExists := false
@@ -455,6 +457,7 @@ func (s *VectorStore) loadLocked(dataDir string, expectedEmbeddingFingerprint ma
 func (s *VectorStore) rebuildLoadedIndexLocked() error {
 	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
+	s.invalidateScanSnapshotLocked()
 	if s.binCount > 0 {
 		if err := s.forceTrainSmallDataLocked(); err != nil {
 			return err
@@ -481,8 +484,10 @@ func (s *VectorStore) rebuildLoadedIndexLocked() error {
 
 // resetEmptyRuntimeLocked 清空运行时状态，对齐 _reset_empty_runtime_unlocked
 func (s *VectorStore) resetEmptyRuntimeLocked() {
+	s.closeReadFileLocked()
 	s.entries = map[int64]vectorIndexEntry{}
 	s.entryOrder = nil
+	s.invalidateScanSnapshotLocked()
 	s.knownHashes = map[string]struct{}{}
 	s.deletedIDs = map[int64]struct{}{}
 	s.invalidateIDMap()

@@ -23,18 +23,31 @@ type TopicGraphOptions struct {
 }
 
 type TopicGraphRetriever struct {
-	paragraphVectorStore TopicGraphVectorStore
-	graphVectorStore     TopicGraphVectorStore
-	graphStore           TopicGraphGraphStore
-	metadataStore        TopicGraphMetadataStore
-	encoder              TopicGraphEncoder
-	sparseIndex          TopicGraphSparseIndex
-	config               TopicGraphConfig
-	solver               *TopicImportanceSolver
-	snapshotProvider     TopicGraphSnapshotProvider
+	paragraphVectorStore   TopicGraphVectorStore
+	graphVectorStore       TopicGraphVectorStore
+	graphStore             TopicGraphGraphStore
+	metadataStore          TopicGraphMetadataStore
+	encoder                TopicGraphEncoder
+	sparseIndex            TopicGraphSparseIndex
+	config                 TopicGraphConfig
+	solver                 *TopicImportanceSolver
+	snapshotProvider       TopicGraphSnapshotProvider
+	customSnapshotProvider bool
 
 	indexMu     sync.Mutex
 	cachedIndex *TopicImportanceIndex
+}
+
+type topicGraphBatchVectorStore interface {
+	SearchBatch(queries [][]float32, k int, filterDeleted bool, allowedIDs []string) ([][]string, [][]float64, error)
+}
+
+type topicGraphDirectFillStore interface {
+	FillVectorsByIDs(ids []string, typedPrefix string, dst []float32, valid []bool, dimension int) error
+}
+
+type topicGraphDeconedAccStore interface {
+	AccumulateDeconedWeightedByIDs(ids []string, weights []float32, topicCount int, coneShift []float32, outAcc []float32, outWeightSum []float64) error
 }
 
 func NewTopicGraphRetriever(opts TopicGraphOptions) (*TopicGraphRetriever, error) {
@@ -53,21 +66,23 @@ func NewTopicGraphRetriever(opts TopicGraphOptions) (*TopicGraphRetriever, error
 		graphVectorStore = opts.ParagraphVectorStore
 	}
 	provider := opts.SnapshotProvider
+	customProvider := provider != nil
 	if provider == nil {
 		provider = func() (GraphSnapshot, error) {
 			return CaptureTopicGraphSnapshot(opts.GraphStore), nil
 		}
 	}
 	return &TopicGraphRetriever{
-		paragraphVectorStore: opts.ParagraphVectorStore,
-		graphVectorStore:     graphVectorStore,
-		graphStore:           opts.GraphStore,
-		metadataStore:        opts.MetadataStore,
-		encoder:              opts.Encoder,
-		sparseIndex:          opts.SparseIndex,
-		config:               config,
-		solver:               NewTopicImportanceSolver(&config),
-		snapshotProvider:     provider,
+		paragraphVectorStore:   opts.ParagraphVectorStore,
+		graphVectorStore:       graphVectorStore,
+		graphStore:             opts.GraphStore,
+		metadataStore:          opts.MetadataStore,
+		encoder:                opts.Encoder,
+		sparseIndex:            opts.SparseIndex,
+		config:                 config,
+		solver:                 NewTopicImportanceSolver(&config),
+		snapshotProvider:       provider,
+		customSnapshotProvider: customProvider,
 	}, nil
 }
 
@@ -96,6 +111,15 @@ func (r *TopicGraphRetriever) computeCacheKey(graphRevision, nodeRevision int64)
 func (r *TopicGraphRetriever) EnsureIndex(forceRebuild bool) (*TopicImportanceIndex, error) {
 	r.indexMu.Lock()
 	defer r.indexMu.Unlock()
+	if !forceRebuild && r.cachedIndex != nil && !r.customSnapshotProvider && r.graphStore != nil {
+		cacheKey, keyErr := r.computeCacheKey(r.graphStore.GraphRevision(), r.graphStore.NodeRevision())
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		if r.cachedIndex.CacheKey == cacheKey {
+			return r.cachedIndex, nil
+		}
+	}
 	snapshot, err := r.snapshotProvider()
 	if err != nil {
 		return nil, err
@@ -285,6 +309,48 @@ func (r *TopicGraphRetriever) retrieveSync(ctx context.Context, messages []strin
 	sparseCache := make([]topicSparseCache, numMsgs)
 	msgSalience := make([]float64, numMsgs)
 
+	// 批量检索全部有效消息，将多条消息的多次全库扫盘合并为单次批量扫描
+	validMsgIdx := make([]int, 0, numMsgs)
+	validQueries := make([][]float32, 0, numMsgs)
+	for m := 0; m < numMsgs; m++ {
+		if validMsgs[m] {
+			validMsgIdx = append(validMsgIdx, m)
+			validQueries = append(validQueries, msgVecs.row(m))
+		}
+	}
+	var batchedGraphIDs [][]string
+	var batchedGraphScores [][]float64
+	if r.graphVectorStore != nil && r.graphVectorStore.NumVectors() > 0 && len(validQueries) > 0 {
+		if batchStore, ok := r.graphVectorStore.(topicGraphBatchVectorStore); ok {
+			idsBatch, scoresBatch, searchErr := batchStore.SearchBatch(validQueries, candidateGraphK, true, nil)
+			if searchErr != nil {
+				return nil, searchErr
+			}
+			batchedGraphIDs = make([][]string, numMsgs)
+			batchedGraphScores = make([][]float64, numMsgs)
+			for i, m := range validMsgIdx {
+				batchedGraphIDs[m] = idsBatch[i]
+				batchedGraphScores[m] = scoresBatch[i]
+			}
+		}
+	}
+	var batchedParaIDs [][]string
+	var batchedParaScores [][]float64
+	if r.paragraphVectorStore.NumVectors() > 0 && len(validQueries) > 0 {
+		if batchStore, ok := r.paragraphVectorStore.(topicGraphBatchVectorStore); ok {
+			idsBatch, scoresBatch, searchErr := batchStore.SearchBatch(validQueries, candidateParagraphK, true, allowedSorted)
+			if searchErr != nil {
+				return nil, searchErr
+			}
+			batchedParaIDs = make([][]string, numMsgs)
+			batchedParaScores = make([][]float64, numMsgs)
+			for i, m := range validMsgIdx {
+				batchedParaIDs[m] = idsBatch[i]
+				batchedParaScores[m] = scoresBatch[i]
+			}
+		}
+	}
+
 	for m := 0; m < numMsgs; m++ {
 		if !validMsgs[m] {
 			continue
@@ -324,9 +390,16 @@ func (r *TopicGraphRetriever) retrieveSync(ctx context.Context, messages []strin
 
 		bestGraphZ := 0.0
 		if r.graphVectorStore != nil && r.graphVectorStore.NumVectors() > 0 {
-			ids, scores, searchErr := r.graphVectorStore.Search(qVec, candidateGraphK, true, nil)
-			if searchErr != nil {
-				return nil, searchErr
+			var ids []string
+			var scores []float64
+			if batchedGraphIDs != nil {
+				ids, scores = batchedGraphIDs[m], batchedGraphScores[m]
+			} else {
+				var searchErr error
+				ids, scores, searchErr = r.graphVectorStore.Search(qVec, candidateGraphK, true, nil)
+				if searchErr != nil {
+					return nil, searchErr
+				}
 			}
 			for position, id := range ids {
 				raw := 0.0
@@ -386,9 +459,16 @@ func (r *TopicGraphRetriever) retrieveSync(ctx context.Context, messages []strin
 
 		bestParagraphZ := 0.0
 		if r.paragraphVectorStore.NumVectors() > 0 {
-			ids, scores, searchErr := r.paragraphVectorStore.Search(qVec, candidateParagraphK, true, allowedSorted)
-			if searchErr != nil {
-				return nil, searchErr
+			var ids []string
+			var scores []float64
+			if batchedParaIDs != nil {
+				ids, scores = batchedParaIDs[m], batchedParaScores[m]
+			} else {
+				var searchErr error
+				ids, scores, searchErr = r.paragraphVectorStore.Search(qVec, candidateParagraphK, true, allowedSorted)
+				if searchErr != nil {
+					return nil, searchErr
+				}
 			}
 			for position, id := range ids {
 				paragraphIndex, ok := index.ParagraphHashToIdx[id]
