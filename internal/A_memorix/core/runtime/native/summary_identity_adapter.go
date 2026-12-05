@@ -8,6 +8,7 @@ import (
 
 	"MaiGo/internal/A_memorix/core/storage"
 	"MaiGo/internal/A_memorix/core/utils"
+	"MaiGo/internal/person_info/identity"
 )
 
 // summaryIdentityStoreAdapter 把身份表适配为摘要身份存储
@@ -41,49 +42,73 @@ func (a summaryIdentityStoreAdapter) ObservePersonIdentity(input utils.IdentityO
 
 // summaryIdentityHostAdapter 提供摘要所需的身份解析与消息渲染
 type summaryIdentityHostAdapter struct {
-	store           *storage.Store
-	findMessages    func(platform string, sessionID string, messageID string, limit int) ([]utils.SessionMessage, error)
-	botSelfIDs      map[string]map[string]struct{}
-	botSelfResolver func(platform string, userID string) bool
+	store               *storage.Store
+	findMessages        func(platform string, sessionID string, messageID string, limit int) ([]utils.SessionMessage, error)
+	botSelfIDs          map[string]map[string]struct{}
+	botSelfResolver     func(platform string, userID string) bool
+	personProfile       func(personID string) (utils.PersonProfileRow, bool)
+	historicalNicknames func(platform string, identityPlatform string, userID string) ([]string, error)
+	personIDResolver    func(platform string, userID string) string
 }
 
-// PersonID 按平台用户 ID 解析 person_id，未登记时回退平台用户 ID
+func (r *Runtime) newSummaryIdentityHost() summaryIdentityHostAdapter {
+	return summaryIdentityHostAdapter{
+		store:               r.metadataStore,
+		findMessages:        r.findMessages,
+		botSelfIDs:          r.botSelfIDs,
+		botSelfResolver:     r.botSelfResolver,
+		personProfile:       r.summaryPersonProfile,
+		historicalNicknames: r.historicalNicknames,
+		personIDResolver:    r.personIDResolver,
+	}
+}
+
+// PersonID 对齐宿主 get_person_id：按平台与用户号计算 MD5 身份标识
 func (a summaryIdentityHostAdapter) PersonID(platform, userID string) string {
-	platform = normalizeSummaryPlatform(platform)
+	rawPlatform := strings.TrimSpace(platform)
+	normalizedPlatform := normalizeSummaryPlatform(rawPlatform)
 	userID = strings.TrimSpace(userID)
-	if platform == "" || userID == "" {
+	if normalizedPlatform == "" || userID == "" {
 		return ""
 	}
-	rows, err := a.store.Query(
-		"SELECT person_id FROM person_identities WHERE platform=? AND user_id=? LIMIT 1", platform, userID)
-	if err == nil && len(rows) > 0 {
-		if personID := strings.TrimSpace(utils.PyStr(rows[0]["person_id"])); personID != "" {
-			return personID
+	if a.personIDResolver != nil {
+		if resolved := strings.TrimSpace(a.personIDResolver(rawPlatform, userID)); resolved != "" {
+			return resolved
 		}
 	}
-	return userID
+	return identity.PersonID(normalizedPlatform, userID)
 }
 
-// PersonProfile 读取人物主档中的称呼
+// PersonProfile 查询人物主档称呼，优先读取宿主 person_info，缺失时回退 person_identities
 func (a summaryIdentityHostAdapter) PersonProfile(personID string) (utils.PersonProfileRow, bool) {
-	identity, err := a.store.GetPersonIdentity(personID)
-	if err != nil || identity == nil {
-		return utils.PersonProfileRow{}, false
+	if a.personProfile != nil {
+		if row, ok := a.personProfile(personID); ok {
+			return row, true
+		}
 	}
-	return utils.PersonProfileRow{PersonName: identity.CanonicalName, UserNickname: identity.CanonicalName}, true
+	if a.store != nil {
+		identityRow, err := a.store.GetPersonIdentity(personID)
+		if err == nil && identityRow != nil {
+			return utils.PersonProfileRow{PersonName: identityRow.CanonicalName, UserNickname: identityRow.CanonicalName}, true
+		}
+	}
+	return utils.PersonProfileRow{}, false
 }
 
-// HistoricalNicknames 读取历史称呼
+// HistoricalNicknames 查询历史称呼，优先读取宿主 mai_messages，未接线时回退 person_identity_aliases
 func (a summaryIdentityHostAdapter) HistoricalNicknames(platform, identityPlatform, userID string) ([]string, error) {
-	platform = normalizeSummaryPlatform(platform)
+	if a.historicalNicknames != nil {
+		return a.historicalNicknames(platform, identityPlatform, userID)
+	}
+	normalizedPlatform := normalizeSummaryPlatform(platform)
 	userID = strings.TrimSpace(userID)
-	if platform == "" || userID == "" {
+	if normalizedPlatform == "" || userID == "" || a.store == nil {
 		return nil, nil
 	}
 	rows, err := a.store.Query(
 		`SELECT DISTINCT a.alias FROM person_identity_aliases a
 		 JOIN person_identities i ON i.person_id = a.person_id
-		 WHERE i.platform=? AND i.user_id=? ORDER BY a.alias`, platform, userID)
+		 WHERE i.platform=? AND i.user_id=? ORDER BY a.alias`, normalizedPlatform, userID)
 	if err != nil {
 		return nil, err
 	}

@@ -245,8 +245,19 @@ func memoryPersonIdentities(personIDs []string) map[string]map[string]any {
 			}
 			cardnames := []string{}
 			for _, item := range listValue(decodeMemoryJSONPayload(row["group_cardname"], []any{})) {
-				if token := strings.TrimSpace(anyTrimmed(item)); token != "" {
-					cardnames = append(cardnames, token)
+				switch typed := item.(type) {
+				case map[string]any:
+					token := strings.TrimSpace(anyTrimmed(typed["group_cardname"]))
+					if token == "" {
+						token = strings.TrimSpace(anyTrimmed(typed["group_nick_name"]))
+					}
+					if token != "" {
+						cardnames = append(cardnames, token)
+					}
+				case string:
+					if token := strings.TrimSpace(typed); token != "" {
+						cardnames = append(cardnames, token)
+					}
 				}
 			}
 			identities[personID] = map[string]any{

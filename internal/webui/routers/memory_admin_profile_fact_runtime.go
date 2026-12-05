@@ -57,14 +57,18 @@ func (d Deps) handleMemoryProfileSearch(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	payload := map[string]any{
-		"person_keyword": mqString(r, "person_keyword"), "limit": 200,
-		"person_id": mqString(r, "person_id"),
+	personID := mqString(r, "person_id")
+	platform := mqString(r, "platform")
+	userID := mqString(r, "user_id")
+	keyword := mqString(r, "person_keyword")
+	if personID == "" && platform != "" && userID != "" {
+		personID = personinfo.DefaultRegistry().ResolvePersonID(r.Context(), platform, userID, "", false)
 	}
-	if raw := mqString(r, "person_id"); raw != "" {
-		payload["person_id"] = raw
+	fetchLimit := limit
+	if fetchLimit < 200 {
+		fetchLimit = 200
 	}
-	result, err := callMemoryAdmin(r, "memory_profile_admin", "list", payload)
+	result, err := callMemoryAdmin(r, "memory_profile_admin", "list", map[string]any{"limit": fetchLimit})
 	if err != nil {
 		writeInternalError(w, err)
 		return
@@ -74,14 +78,18 @@ func (d Deps) handleMemoryProfileSearch(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusServiceUnavailable, "A_Memorix 服务未接线: memory_profile_admin/list")
 		return
 	}
-	items := filterProfileSearchItems(mapped, strings.ToLower(mqString(r, "person_keyword")), limit)
+	mapped = d.decorateMemoryProfileIdentities(r.Context(), mapped)
+	items := filterProfileSearchItems(mapped, personID, strings.ToLower(keyword), limit)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true, "items": items, "count": len(items), "limit": limit,
-		"query": mqString(r, "person_keyword"),
+		"query": map[string]any{
+			"person_id": personID, "person_keyword": keyword,
+			"platform": platform, "user_id": userID,
+		},
 	})
 }
 
-func filterProfileSearchItems(result map[string]any, keyword string, limit int) []map[string]any {
+func filterProfileSearchItems(result map[string]any, personID, keyword string, limit int) []map[string]any {
 	rawItems, _ := result["items"].([]any)
 	if rawItems == nil {
 		if typed, ok := result["items"].([]map[string]any); ok {
@@ -97,17 +105,15 @@ func filterProfileSearchItems(result map[string]any, keyword string, limit int) 
 		if !ok {
 			continue
 		}
+		if personID != "" && strings.TrimSpace(anyTrimmed(item["person_id"])) != personID {
+			continue
+		}
 		if keyword != "" && !profileSearchMatches(item, keyword) {
 			continue
 		}
 		out = append(out, item)
 		if len(out) >= limit {
 			break
-		}
-	}
-	if len(rawItems) == 0 {
-		if items, ok := result["items"].([]map[string]any); ok {
-			return items
 		}
 	}
 	return out
@@ -120,8 +126,27 @@ func profileSearchMatches(item map[string]any, keyword string) bool {
 			return true
 		}
 	}
+	switch override := item["manual_override"].(type) {
+	case map[string]any:
+		for _, key := range []string{"override_text", "text"} {
+			if strings.Contains(strings.ToLower(anyTrimmed(override[key])), keyword) {
+				return true
+			}
+		}
+	case string:
+		if strings.Contains(strings.ToLower(strings.TrimSpace(override)), keyword) {
+			return true
+		}
+	}
 	for _, key := range []string{"group_cardname_list", "cardnames"} {
-		if raw, ok := item[key].([]any); ok {
+		switch raw := item[key].(type) {
+		case []string:
+			for _, one := range raw {
+				if strings.Contains(strings.ToLower(strings.TrimSpace(one)), keyword) {
+					return true
+				}
+			}
+		case []any:
 			for _, one := range raw {
 				if strings.Contains(strings.ToLower(anyTrimmed(one)), keyword) {
 					return true

@@ -54,6 +54,14 @@ type Options struct {
 	BotSelfIDs map[string][]string
 	// BotSelfResolver 运行期机器人自身账号判定，非 nil 时优先于 BotSelfIDs，供宿主接 bot_accounts
 	BotSelfResolver func(platform string, userID string) bool
+	// PersonProfileIdentity 宿主人物主档读取接口（person_info）
+	PersonProfileIdentity utils.PersonProfileIdentitySource
+	// SummaryPersonProfile 按 person_id 查询摘要身份所需的称呼与群名片
+	SummaryPersonProfile func(personID string) (utils.PersonProfileRow, bool)
+	// HistoricalNicknames 查询宿主历史消息里的昵称与群名片
+	HistoricalNicknames func(platform string, identityPlatform string, userID string) ([]string, error)
+	// PersonIDResolver 按平台与用户号计算规范 person_id
+	PersonIDResolver func(platform string, userID string) string
 }
 
 // Report 装配结果，如实记录已装配、缺失与降级的通道
@@ -87,6 +95,10 @@ type Runtime struct {
 	personality           string
 	botSelfIDs            map[string]map[string]struct{}
 	botSelfResolver       func(platform string, userID string) bool
+	personProfileIdentity utils.PersonProfileIdentitySource
+	summaryPersonProfile  func(personID string) (utils.PersonProfileRow, bool)
+	historicalNicknames   func(platform string, identityPlatform string, userID string) ([]string, error)
+	personIDResolver      func(platform string, userID string) string
 
 	initLock   sync.Mutex
 	writerLock *memruntime.RuntimeWriterLock
@@ -184,6 +196,10 @@ func OpenKernel(kernel *memruntime.Kernel, opts Options) (*Runtime, error) {
 		personality:           opts.Personality,
 		botSelfIDs:            normalizeBotSelfIDs(opts.BotSelfIDs),
 		botSelfResolver:       opts.BotSelfResolver,
+		personProfileIdentity: opts.PersonProfileIdentity,
+		summaryPersonProfile:  opts.SummaryPersonProfile,
+		historicalNicknames:   opts.HistoricalNicknames,
+		personIDResolver:      opts.PersonIDResolver,
 		degraded:              map[string]struct{}{},
 	}
 	runtime.writerLock = memruntime.NewRuntimeWriterLock(filepath.Join(dataDir, ".a_memorix_runtime_writer.lock"))

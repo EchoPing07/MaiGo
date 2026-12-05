@@ -74,6 +74,15 @@ func BuildNativeOptions(deps NativeRuntimeDeps) native.Options {
 		query := NewNativeMessageQuery(deps.DB)
 		options.MessageSource = query
 		options.FindMessages = query.FindMessages
+		personIdentity := NewNativePersonIdentitySource(deps.DB)
+		options.PersonProfileIdentity = personIdentity
+		options.PersonIDResolver = personIdentity.ResolvePersonID
+		options.SummaryPersonProfile = func(personID string) (utils.PersonProfileRow, bool) {
+			return personIdentity.SummaryPersonProfile(context.Background(), personID)
+		}
+		options.HistoricalNicknames = func(platform, identityPlatform, userID string) ([]string, error) {
+			return personIdentity.HistoricalNicknames(context.Background(), platform, identityPlatform, userID)
+		}
 	}
 	if deps.ModelStore != nil && deps.ModelConfig != nil {
 		gateway := NewNativeLLMGateway(deps.ModelStore, deps.ModelConfig)

@@ -67,10 +67,7 @@ func (r *Runtime) newSummaryImporter() *utils.SummaryImporter {
 		LLM:           r.llmGateway,
 		Messages:      r.messageSource,
 		IdentityStore: summaryIdentityStoreAdapter{store: r.metadataStore},
-		IdentityHost: summaryIdentityHostAdapter{
-			store: r.metadataStore, findMessages: r.findMessages,
-			botSelfIDs: r.botSelfIDs, botSelfResolver: r.botSelfResolver,
-		},
+		IdentityHost:  r.newSummaryIdentityHost(),
 		Prompt:              r.summaryPrompt(),
 		DeduplicatorFactory: r.summaryDedupFactory(store),
 		PluginConfig:        r.kernel.Config(),

@@ -280,7 +280,7 @@ func (r *Runtime) profileAdminDeps() services.ProfileAdminDeps {
 			}
 			return utils.ObserveIdentity(
 				summaryIdentityStoreAdapter{store: r.metadataStore},
-				summaryIdentityHostAdapter{store: r.metadataStore, findMessages: r.findMessages},
+				r.newSummaryIdentityHost(),
 				utils.ObserveIdentityParams{Platform: platform, UserID: userID, Aliases: aliases, GroupID: groupID},
 			)
 		},
@@ -316,6 +316,7 @@ func (r *Runtime) personProfileService() *utils.PersonProfileService {
 		Config:         r.kernel.Cfg,
 		Logger:         r.logger,
 		Store:          personProfileStoreAdapter{store: store},
+		Identity:       r.personProfileIdentity,
 		Retriever:      profileRetrieverAdapter{runtime: r},
 		LLM:            llm,
 		ModelSignature: modelSignature,
