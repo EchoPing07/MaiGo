@@ -199,8 +199,7 @@ func decodeBase64Image(raw string) ([]byte, error) {
 }
 
 func trimBase64Prefix(raw string) string {
-	lowered := strings.ToLower(raw)
-	if !strings.HasPrefix(lowered, "data:") {
+	if len(raw) < len("data:") || !strings.EqualFold(raw[:len("data:")], "data:") {
 		return raw
 	}
 	if index := strings.IndexByte(raw, ','); index >= 0 {

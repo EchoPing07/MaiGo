@@ -1,6 +1,7 @@
 package expressionvector
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"os"
@@ -82,6 +83,23 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 	s.embeddingProfile = payload.EmbeddingProfile
 	s.pendingClusterChanges = nil
 	s.forceClusterRebuild = false
+	s.persistedMetadata = [32]byte{}
+	s.persistedVectors = [32]byte{}
+	if !legacyInline && payload.Version == expressionVectorIndexFileVersion && payload.VectorsFile != "" {
+		arrays := make(map[string]expressionVectorArray, len(s.profiles)*2)
+		for _, profile := range s.profiles {
+			arrays[profile.metadata.VectorsKey] = profile.vectors
+			arrays[profile.metadata.ClusterCentersKey] = profile.clusterCenters
+		}
+		s.persistedMetadata, err = expressionVectorMetadataDigest(payload)
+		if err != nil {
+			return err
+		}
+		s.persistedVectors, err = expressionVectorArraysDigest(arrays)
+		if err != nil {
+			return err
+		}
+	}
 	if err := s.loadEmbeddingFailuresFileLocked(); err != nil {
 		return err
 	}
@@ -102,6 +120,8 @@ func (s *PersistentExpressionVectorStore) resetLocked() {
 	s.vectorBacking.close()
 	s.vectorBacking = nil
 	s.vectorViews.Unlock()
+	s.persistedMetadata = [32]byte{}
+	s.persistedVectors = [32]byte{}
 	s.generatedAt = ""
 	s.activeMarker = ""
 	s.profiles = make(map[string]*expressionVectorProfileState)
@@ -623,21 +643,6 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		s.generatedAt = now
 	}
 	dimension := s.profiles[activeMarker].vectors.cols
-	nextVectorsPath, err := expressionVectorVersionedVectorsPath(s.path)
-	if err != nil {
-		return err
-	}
-	if err := writeExpressionVectorNPZ(nextVectorsPath, arrays); err != nil {
-		return err
-	}
-	backing, mappedVectors, mappingErr := mapWrittenExpressionVectors(nextVectorsPath, s.profiles)
-	committed := false
-	defer func() {
-		if !committed {
-			backing.close()
-			_ = os.Remove(nextVectorsPath)
-		}
-	}()
 	activeModel := firstNonEmptyExpressionVectorText(s.profiles[activeMarker].metadata.EmbeddingModel, expressionVectorEmbeddingModel)
 	payload := persistentExpressionVectorFile{
 		Version:                 expressionVectorIndexFileVersion,
@@ -647,7 +652,6 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		EmbeddingDimension:      dimension,
 		EmbeddingProfileMarker:  activeMarker,
 		EmbeddingProfileVersion: expressionVectorProfileVersion,
-		VectorsFile:             filepath.Base(nextVectorsPath),
 		SampleCount:             len(allExpressions),
 		Expressions:             allExpressions,
 		Clusters:                persistentExpressionClusters(allExpressions),
@@ -655,6 +659,50 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		EmbeddingFailures:       s.sortedEmbeddingFailuresLocked(),
 		ClusterMaintenance:      s.clusterMaintenance,
 		EmbeddingProfile:        s.embeddingProfile,
+	}
+	metadataDigest, err := expressionVectorMetadataDigest(payload)
+	if err != nil {
+		return err
+	}
+	vectorsDigest, err := expressionVectorArraysDigest(arrays)
+	if err != nil {
+		return err
+	}
+	_, vectorsErr := os.Stat(s.vectorsFile)
+	reuseVectors := vectorsErr == nil && vectorsDigest == s.persistedVectors
+	if reuseVectors && metadataDigest == s.persistedMetadata {
+		if _, err := os.Stat(s.path); err == nil {
+			s.removeEmbeddingFailuresFileLocked()
+			return nil
+		}
+	}
+	nextVectorsPath := s.vectorsFile
+	var backing *expressionVectorMapping
+	var mappedVectors map[string]expressionVectorArray
+	var mappingErr error
+	committed := false
+	if !reuseVectors {
+		nextVectorsPath, err = expressionVectorVersionedVectorsPath(s.path)
+		if err != nil {
+			return err
+		}
+		if err := writeExpressionVectorNPZ(nextVectorsPath, arrays); err != nil {
+			return err
+		}
+		backing, mappedVectors, mappingErr = mapWrittenExpressionVectors(nextVectorsPath, s.profiles)
+		defer func() {
+			if !committed {
+				backing.close()
+				_ = os.Remove(nextVectorsPath)
+			}
+		}()
+	}
+	payload.VectorsFile = filepath.Base(nextVectorsPath)
+	if filepath.Clean(filepath.Dir(nextVectorsPath)) != filepath.Clean(filepath.Dir(s.path)) {
+		payload.VectorsFile, err = filepath.Abs(nextVectorsPath)
+		if err != nil {
+			return err
+		}
 	}
 	encoded, err := sonic.ConfigStd.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -664,7 +712,9 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		return err
 	}
 	committed = true
-	if mappingErr == nil {
+	s.persistedMetadata = metadataDigest
+	s.persistedVectors = vectorsDigest
+	if !reuseVectors && mappingErr == nil {
 		s.vectorViews.Lock()
 		for marker, vectors := range mappedVectors {
 			s.profiles[marker].vectors = vectors
@@ -682,7 +732,7 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		s.vectorBacking.close()
 		s.vectorBacking = backing
 		s.vectorViews.Unlock()
-	} else {
+	} else if mappingErr != nil {
 		zap.L().Warn("表达向量只读映射不可用", zap.Error(mappingErr))
 	}
 	s.removeEmbeddingFailuresFileLocked()
@@ -692,4 +742,37 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		s.removeObsoleteExpressionVectorFile(oldVectorsPath)
 	}
 	return nil
+}
+
+// Timestamps assigned by Save and the NPZ filename do not describe index contents.
+func expressionVectorMetadataDigest(payload persistentExpressionVectorFile) ([32]byte, error) {
+	payload.UpdatedAt = ""
+	payload.VectorsFile = ""
+	payload.EmbeddingProfiles = slices.Clone(payload.EmbeddingProfiles)
+	for i := range payload.EmbeddingProfiles {
+		payload.EmbeddingProfiles[i].UpdatedAt = ""
+		payload.EmbeddingProfiles[i].LastUsedAt = ""
+	}
+	encoded, err := sonic.ConfigStd.Marshal(payload)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(encoded), nil
+}
+
+func expressionVectorArraysDigest(arrays map[string]expressionVectorArray) ([32]byte, error) {
+	hash := sha256.New()
+	keys := make([]string, 0, len(arrays))
+	for key := range arrays {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	buffer := make([]byte, 32*1024)
+	for _, key := range keys {
+		_, _ = fmt.Fprintf(hash, "%d:%s", len(key), key)
+		if err := writeExpressionVectorNPY(hash, arrays[key], buffer); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	return [32]byte(hash.Sum(nil)), nil
 }

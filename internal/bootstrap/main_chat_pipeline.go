@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -28,17 +29,19 @@ import (
 // chatRuntimePipeline 把入站图片预处理、统一接收链与 Agent 分发串成一条主链
 // 心流 Manager 只负责会话运行时索引与生命周期观察，运行时启停仍归 Agent
 type chatRuntimePipeline struct {
-	agent     *maisaruntime.Agent
-	handler   func(context.Context, *onebot.ConversationMessage)
-	images    *chatImagePreprocessor
-	chat      *chatwiring.Runtime
-	manager   *heartflow.Manager
-	sessions  *chatSessionRegistry
-	runtimes  *chatRuntimeProvider
-	people    *personinfo.Registry
-	cancel    context.CancelFunc
-	inflight  sync.Map
-	delivered sync.Map
+	agent         *maisaruntime.Agent
+	handler       func(context.Context, *onebot.ConversationMessage)
+	images        *chatImagePreprocessor
+	chat          *chatwiring.Runtime
+	manager       *heartflow.Manager
+	sessions      *chatSessionRegistry
+	runtimes      *chatRuntimeProvider
+	people        *personinfo.Registry
+	cancel        context.CancelFunc
+	inflight      sync.Map
+	delivered     sync.Map
+	lastInbound   atomic.Int64
+	activeInbound atomic.Int64
 }
 
 // chatPipelineOptions 汇总 main 的宿主依赖；零值保持旧构造行为的可用子集
@@ -206,6 +209,12 @@ func (p *chatRuntimePipeline) Handle(ctx context.Context, msg *onebot.Conversati
 	if p == nil || msg == nil {
 		return nil
 	}
+	p.activeInbound.Add(1)
+	p.lastInbound.Store(time.Now().UnixNano())
+	defer func() {
+		p.lastInbound.Store(time.Now().UnixNano())
+		p.activeInbound.Add(-1)
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}

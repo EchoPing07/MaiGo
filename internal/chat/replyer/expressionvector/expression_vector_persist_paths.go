@@ -1,6 +1,7 @@
 package expressionvector
 
 import (
+	"MaiGo/internal/common/fileio"
 	"crypto/rand"
 	"encoding/hex"
 	"os"
@@ -80,6 +81,7 @@ func writeExpressionVectorJSONAtomic(path string, encoded []byte) error {
 	if err := temp.Sync(); err != nil {
 		return err
 	}
+	fileio.DropCache(temp)
 	if err := temp.Close(); err != nil {
 		return err
 	}

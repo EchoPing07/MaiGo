@@ -107,10 +107,12 @@ const (
 // Go 侧以 Python 兼容的 npz 数据层提供同一检索语义，索引文件路径来自
 // expression.expression_vector_index_path
 type PersistentExpressionVectorStore struct {
-	mem         *InMemoryExpressionVectorStore
-	path        string
-	generatedAt string
-	mu          sync.Mutex
+	persistedMetadata [32]byte
+	persistedVectors  [32]byte
+	mem               *InMemoryExpressionVectorStore
+	path              string
+	generatedAt       string
+	mu                sync.Mutex
 	// vectorViews keeps the current mapped rows valid during a query.
 	vectorViews        sync.RWMutex
 	activeMarker       string

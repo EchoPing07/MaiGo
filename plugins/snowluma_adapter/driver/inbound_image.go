@@ -28,13 +28,13 @@ func (r *Router) resolveInboundImages(ctx context.Context, message map[string]an
 		if data == nil {
 			continue
 		}
-		image := inboundImageBytes(ctx, data, asString(segment["binary_data_base64"]))
+		image, encoded := inboundImageBytes(ctx, data, asString(segment["binary_data_base64"]))
 		if len(image) == 0 {
 			file := firstNonEmpty(asString(data["file"]), asString(data["file_id"]))
 			if file != "" {
 				detail, err := r.query.GetImage(ctx, file)
 				if err == nil {
-					image = inboundImageBytes(ctx, detail, "")
+					image, encoded = inboundImageBytes(ctx, detail, "")
 				}
 			}
 		}
@@ -45,39 +45,56 @@ func (r *Router) resolveInboundImages(ctx context.Context, message map[string]an
 		sum := sha256.Sum256(image)
 		segment["data"] = ""
 		segment["hash"] = hex.EncodeToString(sum[:])
-		segment["binary_data_base64"] = base64.StdEncoding.EncodeToString(image)
+		if encoded == "" {
+			encoded = base64.StdEncoding.EncodeToString(image)
+		}
+		segment["binary_data_base64"] = encoded
 	}
 }
 
-func inboundImageBytes(ctx context.Context, data map[string]any, inline string) []byte {
+func inboundImageBytes(ctx context.Context, data map[string]any, inline string) ([]byte, string) {
 	for _, encoded := range []string{inline, asString(data["binary_data_base64"]), asString(data["base64"])} {
-		if image := decodeInboundImage(encoded); len(image) > 0 {
-			return image
+		if image, canonical := decodeInboundImagePayload(encoded); len(image) > 0 {
+			return image, canonical
 		}
 	}
 	for _, ref := range []string{asString(data["file"]), asString(data["url"])} {
+		if strings.HasPrefix(ref, "base64://") || strings.HasPrefix(ref, "data:image/") {
+			if image, canonical := decodeInboundImagePayload(ref); len(image) > 0 {
+				return image, canonical
+			}
+			continue
+		}
 		if image := readInboundImage(ctx, ref); len(image) > 0 {
-			return image
+			return image, ""
 		}
 	}
-	return nil
+	return nil, ""
 }
 
-func decodeInboundImage(encoded string) []byte {
+func decodeInboundImagePayload(encoded string) ([]byte, string) {
 	encoded = strings.TrimPrefix(encoded, "base64://")
 	if strings.HasPrefix(encoded, "data:image/") {
 		_, encoded, _ = strings.Cut(encoded, ";base64,")
 	}
 	image, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || !strings.HasPrefix(http.DetectContentType(image), "image/") {
-		return nil
+		return nil, ""
 	}
-	return image
+	if strings.ContainsAny(encoded, "\r\n") {
+		return image, ""
+	}
+	var tail [3]byte
+	if _, err := base64.StdEncoding.Strict().Decode(tail[:], []byte(encoded[len(encoded)-4:])); err != nil {
+		return image, ""
+	}
+	return image, encoded
 }
 
 func readInboundImage(ctx context.Context, ref string) []byte {
 	if strings.HasPrefix(ref, "base64://") || strings.HasPrefix(ref, "data:image/") {
-		return decodeInboundImage(ref)
+		image, _ := decodeInboundImagePayload(ref)
+		return image
 	}
 	image := readInboundMedia(ctx, ref)
 	if !strings.HasPrefix(http.DetectContentType(image), "image/") {

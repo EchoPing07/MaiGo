@@ -30,6 +30,19 @@ func Open(ctx context.Context, artifact Prepared, handler sdk.Handler) (*Process
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
 	}
+	for _, setting := range []struct{ key, fallback string }{
+		{"GOGC", "50"},
+		{"GOMEMLIMIT", "24MiB"},
+	} {
+		value, exists := os.LookupEnv("MAIGO_GO_NATIVE_" + setting.key)
+		if !exists {
+			value, exists = os.LookupEnv(setting.key)
+		}
+		if !exists {
+			value = setting.fallback
+		}
+		cmd.Env = append(cmd.Env, setting.key+"="+value)
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

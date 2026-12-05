@@ -15,6 +15,9 @@ import (
 	imagesystem "MaiGo/internal/chat/image_system"
 	"MaiGo/internal/chat/image_system/schema"
 	"MaiGo/internal/common/database"
+	"MaiGo/internal/common/fileio"
+	"MaiGo/internal/common/media"
+	"MaiGo/internal/config"
 )
 
 // schemaImageTypeEmoji 表情包记录类型，取值对齐 Python ImageType 枚举名
@@ -116,13 +119,10 @@ func (m *Manager) ensureSaved(ctx context.Context, content []byte, hash string, 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, false, fmt.Errorf("emojisystem: 创建表情包目录失败: %w", err)
 	}
-	tmpPath := filepath.Join(dir, hash+".tmp")
-	if err := os.WriteFile(tmpPath, content, 0o644); err != nil {
-		return nil, false, fmt.Errorf("emojisystem: 写入表情包临时文件失败: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, false, fmt.Errorf("emojisystem: 保存表情包文件失败: %w", err)
+	if !fileio.LinkMatchingContent(media.StickerCachePath(config.Boot().MediaDir, content), target, content) {
+		if err := writeEmojiFile(target, content); err != nil {
+			return nil, false, fmt.Errorf("emojisystem: 保存表情包文件失败: %w", err)
+		}
 	}
 
 	// 落库：先转相对实例根目录的存储路径，再按是否存在决定新建或回填
@@ -226,6 +226,25 @@ func (r *Registry) SetEmojiDescription(ctx context.Context, hash, description st
 		return &item, err
 	}
 	return &item, nil
+}
+
+func writeEmojiFile(path string, content []byte) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".emoji-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	defer temp.Close()
+	if _, err := temp.Write(content); err != nil {
+		return err
+	}
+	if err := temp.Chmod(0o644); err != nil {
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), path)
 }
 
 func fileExists(path string) bool {

@@ -31,7 +31,10 @@ import (
 	"github.com/openai/openai-go/v3"
 	"go.uber.org/zap"
 
+	"MaiGo/internal/common/fileio"
 	"MaiGo/internal/common/logger"
+	"MaiGo/internal/common/media"
+	"MaiGo/internal/config"
 )
 
 func SuppressRequestSnapshots(ctx context.Context) context.Context {
@@ -238,7 +241,7 @@ func saveRequestSnapshot(spec requestSnapshotSpec) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("序列化失败请求快照失败: %w", err)
 	}
-	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+	if err := fileio.WriteColdFile(path, encoded); err != nil {
 		return "", fmt.Errorf("写入失败请求快照失败: %w", err)
 	}
 	if spec.Recorder != nil {
@@ -711,17 +714,29 @@ func (c *snapshotAssetCollector) writeImage(data, mimeType string) (string, stri
 	}
 	sum := sha256.Sum256(decoded)
 	extension := snapshotImageExtension(mimeType)
-	if err := os.MkdirAll(c.dir, 0o755); err != nil {
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return "", "", err
 	}
-	name := hex.EncodeToString(sum[:]) + "." + extension
+	hash := hex.EncodeToString(sum[:])
+	name := hash + "." + extension
 	path := filepath.Join(c.dir, name)
-	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
-		if writeErr := os.WriteFile(path, decoded, 0o600); writeErr != nil {
-			return "", "", writeErr
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		boot := config.Boot()
+		// A hard link inherits its source mode. Keep assets behind a private directory.
+		dir, dirErr := os.Lstat(c.dir)
+		private := dirErr == nil && dir.IsDir() &&
+			(dir.Mode().Perm()&0o077 == 0 || os.Chmod(c.dir, 0o700) == nil)
+		linked := private && (fileio.LinkMatchingContent(media.StickerCachePath(boot.MediaDir, decoded), path, decoded) ||
+			(boot.EmojiDir != "" && fileio.LinkMatchingContent(filepath.Join(boot.EmojiDir, name), path, decoded)))
+		if !linked {
+			if writeErr := fileio.WriteColdFile(path, decoded); writeErr != nil {
+				return "", "", writeErr
+			}
 		}
+	} else if err != nil {
+		return "", "", err
 	}
-	return filepath.ToSlash(filepath.Join("assets", name)), hex.EncodeToString(sum[:]), nil
+	return filepath.ToSlash(filepath.Join("assets", name)), hash, nil
 }
 
 func decodeSnapshotBase64(data string) ([]byte, error) {

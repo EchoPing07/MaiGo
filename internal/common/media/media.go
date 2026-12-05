@@ -3,7 +3,9 @@ package media
 
 import (
 	"context"
+	"crypto/md5"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -233,6 +235,14 @@ func (m *Manager) resize(img image.Image) image.Image {
 }
 
 // pathFor 缓存路径按类型分开，表情包不带扩展名，类型由文件内容判断
+func StickerCachePath(dir string, content []byte) string {
+	if dir == "" {
+		dir = "./media"
+	}
+	sum := md5.Sum(content)
+	return filepath.Join(dir, emojiDir, hex.EncodeToString(sum[:]))
+}
+
 func (m *Manager) pathFor(hash string, sticker bool) string {
 	if sticker {
 		return filepath.Join(m.opts.Dir, emojiDir, hash)

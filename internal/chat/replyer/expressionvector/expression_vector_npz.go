@@ -1,6 +1,7 @@
 package expressionvector
 
 import (
+	"MaiGo/internal/common/fileio"
 	"archive/zip"
 	"encoding/binary"
 	"fmt"
@@ -86,6 +87,7 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 	if err := temp.Sync(); err != nil {
 		return err
 	}
+	fileio.DropCache(temp)
 	if err := temp.Close(); err != nil {
 		return err
 	}

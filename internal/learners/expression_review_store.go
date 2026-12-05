@@ -1,6 +1,7 @@
 package learners
 
 import (
+	"MaiGo/internal/common/fileio"
 	"bufio"
 	"bytes"
 	"encoding/json"
@@ -295,6 +296,9 @@ func (s *ExpressionReviewStore) appendEntry(entry map[string]any) (map[string]an
 				return err
 			}
 			defer source.Close()
+			if fileio.CloneFile(temp, source) {
+				return appendClonedReviewLogJSON(temp, source, encoded)
+			}
 			return appendReviewLogJSON(temp, source, encoded)
 		})
 		var corrupt *corruptedReviewLogError
@@ -315,27 +319,53 @@ func (s *ExpressionReviewStore) appendEntry(entry map[string]any) (map[string]an
 	return entry, nil
 }
 
-// appendReviewLogJSON 逐条验证并复制原日志，完整的新数组由调用方原子替换。
-func appendReviewLogJSON(dst io.Writer, src io.Reader, entryArray []byte) error {
-	decoder := json.NewDecoder(src)
-	token, err := decoder.Token()
+// appendClonedReviewLogJSON appends by rewriting only the tail of a private clone.
+func appendClonedReviewLogJSON(dst, src *os.File, entryArray []byte) error {
+	var hasEntry, hasNonObject bool
+	offset, err := scanReviewLogJSON(src, func(item json.RawMessage) error {
+		hasEntry = true
+		hasNonObject = hasNonObject || item[0] != '{'
+		return nil
+	})
 	if err != nil {
-		return reviewLogDecodeError(err)
+		return err
 	}
-	if token != json.Delim('[') {
-		return &corruptedReviewLogError{cause: fmt.Errorf("表达方式审核日志格式异常，应为 JSON 数组")}
+	if hasNonObject {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err := dst.Truncate(0); err != nil {
+			return err
+		}
+		return appendReviewLogJSON(dst, src, entryArray)
 	}
+	end, err := dst.Seek(offset-1, io.SeekStart)
+	if err != nil {
+		return err
+	}
+	if hasEntry {
+		n, err := dst.WriteString(",")
+		if err != nil {
+			return err
+		}
+		end += int64(n)
+	}
+	n, err := dst.Write(entryArray[1:])
+	if err != nil {
+		return err
+	}
+	return dst.Truncate(end + int64(n))
+}
+
+// appendReviewLogJSON validates and copies the array when cloning is unavailable.
+func appendReviewLogJSON(dst io.Writer, src io.Reader, entryArray []byte) error {
 	writer := bufio.NewWriterSize(dst, 32*1024)
 	if err := writer.WriteByte('['); err != nil {
 		return err
 	}
-	var item json.RawMessage
-	for decoder.More() {
-		if err := decoder.Decode(&item); err != nil {
-			return reviewLogDecodeError(err)
-		}
+	_, err := scanReviewLogJSON(src, func(item json.RawMessage) error {
 		if item[0] != '{' {
-			continue
+			return nil
 		}
 		if _, err := writer.WriteString("\n  "); err != nil {
 			return err
@@ -343,24 +373,46 @@ func appendReviewLogJSON(dst io.Writer, src io.Reader, entryArray []byte) error 
 		if _, err := writer.Write(item); err != nil {
 			return err
 		}
-		if err := writer.WriteByte(','); err != nil {
-			return err
-		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return reviewLogDecodeError(err)
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		if err == nil {
-			err = fmt.Errorf("表达方式审核日志数组后存在额外数据")
-			return &corruptedReviewLogError{cause: err}
-		}
-		return reviewLogDecodeError(err)
+		return writer.WriteByte(',')
+	})
+	if err != nil {
+		return err
 	}
 	if _, err := writer.Write(entryArray[1:]); err != nil {
 		return err
 	}
 	return writer.Flush()
+}
+
+func scanReviewLogJSON(src io.Reader, visit func(json.RawMessage) error) (int64, error) {
+	decoder := json.NewDecoder(src)
+	token, err := decoder.Token()
+	if err != nil {
+		return 0, reviewLogDecodeError(err)
+	}
+	if token != json.Delim('[') {
+		return 0, &corruptedReviewLogError{cause: fmt.Errorf("表达方式审核日志格式异常，应为 JSON 数组")}
+	}
+	var item json.RawMessage
+	for decoder.More() {
+		if err := decoder.Decode(&item); err != nil {
+			return 0, reviewLogDecodeError(err)
+		}
+		if err := visit(item); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return 0, reviewLogDecodeError(err)
+	}
+	offset := decoder.InputOffset()
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return 0, &corruptedReviewLogError{cause: fmt.Errorf("表达方式审核日志数组后存在额外数据")}
+		}
+		return 0, reviewLogDecodeError(err)
+	}
+	return offset, nil
 }
 
 func reviewLogDecodeError(err error) error {
@@ -470,6 +522,7 @@ func writeFileAtomicWith(path string, perm os.FileMode, write func(*os.File) err
 		cleanup()
 		return err
 	}
+	fileio.DropCache(temp)
 	if err := temp.Close(); err != nil {
 		_ = os.Remove(tempPath)
 		return err

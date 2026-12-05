@@ -1459,6 +1459,7 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		EnableVoiceTranscription: chatVoiceASREnabled(instHolder),
 	})
 	startup.AddCleanup("关闭聊天主链", chatPipeline.Close)
+	startIdleMemoryRelease(startup, chatPipeline)
 
 	gatewayPort.SetInboundHandler(chatPipeline.HandlePluginMessage)
 

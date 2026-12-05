@@ -44,8 +44,8 @@ func ImageComponentPayload(component ImageComponent) (string, string, bool) {
 		mimeHint = strings.TrimSpace(strings.Split(metadata, ";")[0])
 		ref = ref[comma+1:]
 	}
-	raw, ok := decodeImageBase64(ref)
-	if !ok {
+	raw, encoding := decodeImageBase64WithEncoding(ref)
+	if encoding == nil {
 		return "", "", false
 	}
 	mime := strings.TrimSpace(http.DetectContentType(raw))
@@ -55,23 +55,36 @@ func ImageComponentPayload(component ImageComponent) (string, string, bool) {
 	if !strings.HasPrefix(mime, "image/") {
 		return "", "", false
 	}
+	if encoding == base64.StdEncoding && !strings.ContainsAny(ref, "\r\n") {
+		// Verify trailing bits before reusing the original encoding.
+		var tail [3]byte
+		if _, err := base64.StdEncoding.Strict().Decode(tail[:], []byte(ref[len(ref)-4:])); err == nil {
+			return ref, mime, true
+		}
+	}
 	return base64.StdEncoding.EncodeToString(raw), mime, true
 }
 
 func decodeImageBase64(value string) ([]byte, bool) {
+	raw, encoding := decodeImageBase64WithEncoding(value)
+	return raw, encoding != nil
+}
+
+func decodeImageBase64WithEncoding(value string) ([]byte, *base64.Encoding) {
 	encodings := []*base64.Encoding{
 		base64.StdEncoding,
 		base64.RawStdEncoding,
 		base64.URLEncoding,
 		base64.RawURLEncoding,
 	}
+	raw := make([]byte, base64.RawStdEncoding.DecodedLen(len(value)))
 	for _, encoding := range encodings {
-		raw, err := encoding.DecodeString(value)
-		if err == nil && len(raw) > 0 {
-			return raw, true
+		n, err := encoding.Decode(raw, []byte(value))
+		if err == nil && n > 0 {
+			return raw[:n], encoding
 		}
 	}
-	return nil, false
+	return nil, nil
 }
 
 func referenceContextImages(directory string, images []ImageComponent) []ImageComponent {
