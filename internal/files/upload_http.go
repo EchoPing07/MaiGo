@@ -28,9 +28,8 @@ func Mount(r chi.Router, svc *Service, opts MountOpts) {
 	if r == nil || svc == nil {
 		return
 	}
-	r.Get("/api/files", svc.handleFileList(opts.AdminAuth, opts.ChatHooks))
-	r.Get("/api/webui/files", svc.handleFileList(opts.AdminAuth, opts.ChatHooks))
 	r.Route("/api/files", func(files chi.Router) {
+		files.Get("/", svc.handleFileList(opts.AdminAuth, opts.ChatHooks))
 		files.Get("/transfers/{token}", svc.handleDownload(false))
 		files.Head("/transfers/{token}", svc.handleDownload(true))
 		files.Put("/transfers/{token}", svc.handleUploadTransfer)
@@ -42,6 +41,7 @@ func Mount(r chi.Router, svc *Service, opts MountOpts) {
 		files.Delete("/{file_ref}", svc.handleFileDelete(opts.AdminAuth))
 	})
 	r.Route("/api/webui/files", func(files chi.Router) {
+		files.Get("/", svc.handleFileList(opts.AdminAuth, opts.ChatHooks))
 		files.Get("/chats", svc.handleFileChats(opts.AdminAuth, opts.ChatHooks))
 		files.Get("/usage", svc.handleFileUsage(opts.AdminAuth))
 		files.Post("/uploads", svc.handleAdminUpload(opts.AdminAuth))
