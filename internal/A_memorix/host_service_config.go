@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -285,6 +286,11 @@ func (s *AMemorixHostService) runtimeDictToBotConfigDict(config map[string]any) 
 				web["import"] = value
 			}
 			delete(web, "import_config")
+		}
+	}
+	if threshold := anyToMap(normalized["threshold"]); threshold != nil {
+		if rawPct, ok := threshold["percentile"].(float64); ok && !math.IsNaN(rawPct) && !math.IsInf(rawPct, 0) {
+			threshold["percentile"] = int64(math.Round(rawPct))
 		}
 	}
 	return normalized

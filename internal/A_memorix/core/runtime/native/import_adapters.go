@@ -301,6 +301,10 @@ func (a *tuningRuntimeAdapter) ApplyRetrievalTuningProfile(ctx context.Context, 
 
 // newTuningManager 构造检索调优管理器
 func (r *Runtime) newTuningManager() *utils.RetrievalTuningManager {
+	var llm utils.RetrievalTuningLLM
+	if r.llmGateway != nil {
+		llm = &tuningLLMAdapter{runtime: r}
+	}
 	return utils.NewRetrievalTuningManager(utils.RetrievalTuningManagerOptions{
 		Config:        r.kernel.Cfg,
 		Logger:        r.logger,
@@ -308,7 +312,10 @@ func (r *Runtime) newTuningManager() *utils.RetrievalTuningManager {
 		ImportWriteBlocked: func() bool {
 			return r.importManager != nil && r.importManager.IsWriteBlocked()
 		},
-		Runtime: &tuningRuntimeAdapter{runtime: r},
+		Runtime:   &tuningRuntimeAdapter{runtime: r},
+		Evaluator: &tuningEvaluatorAdapter{runtime: r},
+		QuerySet:  &tuningQuerySetAdapter{runtime: r},
+		LLM:       llm,
 	})
 }
 

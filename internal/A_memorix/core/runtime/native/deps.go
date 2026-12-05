@@ -107,9 +107,8 @@ func (r *Runtime) buildRuntimeConfig() (map[string]any, error) {
 	return service.BuildRuntimeConfig(ensureContext(nil), r.kernel.Config())
 }
 
-// buildSearchRuntime 调用导出的统一初始化器构造检索器与阈值过滤器
-// 必须显式注入当前运行时存储，否则初始化器会从全局组件表取到切换前的旧引用
-func (r *Runtime) buildSearchRuntime(config map[string]any) (services.SearchRuntimeBundle, error) {
+// enrichSearchRuntimeConfig 把当前运行时存储与组件引用注入检索配置
+func (r *Runtime) enrichSearchRuntimeConfig(config map[string]any) map[string]any {
 	enriched := make(map[string]any, len(config)+8)
 	for key, value := range config {
 		enriched[key] = value
@@ -138,8 +137,19 @@ func (r *Runtime) buildSearchRuntime(config map[string]any) (services.SearchRunt
 	if r.sparseIndex != nil {
 		enriched["sparse_index"] = r.sparseIndex
 	}
-	bundle := memruntime.BuildSearchRuntimeWithOptions(enriched, r.kernel.Logger(), "sdk_kernel", memruntime.SearchRuntimeOptions{
-		LogPrefix:             "[sdk]",
+	return enriched
+}
+
+// buildSearchRuntime 调用导出的统一初始化器构造检索器与阈值过滤器
+// 必须显式注入当前运行时存储，否则初始化器会从全局组件表取到切换前的旧引用
+func (r *Runtime) buildSearchRuntime(config map[string]any) (services.SearchRuntimeBundle, error) {
+	return r.buildSearchRuntimeForOwner(config, "sdk_kernel", "[sdk]")
+}
+
+func (r *Runtime) buildSearchRuntimeForOwner(config map[string]any, ownerTag string, logPrefix string) (services.SearchRuntimeBundle, error) {
+	enriched := r.enrichSearchRuntimeConfig(config)
+	bundle := memruntime.BuildSearchRuntimeWithOptions(enriched, r.kernel.Logger(), ownerTag, memruntime.SearchRuntimeOptions{
+		LogPrefix:             logPrefix,
 		DualVectorPoolsEnable: func() bool { return r.kernel.DualVectorPoolsEnabled() },
 	})
 	out := services.SearchRuntimeBundle{Ready: bundle.Ready(), Error: bundle.Error}

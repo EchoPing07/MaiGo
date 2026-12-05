@@ -484,9 +484,13 @@ func (m *RetrievalTuningManager) evaluateProfile(ctx context.Context, profile ma
 	if failure == nil {
 		failure = map[string]any{}
 	}
+	score := RetrievalTuningScoreMetrics(metrics, objective)
+	if pyStr(metrics["error"]) != "" {
+		score = -1.0
+	}
 	return retrievalTuningEvaluation{
 		metrics:   metrics,
-		score:     RetrievalTuningScoreMetrics(metrics, objective),
+		score:     score,
 		latencyMS: result.AvgElapsedMS,
 		failure:   failure,
 	}, nil

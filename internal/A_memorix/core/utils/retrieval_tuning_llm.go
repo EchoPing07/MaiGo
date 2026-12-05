@@ -62,15 +62,32 @@ func (m *RetrievalTuningManager) callLLMText(ctx context.Context, prompt string,
 	return "", fmt.Errorf("LLM call failed: %s", lastError)
 }
 
-// parseRetrievalTuningLLMObject 解析模型返回的 JSON 对象，对齐 _safe_json_loads 的 dict 过滤
+// parseRetrievalTuningLLMObject 解析模型返回的 JSON 对象，对齐 _safe_json_loads 的围栏剥离与 dict 过滤
 func parseRetrievalTuningLLMObject(raw string) map[string]any {
 	trimmed := pyStrip(raw)
 	if trimmed == "" {
 		return nil
 	}
+	if strings.Contains(trimmed, "```") {
+		fenced := strings.ReplaceAll(trimmed, "```json", "```")
+		for _, segment := range strings.Split(fenced, "```") {
+			candidate := pyStrip(segment)
+			if strings.HasPrefix(candidate, "{") || strings.HasPrefix(candidate, "[") {
+				trimmed = candidate
+				break
+			}
+		}
+	}
 	var value any
 	if err := json.Unmarshal([]byte(trimmed), &value); err != nil {
-		return nil
+		start := strings.IndexByte(trimmed, '{')
+		end := strings.LastIndexByte(trimmed, '}')
+		if start < 0 || end <= start {
+			return nil
+		}
+		if err := json.Unmarshal([]byte(trimmed[start:end+1]), &value); err != nil {
+			return nil
+		}
 	}
 	object, ok := value.(map[string]any)
 	if !ok {
