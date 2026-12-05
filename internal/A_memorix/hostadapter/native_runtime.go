@@ -19,6 +19,7 @@ import (
 	"MaiGo/internal/A_memorix/core/runtime/native"
 	"MaiGo/internal/A_memorix/core/utils"
 	"MaiGo/internal/A_memorix/scripts"
+	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/common/database"
 	maibotcfg "MaiGo/internal/config/maibot"
 	"MaiGo/internal/config/model_profiles"
@@ -219,10 +220,7 @@ func sessionMessagesFromLogs(rows []memory.MessageLog) []utils.SessionMessage {
 		if targetID == "" {
 			targetID = strconv.FormatInt(row.TargetID, 10)
 		}
-		text := strings.TrimSpace(row.ProcessedPlainText)
-		if text == "" {
-			text = strings.TrimSpace(row.ProcessedPlainText)
-		}
+		components := summaryComponentsFromMessageLog(row)
 		message := utils.SessionMessage{
 			Platform:  strings.TrimSpace(row.Platform),
 			SessionID: strings.TrimSpace(row.SessionID),
@@ -232,12 +230,10 @@ func sessionMessagesFromLogs(rows []memory.MessageLog) []utils.SessionMessage {
 				UserInfo: utils.ChatUserInfo{
 					UserID:       userID,
 					UserNickname: strings.TrimSpace(row.UserNickname),
+					UserCardname: strings.TrimSpace(row.UserCardname),
 				},
 			},
-			RawMessage: utils.ChatRawMessage{Components: []utils.ChatMessageComponent{{
-				Kind: utils.ComponentText,
-				Text: text,
-			}}},
+			RawMessage: utils.ChatRawMessage{Components: components},
 		}
 		if strings.EqualFold(strings.TrimSpace(row.ConversationKind), "group") {
 			message.MessageInfo.GroupInfo = &utils.ChatGroupInfo{GroupID: targetID}
@@ -245,6 +241,137 @@ func sessionMessagesFromLogs(rows []memory.MessageLog) []utils.SessionMessage {
 		out = append(out, message)
 	}
 	return out
+}
+
+func summaryComponentsFromMessageLog(row memory.MessageLog) []utils.ChatMessageComponent {
+	if len(row.RawContent) > 0 {
+		if seq, err := messagecomponent.DecodeDBRecord(row.RawContent); err == nil && seq != nil && len(seq.Components) > 0 {
+			return convertMessageComponentsForSummary(seq.Components)
+		}
+	}
+	text := strings.TrimSpace(row.ProcessedPlainText)
+	return []utils.ChatMessageComponent{{
+		Kind: utils.ComponentText,
+		Text: text,
+	}}
+}
+
+func convertMessageComponentsForSummary(components []messagecomponent.Component) []utils.ChatMessageComponent {
+	out := make([]utils.ChatMessageComponent, 0, len(components))
+	for _, component := range components {
+		switch typed := component.(type) {
+		case messagecomponent.TextComponent:
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentText, Text: typed.Text})
+		case *messagecomponent.TextComponent:
+			if typed == nil {
+				out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther})
+				continue
+			}
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentText, Text: typed.Text})
+		case messagecomponent.ImageComponent:
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Image: true, Text: strings.TrimSpace(typed.Content)})
+		case *messagecomponent.ImageComponent:
+			text := ""
+			if typed != nil {
+				text = strings.TrimSpace(typed.Content)
+			}
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Image: true, Text: text})
+		case messagecomponent.EmojiComponent:
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Text: strings.TrimSpace(typed.Content)})
+		case *messagecomponent.EmojiComponent:
+			text := ""
+			if typed != nil {
+				text = strings.TrimSpace(typed.Content)
+			}
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Text: text})
+		case messagecomponent.VoiceComponent:
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Text: strings.TrimSpace(typed.Content)})
+		case *messagecomponent.VoiceComponent:
+			text := ""
+			if typed != nil {
+				text = strings.TrimSpace(typed.Content)
+			}
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Text: text})
+		case messagecomponent.FileComponent:
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Text: typed.ToPlainText()})
+		case *messagecomponent.FileComponent:
+			text := ""
+			if typed != nil {
+				text = typed.ToPlainText()
+			}
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther, Text: text})
+		case messagecomponent.AtComponent:
+			out = append(out, summaryAtComponent(typed))
+		case *messagecomponent.AtComponent:
+			if typed == nil {
+				out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther})
+				continue
+			}
+			out = append(out, summaryAtComponent(*typed))
+		case messagecomponent.ReplyComponent:
+			out = append(out, summaryReplyComponent(typed))
+		case *messagecomponent.ReplyComponent:
+			if typed == nil {
+				out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther})
+				continue
+			}
+			out = append(out, summaryReplyComponent(*typed))
+		case messagecomponent.ForwardNodeComponent:
+			out = append(out, summaryForwardComponent(typed))
+		case *messagecomponent.ForwardNodeComponent:
+			if typed == nil {
+				out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther})
+				continue
+			}
+			out = append(out, summaryForwardComponent(*typed))
+		default:
+			out = append(out, utils.ChatMessageComponent{Kind: utils.ComponentOther})
+		}
+	}
+	return out
+}
+
+func summaryAtComponent(item messagecomponent.AtComponent) utils.ChatMessageComponent {
+	return utils.ChatMessageComponent{
+		Kind:               utils.ComponentAt,
+		TargetUserID:       strings.TrimSpace(item.TargetUserID),
+		TargetUserNickname: summaryOptionalString(item.Nickname),
+		TargetUserCardname: summaryOptionalString(item.Cardname),
+	}
+}
+
+func summaryReplyComponent(item messagecomponent.ReplyComponent) utils.ChatMessageComponent {
+	return utils.ChatMessageComponent{
+		Kind:                        utils.ComponentReply,
+		TargetMessageID:             strings.TrimSpace(item.TargetMessageID),
+		TargetMessageContent:        summaryOptionalString(item.TargetContent),
+		TargetMessageSenderID:       summaryOptionalString(item.SenderID),
+		TargetMessageSenderNickname: summaryOptionalString(item.SenderNickname),
+		TargetMessageSenderCardname: summaryOptionalString(item.SenderCardname),
+	}
+}
+
+func summaryForwardComponent(item messagecomponent.ForwardNodeComponent) utils.ChatMessageComponent {
+	nodes := make([]utils.ForwardNode, 0, len(item.ForwardComponents))
+	for _, node := range item.ForwardComponents {
+		nodes = append(nodes, utils.ForwardNode{
+			UserID:       summaryOptionalString(node.UserID),
+			UserNickname: strings.TrimSpace(node.UserNickname),
+			UserCardname: summaryOptionalString(node.UserCardname),
+			Content:      convertMessageComponentsForSummary(node.Content),
+		})
+	}
+	return utils.ChatMessageComponent{
+		Kind:              utils.ComponentForward,
+		ForwardComponents: nodes,
+	}
+}
+
+func summaryOptionalString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 // NativeLLMGateway 用 llm.Router 实现 A_Memorix 的文本生成端口

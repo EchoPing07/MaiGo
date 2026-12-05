@@ -53,16 +53,28 @@ func BuildRawContent(msg *onebot.ConversationMessage, mediaRefs []media.Ref) []b
 				}
 			}
 		case "image":
+			if part.Index < 0 || part.Index >= len(msg.Images) {
+				continue
+			}
 			hash := ""
 			if refIndex < len(mediaRefs) {
 				hash = mediaRefs[refIndex].Hash
 				refIndex++
 			}
-			desc := ""
-			sticker := false
-			if part.Index >= 0 && part.Index < len(msg.Images) {
-				desc = msg.Images[part.Index].Desc
-				sticker = msg.Images[part.Index].SubType == 1
+			image := msg.Images[part.Index]
+			if hash == "" {
+				hash = strings.TrimSpace(image.RecognitionHash)
+			}
+			desc := strings.TrimSpace(image.Desc)
+			sticker := image.SubType == 1
+			if desc != "" {
+				if sticker {
+					if !strings.HasPrefix(desc, "[表情包") {
+						desc = "[表情包: " + desc + "]"
+					}
+				} else if !strings.HasPrefix(desc, "[图片") {
+					desc = "[图片：" + desc + "]"
+				}
 			}
 			byteComp := messagecomponent.ByteComponent{Hash: hash, Content: desc}
 			if sticker {

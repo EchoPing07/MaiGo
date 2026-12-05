@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,5 +190,21 @@ func (a *Agent) HandleInternalChatMessage(parent context.Context, msg *onebot.Co
 			zap.Error(err))
 		return
 	}
+	sessionID := a.ensureChatSession(ctx, msg)
+	preprocess, enqueue := a.inboundImageHooks()
+	if preprocess != nil {
+		preprocess(ctx, msg, sessionID)
+	}
 	a.HandleMessage(ctx, msg)
+	if enqueue != nil && sessionID != "" {
+		messageID := strings.TrimSpace(msg.ExternalMessageID)
+		if messageID == "" && msg.MessageID != 0 {
+			messageID = strconv.FormatInt(msg.MessageID, 10)
+		}
+		if messageID != "" {
+			if err := enqueue(ctx, sessionID, messageID, msg); err != nil {
+				zap.L().Warn("内部聊天图片记忆入队失败", zap.String("session_id", sessionID), zap.String("message_id", messageID), zap.Error(err))
+			}
+		}
+	}
 }

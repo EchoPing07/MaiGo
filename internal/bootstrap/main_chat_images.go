@@ -2,20 +2,25 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
 
+	imagememory "MaiGo/internal/A_memorix/core/image"
 	"MaiGo/internal/chat/image_system"
 	"MaiGo/internal/common/utils"
+	"MaiGo/internal/config"
 	"MaiGo/internal/emoji_system"
 	"MaiGo/internal/platform_io/drivers/onebot"
+	memorywriteback "MaiGo/internal/services/memory_writeback"
 )
 
 // chatImagePreprocessor 在 Agent 消费消息前缓存图片并处理过大图片，描述在后台生成。
@@ -165,4 +170,74 @@ func (p *chatImagePreprocessor) processOne(ctx context.Context, ref string, imag
 func preprocessableImageRef(ref string) bool {
 	lower := strings.ToLower(strings.TrimSpace(ref))
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:image/")
+}
+
+// imageMemorySyncBridge 在后台 VLM 描述完成后把描述同步到 A_Memorix 图片记忆
+type imageMemorySyncBridge struct {
+	enabled      func() bool
+	store        imagesystem.Store
+	instanceRoot string
+}
+
+// SyncImageDescription 实现 imagesystem.MemorySync，并兼容原图 SHA-256 与媒体缓存 WebP SHA-256
+func (b *imageMemorySyncBridge) SyncImageDescription(ctx context.Context, imageHash, text string) error {
+	if b == nil || (b.enabled != nil && !b.enabled()) {
+		return nil
+	}
+	hash := strings.TrimSpace(imageHash)
+	description := strings.TrimSpace(text)
+	if hash == "" || description == "" {
+		return nil
+	}
+	runtime := memorywriteback.CurrentImageMemoryRuntime()
+	if runtime == nil {
+		return nil
+	}
+	targetHash := b.resolveTargetAssetHash(ctx, runtime, hash)
+	_, err := memorywriteback.CurrentImageMemoryAction(ctx, "describe", map[string]any{
+		"content_hash": targetHash,
+		"text":         description,
+	})
+	return err
+}
+
+func (b *imageMemorySyncBridge) resolveTargetAssetHash(ctx context.Context, runtime *imagememory.ImageMemoryRuntime, origHash string) string {
+	meta := runtime.MetadataStore()
+	if meta == nil {
+		return origHash
+	}
+	origAsset, _ := meta.GetImageAssetByHash(origHash)
+	if b.store == nil {
+		return origHash
+	}
+	record, err := b.store.GetByHash(ctx, origHash, imagesystem.ImageTypeImage)
+	if err != nil || record == nil || strings.TrimSpace(record.FullPath) == "" {
+		return origHash
+	}
+	fullPath, err := imagesystem.ResolveStoredImagePath(b.instanceRoot, record.FullPath)
+	if err != nil {
+		return origHash
+	}
+	origBytes, err := os.ReadFile(fullPath)
+	if err != nil || len(origBytes) == 0 {
+		return origHash
+	}
+	md5Sum := md5.Sum(origBytes)
+	webpPath := filepath.Join(config.Boot().MediaDir, "image", hex.EncodeToString(md5Sum[:])+".webp")
+	webpBytes, err := os.ReadFile(webpPath)
+	if err != nil || len(webpBytes) == 0 {
+		return origHash
+	}
+	shaSum := sha256.Sum256(webpBytes)
+	webpHash := hex.EncodeToString(shaSum[:])
+	if webpHash == "" || webpHash == origHash {
+		return origHash
+	}
+	if webpAsset, _ := meta.GetImageAssetByHash(webpHash); webpAsset != nil {
+		return webpHash
+	}
+	if origAsset != nil {
+		return origHash
+	}
+	return webpHash
 }

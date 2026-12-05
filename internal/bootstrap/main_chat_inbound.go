@@ -165,7 +165,7 @@ func chatReplyMessageID(msg *onebot.ConversationMessage) string {
 	return ""
 }
 
-// chatInboundRawMessage 重建消息组件；图片描述已在预处理阶段完成，这里只保留文本标记
+// chatInboundRawMessage 重建消息组件，保留图片与表情组件供接收链和图片记忆写回识别
 func chatInboundRawMessage(msg *onebot.ConversationMessage) *messagecomponent.MessageSequence {
 	if msg == nil {
 		return nil
@@ -196,7 +196,7 @@ func chatInboundRawMessage(msg *onebot.ConversationMessage) *messagecomponent.Me
 				sequence.Components = append(sequence.Components, at)
 			}
 		case "image":
-			sequence.Text(chatImageLabel(msg, part.Index))
+			sequence.Components = append(sequence.Components, chatInboundImageComponent(msg, part.Index))
 		case "face":
 			sequence.Text(chatFaceLabel(msg, part.Index))
 		case "reply":
@@ -248,21 +248,25 @@ func chatInboundRawMessage(msg *onebot.ConversationMessage) *messagecomponent.Me
 	return sequence
 }
 
-func chatImageLabel(msg *onebot.ConversationMessage, index int) string {
+func chatInboundImageComponent(msg *onebot.ConversationMessage, index int) messagecomponent.Component {
 	if msg == nil || index < 0 || index >= len(msg.Images) {
-		return "[图片]"
+		return messagecomponent.NewImageComponent("", "", nil)
 	}
 	image := msg.Images[index]
+	hash := strings.TrimSpace(image.RecognitionHash)
+	desc := strings.TrimSpace(image.Desc)
 	if image.SubType == 1 {
-		if desc := strings.TrimSpace(image.Desc); desc != "" {
-			return "[表情包：" + desc + "]"
+		content := "[表情包]"
+		if desc != "" {
+			content = "[表情包: " + desc + "]"
 		}
-		return "[表情包]"
+		return messagecomponent.NewEmojiComponent(hash, content, nil)
 	}
-	if desc := strings.TrimSpace(image.Desc); desc != "" {
-		return "[图片：" + desc + "]"
+	content := ""
+	if desc != "" {
+		content = "[图片：" + desc + "]"
 	}
-	return "[图片]"
+	return messagecomponent.NewImageComponent(hash, content, nil)
 }
 
 func chatFaceLabel(msg *onebot.ConversationMessage, index int) string {

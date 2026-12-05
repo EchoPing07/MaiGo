@@ -19,6 +19,7 @@ import (
 	"MaiGo/internal/common/data_models/messagecomponent"
 	"MaiGo/internal/common/database"
 	maibotcfg "MaiGo/internal/config/maibot"
+	"MaiGo/internal/platform_io/drivers/onebot"
 )
 
 const imageWritebackDefaultPollInterval = 2 * time.Second
@@ -537,8 +538,45 @@ func messageSourceHasImageComponents(source any) (found bool, known bool) {
 			return false, true
 		}
 		return len(CollectImageWritebackComponents(typed.Components)) > 0, true
+	case *onebot.ConversationMessage:
+		if typed == nil {
+			return false, true
+		}
+		return conversationMessageHasWritebackImages(typed), true
+	case onebot.ConversationMessage:
+		return conversationMessageHasWritebackImages(&typed), true
 	}
 	return false, false
+}
+
+func conversationMessageHasWritebackImages(msg *onebot.ConversationMessage) bool {
+	if msg == nil {
+		return false
+	}
+	if len(msg.MessageParts) == 0 {
+		for _, image := range msg.Images {
+			if image.SubType != 1 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, part := range msg.MessageParts {
+		switch part.Kind {
+		case "image":
+			if part.Index < 0 || part.Index >= len(msg.Images) {
+				return true
+			}
+			if msg.Images[part.Index].SubType != 1 {
+				return true
+			}
+		case "forward":
+			if part.Forward != nil && len(CollectImageWritebackComponents([]messagecomponent.Component{*part.Forward})) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // imageWritebackItems 兼容 []map[string]any 与 []any 两种返回

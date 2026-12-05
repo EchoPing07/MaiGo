@@ -158,12 +158,22 @@ func BackfillImageComponent(
 	}
 	description := ""
 	if cachedDescription != nil {
-		if cached := strings.TrimSpace(cachedDescription(ctx, component.Hash)); cached != "" {
+		recognitionHash := resolveImageRecognitionHash(record, component.Hash)
+		if cached := strings.TrimSpace(cachedDescription(ctx, recognitionHash)); cached != "" {
 			description = "[图片：" + cached + "]"
+		} else if recognitionHash != strings.TrimSpace(component.Hash) {
+			if cached := strings.TrimSpace(cachedDescription(ctx, component.Hash)); cached != "" {
+				description = "[图片：" + cached + "]"
+			}
 		}
 	}
 	if description == "" {
-		description = strings.TrimSpace(component.Content)
+		if text := strings.TrimSpace(component.Content); text != "" {
+			if !strings.HasPrefix(text, "[图片") {
+				text = "[图片：" + text + "]"
+			}
+			description = text
+		}
 	}
 	if description != "" {
 		contentHash := imageWritebackString(result["content_hash"])
@@ -177,13 +187,33 @@ func BackfillImageComponent(
 	return ImageWritebackProcessed, ""
 }
 
+// resolveImageRecognitionHash 按组件哈希在 media_refs 中回查对应的原图识图 SHA-256
+func resolveImageRecognitionHash(record *memory.MessageLog, componentHash string) string {
+	target := strings.TrimSpace(componentHash)
+	if record == nil || target == "" {
+		return target
+	}
+	for _, ref := range record.MediaRefs {
+		if strings.EqualFold(strings.TrimSpace(ref.Hash), target) ||
+			strings.EqualFold(strings.TrimSpace(ref.RecognitionHash), target) {
+			if recognition := strings.TrimSpace(ref.RecognitionHash); recognition != "" {
+				return recognition
+			}
+			return target
+		}
+	}
+	return target
+}
+
 // ReadMessageImageBytes 按媒体引用读取图片缓存文件
 func ReadMessageImageBytes(record *memory.MessageLog, hash string) ([]byte, error) {
-	if record == nil || strings.TrimSpace(hash) == "" {
+	target := strings.TrimSpace(hash)
+	if record == nil || target == "" {
 		return nil, os.ErrNotExist
 	}
 	for _, ref := range record.MediaRefs {
-		if !strings.EqualFold(strings.TrimSpace(ref.Hash), strings.TrimSpace(hash)) {
+		if !strings.EqualFold(strings.TrimSpace(ref.Hash), target) &&
+			!strings.EqualFold(strings.TrimSpace(ref.RecognitionHash), target) {
 			continue
 		}
 		path := strings.TrimSpace(ref.Path)

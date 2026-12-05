@@ -178,7 +178,9 @@ func (m *Manager) GetImageDescription(ctx context.Context, imageHash string, ima
 		return record.Description, nil
 	}
 	if len(imageBytes) == 0 {
-		zap.L().Warn("图片哈希值未找到，且未提供图片字节数据，返回无描述", zap.String("hash", hash))
+		if record == nil {
+			zap.L().Warn("图片哈希值未找到，且未提供图片字节数据，返回无描述", zap.String("hash", hash))
+		}
 		return "", nil
 	}
 	if m.describer == nil || !m.describer.Available() {

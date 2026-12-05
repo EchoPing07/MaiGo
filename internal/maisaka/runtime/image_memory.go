@@ -46,7 +46,7 @@ func searchImageMemory(ctx context.Context, session *Session, sessionID, message
 	if !ok {
 		return nil, fmt.Errorf("A_Memorix 图片记忆服务未接线。")
 	}
-	externalRef := fmt.Sprintf("%s:%s:%s", sessionID, messageID, componentPath)
+	externalRef := fmt.Sprintf("chat:%s:%s:%s", sessionID, messageID, componentPath)
 	result, err := invoker.Invoke(ctx, "image_memory", map[string]any{
 		"action":               "search",
 		"content_hash":         contentHash,

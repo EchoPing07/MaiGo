@@ -1225,10 +1225,11 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 			return memoryMgr.CountMessagesBySessionID(ctx, sessionID, endTime)
 		},
 	})
+	imageWritebackEnabled := func() bool {
+		return automationEnabled() && memorywriteback.ImageMemoryEnabledFromInstance(instanceConfig())
+	}
 	imageWriteback := memorywriteback.NewImageWritebackService(memorywriteback.ImageWritebackOptions{
-		Enabled: func() bool {
-			return automationEnabled() && memorywriteback.ImageMemoryEnabledFromInstance(instanceConfig())
-		},
+		Enabled: imageWritebackEnabled,
 		Settings: func() memorywriteback.ImageWritebackSettings {
 			return memorywriteback.ImageWritebackSettingsFromInstance(instanceConfig())
 		},
@@ -1246,6 +1247,13 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 	}
 	if err := imageWriteback.Start(); err != nil {
 		zap.L().Warn("图片记忆写回 worker 启动失败", zap.Error(err))
+	}
+	if instHolder != nil {
+		instHolder.RegisterReloadCallback(func(_ *maibotcfg.InstanceConfig, _ []maibotcfg.ReloadScope) {
+			if err := imageWriteback.Start(); err != nil {
+				zap.L().Warn("配置重载后启动图片记忆写回 worker 失败", zap.Error(err))
+			}
+		})
 	}
 	startup.AddCleanup("停止记忆写回 worker", func(ctx context.Context) error {
 		return errors.Join(chatSummaryWriteback.Stop(ctx), imageWriteback.Stop(ctx))
@@ -1289,6 +1297,11 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		Store:     imageStore,
 		Root:      instanceRoot,
 		Describer: &imagesystem.RouterDescriber{Router: maiAgent.LLMRouter(), Prompts: promptMgr},
+		Memory: &imageMemorySyncBridge{
+			enabled:      imageWritebackEnabled,
+			store:        imageStore,
+			instanceRoot: instanceRoot,
+		},
 	})
 	if err != nil {
 		zap.L().Error("图片管理器创建失败", zap.Error(err))
@@ -1393,9 +1406,16 @@ func runWorker(boot config.Bootstrap, startup *startupLifecycle, shutdownSignal 
 		zap.L().Error("消息接收配置校验失败", zap.Error(filterErr))
 		return 1
 	}
+	chatImages := newChatImagePreprocessor(imageManager)
+	maiAgent.SetInboundImageHooks(
+		chatImages.Process,
+		func(ctx context.Context, sessionID, messageID string, msg *onebot.ConversationMessage) error {
+			return imageWriteback.EnqueueIncoming(ctx, sessionID, messageID, msg)
+		},
+	)
 	chatPipeline := newChatRuntimePipelineWithOptions(context.Background(), chatPipelineOptions{
 		Agent:        maiAgent,
-		Images:       newChatImagePreprocessor(imageManager),
+		Images:       chatImages,
 		Platform:     platformIOMgr,
 		DB:           db,
 		InstanceRoot: instanceDir,

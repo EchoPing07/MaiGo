@@ -10,12 +10,14 @@ import (
 // 发送后记忆自动化、外部平台文件发送与机器人账号对。
 // 由 bootstrap 在启动期经 Set* 方法注入，运行期只读。
 type AgentCallbacks struct {
-	WebChat            WebChatSender
-	ThinkingNotifier   func(conversationKind string, targetID int64)
-	FileIngestor       FileIngestor
-	SentMessageHandler func(context.Context, *onebot.ConversationMessage) error
-	ExternalFileSender ExternalFileSender
-	BotAccountPairs    func(ctx context.Context) ([][2]string, error)
+	WebChat                  WebChatSender
+	ThinkingNotifier         func(conversationKind string, targetID int64)
+	FileIngestor             FileIngestor
+	SentMessageHandler       func(context.Context, *onebot.ConversationMessage) error
+	InboundImagePreprocessor func(context.Context, *onebot.ConversationMessage, string)
+	InboundImageEnqueue      func(context.Context, string, string, *onebot.ConversationMessage) error
+	ExternalFileSender       ExternalFileSender
+	BotAccountPairs          func(ctx context.Context) ([][2]string, error)
 }
 
 // setCallbacks 写入回调集合并返回原值（仅启动期接线使用）
@@ -56,4 +58,24 @@ func (a *Agent) externalFileSenderPort() ExternalFileSender {
 	a.callbacksMu.RLock()
 	defer a.callbacksMu.RUnlock()
 	return a.callbacks.ExternalFileSender
+}
+
+// SetInboundImageHooks 注入内部聊天等直连路径的图片预处理与图片记忆写回入队端口
+func (a *Agent) SetInboundImageHooks(
+	preprocess func(context.Context, *onebot.ConversationMessage, string),
+	enqueue func(context.Context, string, string, *onebot.ConversationMessage) error,
+) {
+	a.setCallbacks(func(c *AgentCallbacks) {
+		c.InboundImagePreprocessor = preprocess
+		c.InboundImageEnqueue = enqueue
+	})
+}
+
+func (a *Agent) inboundImageHooks() (func(context.Context, *onebot.ConversationMessage, string), func(context.Context, string, string, *onebot.ConversationMessage) error) {
+	if a == nil {
+		return nil, nil
+	}
+	a.callbacksMu.RLock()
+	defer a.callbacksMu.RUnlock()
+	return a.callbacks.InboundImagePreprocessor, a.callbacks.InboundImageEnqueue
 }

@@ -143,5 +143,5 @@ type ContextImageSource struct {
 }
 
 func buildChatExternalRef(chatID, messageID, componentPath string) string {
-	return fmt.Sprintf("%s:%s:%s", chatID, messageID, componentPath)
+	return fmt.Sprintf("chat:%s:%s:%s", chatID, messageID, componentPath)
 }

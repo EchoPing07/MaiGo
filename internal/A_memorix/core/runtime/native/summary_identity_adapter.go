@@ -113,6 +113,12 @@ func (a summaryIdentityHostAdapter) RenderWithoutReplyComponents(message utils.S
 			parts = append(parts, component.Text)
 		case utils.ComponentAt:
 			parts = append(parts, "@"+component.TargetUserNickname)
+		case utils.ComponentOther:
+			if text := strings.TrimSpace(component.Text); text != "" {
+				parts = append(parts, text)
+			} else if component.Image {
+				parts = append(parts, "[图片]")
+			}
 		}
 	}
 	return strings.TrimSpace(strings.Join(parts, ""))
