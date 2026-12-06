@@ -134,11 +134,16 @@ func normalizeIDList(value any) []string {
 	switch items := value.(type) {
 	case []any:
 		normalizedIDs := make([]string, 0, len(items))
+		seen := make(map[string]struct{}, len(items))
 		for _, item := range items {
 			normalizedItem := policyStringValue(item)
-			if normalizedItem == "" || slices.Contains(normalizedIDs, normalizedItem) {
+			if normalizedItem == "" {
 				continue
 			}
+			if _, ok := seen[normalizedItem]; ok {
+				continue
+			}
+			seen[normalizedItem] = struct{}{}
 			normalizedIDs = append(normalizedIDs, normalizedItem)
 		}
 		return normalizedIDs
@@ -152,11 +157,16 @@ func normalizeIDList(value any) []string {
 // normalizeStringIDList 规范化调用方直接传入的字符串名单
 func normalizeStringIDList(values []string) []string {
 	normalizedIDs := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
 	for _, value := range values {
 		normalizedItem := strings.TrimSpace(value)
-		if normalizedItem == "" || slices.Contains(normalizedIDs, normalizedItem) {
+		if normalizedItem == "" {
 			continue
 		}
+		if _, ok := seen[normalizedItem]; ok {
+			continue
+		}
+		seen[normalizedItem] = struct{}{}
 		normalizedIDs = append(normalizedIDs, normalizedItem)
 	}
 	return normalizedIDs
@@ -190,9 +200,86 @@ func isSupportedOverrideAction(action string) bool {
 	return action == defaultActionAllow || action == defaultActionBlock || action == defaultActionInherit
 }
 
+func statPolicyFile(path string) (policyFileStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return policyFileStamp{exists: false}, nil
+		}
+		return policyFileStamp{}, fmt.Errorf("读取适配器策略文件失败: %w", err)
+	}
+	return policyFileStamp{
+		exists:  true,
+		modTime: info.ModTime().UnixNano(),
+		size:    info.Size(),
+	}, nil
+}
+
+func (m *AdapterPolicyManager) invalidateCache() {
+	m.cacheMu.Lock()
+	m.cacheInit = false
+	m.cacheFile = policyFileStamp{}
+	m.cacheSnap = nil
+	m.cacheMu.Unlock()
+}
+
+// loadCompiledSnapshot 读取并缓存编译后的策略快照，按文件 (exists, mtime, size) 自动失效
+func (m *AdapterPolicyManager) loadCompiledSnapshot() (*compiledPolicySnapshot, error) {
+	if m == nil || strings.TrimSpace(m.policyPath) == "" {
+		return nil, errEmptyPolicyPath
+	}
+	stamp, err := statPolicyFile(m.policyPath)
+	if err != nil {
+		return nil, err
+	}
+	m.cacheMu.RLock()
+	if m.cacheInit && m.cacheFile == stamp && m.cacheSnap != nil {
+		snap := m.cacheSnap
+		m.cacheMu.RUnlock()
+		return snap, nil
+	}
+	m.cacheMu.RUnlock()
+
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+
+	stamp, err = statPolicyFile(m.policyPath)
+	if err != nil {
+		return nil, err
+	}
+	if m.cacheInit && m.cacheFile == stamp && m.cacheSnap != nil {
+		return m.cacheSnap, nil
+	}
+
+	policyDoc := map[string]any{}
+	if stamp.exists {
+		data, readErr := os.ReadFile(m.policyPath)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				stamp = policyFileStamp{exists: false}
+			} else {
+				return nil, fmt.Errorf("读取适配器策略文件失败: %w", readErr)
+			}
+		} else if len(data) > 0 {
+			if err := toml.Unmarshal(data, &policyDoc); err != nil {
+				return nil, fmt.Errorf("解析适配器策略文件失败: %w", err)
+			}
+		}
+	}
+	snap := compilePolicySnapshot(policyDoc)
+	m.cacheInit = true
+	m.cacheFile = stamp
+	m.cacheSnap = snap
+	return snap, nil
+}
+
 // loadPolicyData 读取策略 TOML；不存在时返回空策略
 func (m *AdapterPolicyManager) loadPolicyData() (map[string]any, error) {
-	return m.loadPolicyDoc()
+	snap, err := m.loadCompiledSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return snap.raw, nil
 }
 
 // loadPolicyDoc 读取可写 TOML 文档；不存在时返回空文档
@@ -238,6 +325,7 @@ func (m *AdapterPolicyManager) writePolicyDoc(policyDoc map[string]any) error {
 		_ = os.Remove(temporaryPath)
 		return fmt.Errorf("替换适配器策略文件失败: %w", err)
 	}
+	m.invalidateCache()
 	return nil
 }
 

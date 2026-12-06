@@ -6,6 +6,13 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	ensureFreshInterval         = 500 * time.Millisecond
+	maxMergedLocaleCacheEntries = 16
 )
 
 // Manager 加载内置多语言 prompt 模板并提供渲染与自定义覆盖
@@ -31,7 +38,9 @@ type Manager struct {
 	legacyMeta         map[string]PromptMetadata
 	locale             string
 	merged             map[string]string
+	mergedByLocale     map[string]map[string]string
 	customSnap         modSnap
+	lastFreshCheckNano atomic.Int64
 
 	prompts           map[string]*Prompt
 	contextFunctions  map[string]ContextFunc
@@ -122,12 +131,7 @@ func (m *Manager) RenderLocale(locale, name string, vars map[string]string) (str
 		return "", err
 	}
 	m.ensureFresh()
-	m.mu.RLock()
-	merged := mergeWithCustom(m.byLocale, m.builtinOverride, m.customByLocale, m.legacyCustom, normalized)
-	for promptName, registered := range m.prompts {
-		merged[promptName] = registered.Template()
-	}
-	m.mu.RUnlock()
+	merged := m.mergedForLocale(normalized)
 	return renderFromMerged(name, merged, vars, 0)
 }
 
@@ -138,18 +142,46 @@ func (m *Manager) RenderLocaleTransform(locale, name string, vars map[string]str
 		return "", err
 	}
 	m.ensureFresh()
+	merged := m.mergedForLocale(normalized)
+	tpl, ok := merged[name]
+	if !ok {
+		return "", fmt.Errorf("prompt %q 不存在", name)
+	}
+	if transform != nil {
+		tpl = transform(tpl)
+	}
+	if vars == nil {
+		vars = map[string]string{}
+	}
+	return renderNestedTemplate(tpl, merged, vars, 0)
+}
+
+func (m *Manager) mergedForLocale(normalized string) map[string]string {
 	m.mu.RLock()
+	if m.mergedByLocale != nil {
+		if cached, ok := m.mergedByLocale[normalized]; ok {
+			m.mu.RUnlock()
+			return cached
+		}
+	}
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mergedByLocale != nil {
+		if cached, ok := m.mergedByLocale[normalized]; ok {
+			return cached
+		}
+	}
 	merged := mergeWithCustom(m.byLocale, m.builtinOverride, m.customByLocale, m.legacyCustom, normalized)
 	for promptName, registered := range m.prompts {
 		merged[promptName] = registered.Template()
 	}
-	m.mu.RUnlock()
-	if transform != nil {
-		if tpl, ok := merged[name]; ok {
-			merged[name] = transform(tpl)
-		}
+	if m.mergedByLocale == nil || len(m.mergedByLocale) >= maxMergedLocaleCacheEntries {
+		m.mergedByLocale = make(map[string]map[string]string, 4)
 	}
-	return renderFromMerged(name, merged, vars, 0)
+	m.mergedByLocale[normalized] = merged
+	return merged
 }
 
 func (m *Manager) renderResolved(name string, vars map[string]string, depth int) (string, error) {
@@ -402,7 +434,12 @@ func (m *Manager) SavePrompts(locale string) error {
 		}
 	}
 	m.mu.RUnlock()
-	return savePromptFiles(root, normalizedLocale, prompts, toSave)
+	err := savePromptFiles(root, normalizedLocale, prompts, toSave)
+	m.mu.Lock()
+	m.mergedByLocale = nil
+	m.lastFreshCheckNano.Store(0)
+	m.mu.Unlock()
+	return err
 }
 
 // PromptCacheRevision 返回缓存 revision（对齐 Python get_prompt_cache_revision）
@@ -428,11 +465,17 @@ func (m *Manager) ReloadIfCacheChanged(expected int64) error {
 
 func (m *Manager) bumpCacheRevisionLocked() {
 	m.cacheRevision++
+	m.mergedByLocale = nil
+	m.lastFreshCheckNano.Store(0)
 }
 
 // ensureFresh 对齐 MaiBot _reload_if_prompt_cache_changed：
 // 自定义目录（.prompt 与 .meta.*）变化时自动重载，渲染路径无需调用方显式刷新
 func (m *Manager) ensureFresh() {
+	now := time.Now().UnixNano()
+	if last := m.lastFreshCheckNano.Load(); last != 0 && now-last < int64(ensureFreshInterval) {
+		return
+	}
 	m.mu.RLock()
 	root := m.customRoot
 	committed := m.customSnap
@@ -441,12 +484,17 @@ func (m *Manager) ensureFresh() {
 		return
 	}
 	snap, err := dirModSnap(root)
-	if err != nil || snap == committed {
+	if err != nil {
+		return
+	}
+	if snap == committed {
+		m.lastFreshCheckNano.Store(now)
 		return
 	}
 	if loadErr := m.LoadFromDir(root); loadErr != nil {
 		return
 	}
+	m.lastFreshCheckNano.Store(time.Now().UnixNano())
 }
 
 // applyRegisteredLocked 把运行时注册的 Prompt 重新叠回 merged，避免切换 locale 后丢失
@@ -461,4 +509,6 @@ func (m *Manager) setCustomRoot(customRoot string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.customRoot = filepath.Clean(customRoot)
+	m.mergedByLocale = nil
+	m.lastFreshCheckNano.Store(0)
 }

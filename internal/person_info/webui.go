@@ -48,7 +48,7 @@ func (r *Registry) PersonStats(ctx context.Context) (total, known, individuals, 
 	if db == nil {
 		return 0, 0, 0, 0, nil, ErrMemoryUnavailable
 	}
-	if !db.Migrator().HasTable((PersonInfo{}).TableName()) {
+	if !hasPersonInfoTable(db) {
 		return 0, 0, 0, 0, map[string]int{}, nil
 	}
 	var totals []struct {
@@ -96,16 +96,89 @@ func (r *Registry) PersonStats(ctx context.Context) (total, known, individuals, 
 // BatchDeletePersons 批量删除，缺失的 ID 计入失败列表
 func (r *Registry) BatchDeletePersons(ctx context.Context, personIDs []string) (deleted int, failed []string) {
 	failed = make([]string, 0)
-	for _, personID := range personIDs {
-		if strings.TrimSpace(personID) == "" {
-			failed = append(failed, personID)
-			continue
-		}
-		if _, err := r.DeletePerson(ctx, personID); err != nil {
-			failed = append(failed, personID)
-			continue
-		}
-		deleted++
+	if len(personIDs) == 0 {
+		return 0, failed
 	}
-	return deleted, failed
+	db := r.db(ctx)
+	if db == nil || !hasPersonInfoTable(db) {
+		return 0, append(failed, personIDs...)
+	}
+	state, err := r.IdentityState(ctx)
+	if err != nil {
+		return 0, append(failed, personIDs...)
+	}
+
+	type batchItem struct {
+		raw      string
+		resolved string
+	}
+	items := make([]batchItem, len(personIDs))
+	uniqueResolved := make([]string, 0, len(personIDs))
+	seenUnique := make(map[string]struct{}, len(personIDs))
+	for i, raw := range personIDs {
+		if strings.TrimSpace(raw) == "" {
+			items[i] = batchItem{raw: raw}
+			continue
+		}
+		resolved := state.ResolvePersonID(raw)
+		items[i] = batchItem{raw: raw, resolved: resolved}
+		if _, ok := seenUnique[resolved]; !ok {
+			seenUnique[resolved] = struct{}{}
+			uniqueResolved = append(uniqueResolved, resolved)
+		}
+	}
+	if len(uniqueResolved) == 0 {
+		return 0, append(failed, personIDs...)
+	}
+
+	const batchChunkSize = 500
+	existing := make(map[string]struct{}, len(uniqueResolved))
+	for start := 0; start < len(uniqueResolved); start += batchChunkSize {
+		end := min(start+batchChunkSize, len(uniqueResolved))
+		var found []string
+		if err := db.WithContext(ctx).Model(&PersonInfo{}).
+			Where("person_id IN ?", uniqueResolved[start:end]).
+			Pluck("person_id", &found).Error; err != nil {
+			return 0, append(failed, personIDs...)
+		}
+		for _, id := range found {
+			existing[id] = struct{}{}
+		}
+	}
+
+	toDelete := make([]string, 0, len(existing))
+	claimed := make(map[string]struct{}, len(existing))
+	for _, item := range items {
+		if item.resolved == "" {
+			failed = append(failed, item.raw)
+			continue
+		}
+		if _, exists := existing[item.resolved]; !exists {
+			failed = append(failed, item.raw)
+			continue
+		}
+		if _, dup := claimed[item.resolved]; dup {
+			failed = append(failed, item.raw)
+			continue
+		}
+		claimed[item.resolved] = struct{}{}
+		toDelete = append(toDelete, item.resolved)
+	}
+	if len(toDelete) == 0 {
+		return 0, failed
+	}
+
+	deleteErr := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(toDelete); start += batchChunkSize {
+			end := min(start+batchChunkSize, len(toDelete))
+			if err := tx.Where("person_id IN ?", toDelete[start:end]).Delete(&PersonInfo{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if deleteErr != nil {
+		return 0, append(make([]string, 0, len(personIDs)), personIDs...)
+	}
+	return len(toDelete), failed
 }

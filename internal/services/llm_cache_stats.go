@@ -3,7 +3,6 @@ package services
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -12,15 +11,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"go.uber.org/zap"
 )
 
 const (
-	llmCacheFocusedTask    = "replyer"
-	llmCacheFocusedPlanner = "planner"
-	llmCachePromptPoolSize = 128
-	llmCacheSnippetLimit   = 160
-	llmCacheSummaryLimit   = 5
+	llmCacheFocusedTask       = "replyer"
+	llmCacheFocusedPlanner    = "planner"
+	llmCachePromptPoolSize    = 128
+	llmCachePrefixBlockSize   = 256
+	llmCacheMaxTotalPoolBytes = 32 * 1024 * 1024
+	llmCacheSnippetLimit      = 160
+	llmCacheSummaryLimit      = 5
+	fnvOffset64               = uint64(14695981039346656037)
+	fnvPrime64                = uint64(1099511628211)
 )
 
 var llmCacheExcludedRequestTypes = map[string]struct{}{
@@ -141,6 +145,18 @@ type llmCacheKey struct {
 	TaskName, RequestType, ModelName, SessionID string
 }
 
+type cachedPromptEntry struct {
+	raw          string
+	prefixHashes []uint64
+	msgHashes    []uint64
+	msgCount     int
+	firstRole    string
+	lastRole     string
+	validJSON    bool
+	sizeBytes    int
+	seq          uint64
+}
+
 type theoreticalMatch struct {
 	HitTokens         int64
 	MissTokens        int64
@@ -148,7 +164,7 @@ type theoreticalMatch struct {
 	Compared          bool
 	PoolSize          int
 	BestMatchRank     int
-	BestPromptText    string
+	BestEntry         *cachedPromptEntry
 	CommonPrefixChars int
 }
 
@@ -179,7 +195,9 @@ type promptDiagnostics struct {
 type llmCacheStore struct {
 	mu               sync.Mutex
 	stats            map[llmCacheKey]*LLMCacheStat
-	promptPools      map[llmCacheKey][]string
+	promptPools      map[llmCacheKey][]*cachedPromptEntry
+	poolBytes        int
+	nextPromptSeq    uint64
 	enabled          func() bool
 	eventSink        func(map[string]any)
 	totalCalls       int
@@ -193,8 +211,9 @@ var (
 	llmCacheProcessStartedAt = time.Now()
 	llmCacheRunID            = newLLMCacheRunID()
 	globalLLMCacheStore      = &llmCacheStore{
-		stats: map[llmCacheKey]*LLMCacheStat{}, promptPools: map[llmCacheKey][]string{},
-		enabled: func() bool { return false },
+		stats:       map[llmCacheKey]*LLMCacheStat{},
+		promptPools: map[llmCacheKey][]*cachedPromptEntry{},
+		enabled:     func() bool { return false },
 	}
 )
 
@@ -246,36 +265,248 @@ func normalizeLLMCacheTokens(promptTokens, hitTokens, missTokens int64) (int64, 
 	return hitTokens, missTokens, reported
 }
 
+func fnvWriteByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * fnvPrime64
+}
+
+func fnvWriteString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func fnvWriteUint64(h, v uint64) uint64 {
+	for i := 0; i < 8; i++ {
+		h ^= v & 0xff
+		h *= fnvPrime64
+		v >>= 8
+	}
+	return h
+}
+
+func computePrefixHashes(raw string) []uint64 {
+	blocks := len(raw) / llmCachePrefixBlockSize
+	if blocks == 0 {
+		return nil
+	}
+	hashes := make([]uint64, blocks)
+	h := fnvOffset64
+	for b := 0; b < blocks; b++ {
+		start := b * llmCachePrefixBlockSize
+		h = fnvWriteString(h, raw[start:start+llmCachePrefixBlockSize])
+		hashes[b] = h
+	}
+	return hashes
+}
+
+func hashJSONValue(h uint64, value any) uint64 {
+	switch v := value.(type) {
+	case nil:
+		return fnvWriteByte(h, 'n')
+	case bool:
+		h = fnvWriteByte(h, 'b')
+		if v {
+			return fnvWriteByte(h, 1)
+		}
+		return fnvWriteByte(h, 0)
+	case float64:
+		h = fnvWriteByte(h, 'f')
+		return fnvWriteUint64(h, math.Float64bits(v))
+	case string:
+		h = fnvWriteByte(h, 's')
+		h = fnvWriteUint64(h, uint64(len(v)))
+		return fnvWriteString(h, v)
+	case []any:
+		h = fnvWriteByte(h, '[')
+		h = fnvWriteUint64(h, uint64(len(v)))
+		for _, elem := range v {
+			h = hashJSONValue(h, elem)
+		}
+		return h
+	case map[string]any:
+		h = fnvWriteByte(h, '{')
+		h = fnvWriteUint64(h, uint64(len(v)))
+		var stackKeys [8]string
+		var keys []string
+		if len(v) <= len(stackKeys) {
+			keys = stackKeys[:0]
+		} else {
+			keys = make([]string, 0, len(v))
+		}
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			h = fnvWriteUint64(h, uint64(len(k)))
+			h = fnvWriteString(h, k)
+			h = hashJSONValue(h, v[k])
+		}
+		return h
+	default:
+		h = fnvWriteByte(h, '?')
+		return fnvWriteString(h, fmt.Sprint(v))
+	}
+}
+
+func jsonValueEqual(left, right any) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	switch l := left.(type) {
+	case bool:
+		r, ok := right.(bool)
+		return ok && l == r
+	case float64:
+		r, ok := right.(float64)
+		return ok && math.Float64bits(l) == math.Float64bits(r)
+	case string:
+		r, ok := right.(string)
+		return ok && l == r
+	case []any:
+		r, ok := right.([]any)
+		if !ok || len(l) != len(r) {
+			return false
+		}
+		for i := range l {
+			if !jsonValueEqual(l[i], r[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		r, ok := right.(map[string]any)
+		if !ok || len(l) != len(r) {
+			return false
+		}
+		for k, lv := range l {
+			rv, exists := r[k]
+			if !exists || !jsonValueEqual(lv, rv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return fmt.Sprintf("%T", left) == fmt.Sprintf("%T", right) && fmt.Sprint(left) == fmt.Sprint(right)
+	}
+}
+
+func extractPromptMessages(payload any) []map[string]any {
+	obj, ok := payload.(map[string]any)
+	if !ok || obj == nil {
+		return nil
+	}
+	list, _ := obj["messages"].([]any)
+	if len(list) == 0 {
+		return nil
+	}
+	messages := make([]map[string]any, 0, len(list))
+	for _, item := range list {
+		message, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		messages = append(messages, message)
+	}
+	return messages
+}
+
+func buildCachedPromptEntry(raw string) (*cachedPromptEntry, any, []map[string]any) {
+	entry := &cachedPromptEntry{raw: raw}
+	if raw == "" {
+		return entry, nil, nil
+	}
+	entry.prefixHashes = computePrefixHashes(raw)
+	var payload any
+	if err := sonic.ConfigStd.UnmarshalFromString(raw, &payload); err == nil {
+		entry.validJSON = true
+		messages := extractPromptMessages(payload)
+		if len(messages) > 0 {
+			hashes := make([]uint64, len(messages))
+			for i, msg := range messages {
+				hashes[i] = hashJSONValue(fnvOffset64, msg)
+			}
+			entry.msgHashes = hashes
+			entry.msgCount = len(messages)
+			entry.firstRole = messageRole(messages, 0)
+			entry.lastRole = messageRole(messages, len(messages)-1)
+		}
+		entry.sizeBytes = len(raw) + len(entry.prefixHashes)*8 + len(entry.msgHashes)*8
+		return entry, payload, messages
+	}
+	entry.sizeBytes = len(raw) + len(entry.prefixHashes)*8
+	return entry, nil, nil
+}
+
 func longestCommonPrefix(left, right string) int {
+	return longestCommonPrefixFrom(left, right, 0)
+}
+
+func longestCommonPrefixFrom(left, right string, start int) int {
 	limit := len(left)
 	if len(right) < limit {
 		limit = len(right)
 	}
-	for i := 0; i < limit; i++ {
-		if left[i] != right[i] {
-			return i
-		}
+	i := start
+	const chunk = 256
+	for i+chunk <= limit && left[i:i+chunk] == right[i:i+chunk] {
+		i += chunk
 	}
-	return limit
+	for i < limit && left[i] == right[i] {
+		i++
+	}
+	return i
 }
 
-func calculateTheoreticalMatch(promptTokens int64, promptText string, pool []string) theoreticalMatch {
-	if promptText == "" {
+func calculateTheoreticalMatch(promptTokens int64, current *cachedPromptEntry, pool []*cachedPromptEntry) theoreticalMatch {
+	if current == nil || current.raw == "" {
 		return theoreticalMatch{}
 	}
 	if len(pool) == 0 {
 		return theoreticalMatch{MissTokens: promptTokens, Compared: true}
 	}
+	promptText := current.raw
 	bestPrefix := 0
 	bestRank := 0
-	bestText := ""
+	var bestEntry *cachedPromptEntry
 	for index := len(pool) - 1; index >= 0; index-- {
-		rank := len(pool) - index
-		prefix := longestCommonPrefix(pool[index], promptText)
+		if bestPrefix >= len(promptText) {
+			break
+		}
+		cand := pool[index]
+		if len(cand.raw) <= bestPrefix {
+			continue
+		}
+		if bestPrefix >= llmCachePrefixBlockSize {
+			blockIdx := bestPrefix/llmCachePrefixBlockSize - 1
+			if cand.prefixHashes[blockIdx] != current.prefixHashes[blockIdx] {
+				continue
+			}
+		}
+		if bestPrefix > 0 {
+			if cand.raw[bestPrefix] != promptText[bestPrefix] {
+				continue
+			}
+			if cand.raw[:bestPrefix] != promptText[:bestPrefix] {
+				continue
+			}
+			prefix := longestCommonPrefixFrom(cand.raw, promptText, bestPrefix+1)
+			bestPrefix = prefix
+			bestRank = len(pool) - index
+			bestEntry = cand
+			continue
+		}
+		if cand.raw[0] != promptText[0] {
+			continue
+		}
+		prefix := longestCommonPrefixFrom(cand.raw, promptText, 1)
 		if prefix > bestPrefix {
 			bestPrefix = prefix
-			bestRank = rank
-			bestText = pool[index]
+			bestRank = len(pool) - index
+			bestEntry = cand
 		}
 	}
 	rate := float64(bestPrefix) / float64(len(promptText))
@@ -287,7 +518,10 @@ func calculateTheoreticalMatch(promptTokens int64, promptText string, pool []str
 	if miss < 0 {
 		miss = 0
 	}
-	return theoreticalMatch{HitTokens: hit, MissTokens: miss, HitRate: rate * 100, Compared: true, PoolSize: len(pool), BestMatchRank: bestRank, BestPromptText: bestText, CommonPrefixChars: bestPrefix}
+	return theoreticalMatch{
+		HitTokens: hit, MissTokens: miss, HitRate: rate * 100, Compared: true,
+		PoolSize: len(pool), BestMatchRank: bestRank, BestEntry: bestEntry, CommonPrefixChars: bestPrefix,
+	}
 }
 
 func summarizeCacheValue(value any) string {
@@ -298,7 +532,7 @@ func summarizeCacheValue(value any) string {
 	case nil:
 		text = "null"
 	default:
-		raw, err := json.Marshal(typed)
+		raw, err := sonic.ConfigStd.Marshal(typed)
 		if err != nil {
 			text = fmt.Sprint(typed)
 		} else {
@@ -384,49 +618,24 @@ func findFirstStructuralDiff(previous, current any, path string) *dynamicDiff {
 	return &dynamicDiff{Path: path, Previous: summarizeCacheValue(previous), Current: summarizeCacheValue(current)}
 }
 
-func diagnoseDynamicDiff(previous, current string) dynamicDiff {
-	if current == "" {
+func diagnoseDynamicDiff(previous *cachedPromptEntry, previousPayload any, current *cachedPromptEntry, currentPayload any) dynamicDiff {
+	if current == nil || current.raw == "" {
 		return dynamicDiff{Path: "prompt_text.unavailable"}
 	}
-	if previous == "" {
-		return dynamicDiff{Path: "cache_pool.empty", Current: summarizeCacheValue(current)}
+	if previous == nil || previous.raw == "" {
+		return dynamicDiff{Path: "cache_pool.empty", Current: summarizeCacheValue(current.raw)}
 	}
-	var previousPayload, currentPayload any
-	if err := json.Unmarshal([]byte(previous), &previousPayload); err != nil {
-		index := longestCommonPrefix(previous, current)
-		return dynamicDiff{Path: fmt.Sprintf("raw_prompt@char%d", index), Previous: summarizeCacheValue(previous[index:]), Current: summarizeCacheValue(current[index:])}
+	if !previous.validJSON || !current.validJSON {
+		index := longestCommonPrefix(previous.raw, current.raw)
+		return dynamicDiff{Path: fmt.Sprintf("raw_prompt@char%d", index), Previous: summarizeCacheValue(previous.raw[index:]), Current: summarizeCacheValue(current.raw[index:])}
 	}
-	if err := json.Unmarshal([]byte(current), &currentPayload); err != nil {
-		index := longestCommonPrefix(previous, current)
-		return dynamicDiff{Path: fmt.Sprintf("raw_prompt@char%d", index), Previous: summarizeCacheValue(previous[index:]), Current: summarizeCacheValue(current[index:])}
+	if previous.raw == current.raw {
+		return dynamicDiff{Path: "identical"}
 	}
 	if diff := findFirstStructuralDiff(previousPayload, currentPayload, "root"); diff != nil {
 		return *diff
 	}
 	return dynamicDiff{Path: "identical"}
-}
-
-func promptMessages(raw string) ([]map[string]any, []string) {
-	if raw == "" {
-		return nil, nil
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		return nil, nil
-	}
-	list, _ := payload["messages"].([]any)
-	messages := make([]map[string]any, 0, len(list))
-	fingerprints := make([]string, 0, len(list))
-	for _, item := range list {
-		message, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		messages = append(messages, message)
-		raw, _ := json.Marshal(message)
-		fingerprints = append(fingerprints, string(raw))
-	}
-	return messages, fingerprints
 }
 
 func messageRole(messages []map[string]any, index int) string {
@@ -445,43 +654,75 @@ func messageRole(messages []map[string]any, index int) string {
 
 type alignment struct{ PreviousStart, CurrentStart, Length int }
 
-func longestMessageAlignment(previous, current []string) alignment {
+func longestMessageAlignment(prevHashes, currHashes []uint64, prevMsgs, currMsgs []map[string]any) alignment {
+	n := len(prevHashes)
+	m := len(currHashes)
+	if n == 0 || m == 0 {
+		return alignment{}
+	}
+	nextRow := make([]int, m+1)
+	currRow := make([]int, m+1)
 	best := alignment{}
-	for i := 0; i < len(previous); i++ {
-		for j := 0; j < len(current); j++ {
-			length := 0
-			for i+length < len(previous) && j+length < len(current) && previous[i+length] == current[j+length] {
-				length++
-			}
-			if length > best.Length {
-				best = alignment{PreviousStart: i, CurrentStart: j, Length: length}
+	for i := n - 1; i >= 0; i-- {
+		currRow[m] = 0
+		for j := m - 1; j >= 0; j-- {
+			if prevHashes[i] == currHashes[j] && jsonValueEqual(prevMsgs[i], currMsgs[j]) {
+				length := 1 + nextRow[j+1]
+				currRow[j] = length
+				if length >= best.Length {
+					best = alignment{PreviousStart: i, CurrentStart: j, Length: length}
+				}
+			} else {
+				currRow[j] = 0
 			}
 		}
+		nextRow, currRow = currRow, nextRow
 	}
 	return best
 }
 
-func diagnosePrompt(previous, current string, prefixChars int) promptDiagnostics {
-	bestMessages, bestPrints := promptMessages(previous)
-	currentMessages, currentPrints := promptMessages(current)
-	diag := promptDiagnostics{CurrentMessageCount: len(currentMessages), BestMatchMessageCount: len(bestMessages)}
-	if current == "" {
+func diagnosePrompt(best *cachedPromptEntry, bestMessages []map[string]any, current *cachedPromptEntry, currentMessages []map[string]any, prefixChars int) promptDiagnostics {
+	bestCount := 0
+	var bestHashes []uint64
+	bestLen := 0
+	bestFirstRole := ""
+	bestLastRole := ""
+	if best != nil {
+		bestLen = len(best.raw)
+		if len(best.msgHashes) == len(bestMessages) {
+			bestCount = best.msgCount
+			bestHashes = best.msgHashes
+			bestFirstRole = best.firstRole
+			bestLastRole = best.lastRole
+		}
+	}
+	currCount := 0
+	var currHashes []uint64
+	if len(current.msgHashes) == len(currentMessages) {
+		currCount = current.msgCount
+		currHashes = current.msgHashes
+	}
+	diag := promptDiagnostics{CurrentMessageCount: currCount, BestMatchMessageCount: bestCount}
+	if current.raw == "" {
 		return diag
 	}
-	diag.CommonPrefixRate = float64(prefixChars) / float64(len(current)) * 100
-	diag.PromptGrowthChars = len(current) - len(previous)
+	diag.CommonPrefixRate = float64(prefixChars) / float64(len(current.raw)) * 100
+	diag.PromptGrowthChars = len(current.raw) - bestLen
 	commonPrefix := 0
-	for commonPrefix < len(bestPrints) && commonPrefix < len(currentPrints) && bestPrints[commonPrefix] == currentPrints[commonPrefix] {
+	for commonPrefix < len(bestHashes) && commonPrefix < len(currHashes) &&
+		bestHashes[commonPrefix] == currHashes[commonPrefix] &&
+		jsonValueEqual(bestMessages[commonPrefix], currentMessages[commonPrefix]) {
 		commonPrefix++
 	}
 	commonSuffix := 0
-	for commonSuffix < len(bestPrints)-commonPrefix && commonSuffix < len(currentPrints)-commonPrefix &&
-		bestPrints[len(bestPrints)-1-commonSuffix] == currentPrints[len(currentPrints)-1-commonSuffix] {
+	for commonSuffix < len(bestHashes)-commonPrefix && commonSuffix < len(currHashes)-commonPrefix &&
+		bestHashes[len(bestHashes)-1-commonSuffix] == currHashes[len(currHashes)-1-commonSuffix] &&
+		jsonValueEqual(bestMessages[len(bestMessages)-1-commonSuffix], currentMessages[len(currentMessages)-1-commonSuffix]) {
 		commonSuffix++
 	}
 	diag.CommonPrefixMessages = commonPrefix
 	diag.CommonSuffixMessages = commonSuffix
-	align := longestMessageAlignment(bestPrints, currentPrints)
+	align := longestMessageAlignment(bestHashes, currHashes, bestMessages, currentMessages)
 	diag.LongestAlignedOverlap = align.Length
 	diag.AlignedPreviousStartIndex = align.PreviousStart
 	diag.AlignedCurrentStartIndex = align.CurrentStart
@@ -489,16 +730,66 @@ func diagnosePrompt(previous, current string, prefixChars int) promptDiagnostics
 		diag.SuspectedContextSliding = true
 		diag.SlidingDroppedHeadMessages = align.PreviousStart - align.CurrentStart
 		diag.SlidingAlignedMessages = align.Length
-		diag.SlidingNewTailMessages = len(currentPrints) - align.CurrentStart - align.Length
+		diag.SlidingNewTailMessages = len(currHashes) - align.CurrentStart - align.Length
 		if diag.SlidingNewTailMessages < 0 {
 			diag.SlidingNewTailMessages = 0
 		}
 	}
-	diag.CurrentFirstRole = messageRole(currentMessages, 0)
-	diag.BestFirstRole = messageRole(bestMessages, 0)
-	diag.CurrentLastRole = messageRole(currentMessages, len(currentMessages)-1)
-	diag.BestLastRole = messageRole(bestMessages, len(bestMessages)-1)
+	diag.CurrentFirstRole = current.firstRole
+	diag.BestFirstRole = bestFirstRole
+	diag.CurrentLastRole = current.lastRole
+	diag.BestLastRole = bestLastRole
 	return diag
+}
+
+func (s *llmCacheStore) appendPromptLocked(key llmCacheKey, entry *cachedPromptEntry) {
+	s.nextPromptSeq++
+	entry.seq = s.nextPromptSeq
+	pool := append(s.promptPools[key], entry)
+	s.poolBytes += entry.sizeBytes
+	if len(pool) > llmCachePromptPoolSize {
+		excess := len(pool) - llmCachePromptPoolSize
+		for i := 0; i < excess; i++ {
+			s.poolBytes -= pool[i].sizeBytes
+		}
+		copy(pool, pool[excess:])
+		for i := len(pool) - excess; i < len(pool); i++ {
+			pool[i] = nil
+		}
+		pool = pool[:llmCachePromptPoolSize]
+	}
+	s.promptPools[key] = pool
+	for s.poolBytes > llmCacheMaxTotalPoolBytes {
+		var victimKey llmCacheKey
+		var oldestSeq uint64
+		found := false
+		for k, entries := range s.promptPools {
+			if len(entries) == 0 {
+				continue
+			}
+			if k == key && len(entries) <= 1 {
+				continue
+			}
+			if !found || entries[0].seq < oldestSeq {
+				found = true
+				victimKey = k
+				oldestSeq = entries[0].seq
+			}
+		}
+		if !found {
+			break
+		}
+		entries := s.promptPools[victimKey]
+		s.poolBytes -= entries[0].sizeBytes
+		copy(entries, entries[1:])
+		entries[len(entries)-1] = nil
+		entries = entries[:len(entries)-1]
+		if len(entries) == 0 {
+			delete(s.promptPools, victimKey)
+		} else {
+			s.promptPools[victimKey] = entries
+		}
+	}
 }
 
 // RecordLLMCacheUsage 记录一次 replyer/planner prompt cache 使用事件
@@ -524,17 +815,29 @@ func RecordLLMCacheUsage(taskName, requestType, modelName, sessionID string, pro
 	}
 	hitTokens, missTokens, reported := normalizeLLMCacheTokens(promptTokens, hitTokens, missTokens)
 
+	currentEntry, currentPayload, currentMessages := buildCachedPromptEntry(promptText)
+
 	store.mu.Lock()
-	pool := append([]string(nil), store.promptPools[key]...)
-	match := calculateTheoreticalMatch(promptTokens, promptText, pool)
-	diff := diagnoseDynamicDiff(match.BestPromptText, promptText)
-	diag := diagnosePrompt(match.BestPromptText, promptText, match.CommonPrefixChars)
-	if promptText != "" {
-		next := append(pool, promptText)
-		if len(next) > llmCachePromptPoolSize {
-			next = next[len(next)-llmCachePromptPoolSize:]
+	pool := append([]*cachedPromptEntry(nil), store.promptPools[key]...)
+	store.mu.Unlock()
+
+	match := calculateTheoreticalMatch(promptTokens, currentEntry, pool)
+	var bestPayload any
+	var bestMessages []map[string]any
+	if match.BestEntry != nil && match.BestEntry.validJSON {
+		if match.BestEntry.raw == currentEntry.raw && currentEntry.validJSON {
+			bestPayload = currentPayload
+			bestMessages = currentMessages
+		} else if err := sonic.ConfigStd.UnmarshalFromString(match.BestEntry.raw, &bestPayload); err == nil {
+			bestMessages = extractPromptMessages(bestPayload)
 		}
-		store.promptPools[key] = next
+	}
+	diff := diagnoseDynamicDiff(match.BestEntry, bestPayload, currentEntry, currentPayload)
+	diag := diagnosePrompt(match.BestEntry, bestMessages, currentEntry, currentMessages, match.CommonPrefixChars)
+
+	store.mu.Lock()
+	if promptText != "" {
+		store.appendPromptLocked(key, currentEntry)
 	}
 	stat := store.stats[key]
 	if stat == nil {
@@ -568,6 +871,8 @@ func RecordLLMCacheUsage(taskName, requestType, modelName, sessionID string, pro
 	store.callsSinceReport++
 	callIndex := store.callsInRun
 	sink := store.eventSink
+	store.mu.Unlock()
+
 	apiRate := cacheRate(hitTokens, missTokens)
 	event := map[string]any{
 		"created_at": time.Now().Format(llmCacheReportTimeLayout), "run_id": llmCacheRunID,
@@ -593,7 +898,6 @@ func RecordLLMCacheUsage(taskName, requestType, modelName, sessionID string, pro
 		"dynamic_diff_previous": diff.Previous, "dynamic_diff_current": diff.Current,
 		"cache_reported": reported, "theoretical_compared": match.Compared,
 	}
-	store.mu.Unlock()
 	if sink != nil {
 		sink(event)
 	}
@@ -619,7 +923,9 @@ func ResetLLMCacheStats() {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	store.stats = map[llmCacheKey]*LLMCacheStat{}
-	store.promptPools = map[llmCacheKey][]string{}
+	store.promptPools = map[llmCacheKey][]*cachedPromptEntry{}
+	store.poolBytes = 0
+	store.nextPromptSeq = 0
 	store.totalCalls = 0
 	store.callsInRun = 0
 	store.callsSinceReport = 0

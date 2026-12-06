@@ -33,7 +33,7 @@ func newAnthropicClient(cfg ModelConfig) (*anthropicClient, error) {
 	if strings.TrimSpace(cfg.Model) == "" {
 		return nil, fmt.Errorf("Anthropic model 不能为空")
 	}
-	client := newLLMHTTPClient(cfg.Timeout)
+	client := newLLMHTTPClientForKey(llmHTTPClientIsolationKey(cfg.ProviderName, cfg.ClientType, cfg.BaseURL), cfg.Timeout)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &anthropicClient{cfg: cfg, client: client}, nil
 }

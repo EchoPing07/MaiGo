@@ -2,8 +2,10 @@ package logger
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap/zapcore"
@@ -21,13 +23,18 @@ type WebUIEntry struct {
 var logBroadcast = newBroadcastHub()
 
 type broadcastHub struct {
-	mu      sync.RWMutex
-	subs    map[chan WebUIEntry]struct{}
-	stopped bool
+	mu       sync.RWMutex
+	subs     map[chan WebUIEntry]struct{}
+	subCount atomic.Int32
+	stopped  bool
 }
 
 func newBroadcastHub() *broadcastHub {
 	return &broadcastHub{subs: make(map[chan WebUIEntry]struct{})}
+}
+
+func (h *broadcastHub) hasSubscribers() bool {
+	return h.subCount.Load() > 0
 }
 
 func (h *broadcastHub) subscribe() (chan WebUIEntry, func()) {
@@ -40,15 +47,20 @@ func (h *broadcastHub) subscribe() (chan WebUIEntry, func()) {
 		return ch, func() {}
 	}
 	h.subs[ch] = struct{}{}
+	h.subCount.Store(int32(len(h.subs)))
 	h.mu.Unlock()
 	return ch, func() {
 		h.mu.Lock()
 		delete(h.subs, ch)
+		h.subCount.Store(int32(len(h.subs)))
 		h.mu.Unlock()
 	}
 }
 
 func (h *broadcastHub) publish(entry WebUIEntry) {
+	if !h.hasSubscribers() {
+		return
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if h.stopped {
@@ -74,6 +86,7 @@ func (h *broadcastHub) stop() {
 		close(ch)
 		delete(h.subs, ch)
 	}
+	h.subCount.Store(0)
 }
 
 // SubscribeWebUI 订阅实时日志推送，返回只读 channel 与取消函数
@@ -113,6 +126,9 @@ func RecentWebUIEntries(limit int) []WebUIEntry {
 }
 
 func publishRawLogLine(line string, seq uint64) {
+	if !logBroadcast.hasSubscribers() {
+		return
+	}
 	entry, ok := parseWebUIEntry(line, seq)
 	if !ok {
 		return
@@ -120,19 +136,26 @@ func publishRawLogLine(line string, seq uint64) {
 	logBroadcast.publish(entry)
 }
 
+type webUIRawLogFields struct {
+	Level  any `json:"level"`
+	Logger any `json:"logger"`
+	Msg    any `json:"msg"`
+	Time   any `json:"time"`
+}
+
 func parseWebUIEntry(line string, seq uint64) (WebUIEntry, bool) {
-	var fields map[string]any
+	var fields webUIRawLogFields
 	if err := logJSONAPI.UnmarshalFromString(line, &fields); err != nil {
 		return WebUIEntry{}, false
 	}
-	levelText, _ := fields["level"].(string)
-	module := strings.TrimSpace(anyString(fields["logger"]))
+	levelText, _ := fields.Level.(string)
+	module := strings.TrimSpace(anyString(fields.Logger))
 	if module == "" {
 		module = "MaiGo"
 	}
-	message := anyString(fields["msg"])
-	timeText := formatWebUITimestamp(anyString(fields["time"]))
-	id := fmt.Sprintf("%d_%d", webUITimestampMillis(anyString(fields["time"])), seq)
+	message := anyString(fields.Msg)
+	timeText, millis := parseWebUITimestamp(anyString(fields.Time))
+	id := strconv.FormatInt(millis, 10) + "_" + strconv.FormatUint(seq, 10)
 	return WebUIEntry{
 		ID:        id,
 		Timestamp: timeText,
@@ -175,33 +198,27 @@ func normalizeWebUILevel(level string) string {
 	}
 }
 
-func webUITimestampMillis(raw string) int64 {
-	raw = strings.TrimSpace(raw)
-	layouts := []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.999Z07:00", "2006-01-02 15:04:05"}
-	for _, layout := range layouts {
-		if ts, err := time.Parse(layout, raw); err == nil {
-			return ts.UnixMilli()
-		}
-	}
-	return time.Now().UnixMilli()
+var webUIFullTimeLayouts = [...]string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02T15:04:05.999Z07:00",
+	"2006-01-02 15:04:05",
 }
 
-func formatWebUITimestamp(raw string) string {
+func parseWebUITimestamp(raw string) (string, int64) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return time.Now().Format("2006-01-02 15:04:05")
+		now := time.Now()
+		return now.Format("2006-01-02 15:04:05"), now.UnixMilli()
 	}
-	layouts := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02T15:04:05.999Z07:00",
-		"2006-01-02 15:04:05",
-		"15:04:05",
-	}
-	for _, layout := range layouts {
+	for _, layout := range webUIFullTimeLayouts {
 		if ts, err := time.Parse(layout, raw); err == nil {
-			return ts.Local().Format("2006-01-02 15:04:05")
+			return ts.Local().Format("2006-01-02 15:04:05"), ts.UnixMilli()
 		}
 	}
-	return raw
+	nowMillis := time.Now().UnixMilli()
+	if ts, err := time.Parse("15:04:05", raw); err == nil {
+		return ts.Local().Format("2006-01-02 15:04:05"), nowMillis
+	}
+	return raw, nowMillis
 }

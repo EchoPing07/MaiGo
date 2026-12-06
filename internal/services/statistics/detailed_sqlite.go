@@ -245,8 +245,7 @@ func (p *sqliteDetailedProvider) MessageChatsSince(ctx context.Context, start ti
 		FROM mai_messages ml
 		LEFT JOIN conversation_targets ct
 			ON ct.conversation_kind = ml.conversation_kind AND ct.target_id = ml.target_id
-		WHERE (` + sqliteTimeCompare("ml.received_at") + ` >= ?
-			OR ` + sqliteTimeCompare("ml.timestamp") + ` >= ?)
+		WHERE ` + sqliteTimeCompare("ml.received_at, ml.timestamp") + ` >= ?
 	), aggregated AS (
 		SELECT chat_id, COUNT(*) AS message_count, MAX(statistics_time) AS latest_timestamp
 		FROM scoped GROUP BY chat_id
@@ -262,8 +261,7 @@ func (p *sqliteDetailedProvider) MessageChatsSince(ctx context.Context, start ti
 		MessageCount    int64
 		LatestTimestamp string
 	}
-	bound := sqliteBoundTime(start)
-	if err := p.db.WithContext(ctx).Raw(query, bound, bound).Scan(&rows).Error; err != nil {
+	if err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start)).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]DetailedMessageChat, 0, len(rows))
@@ -330,10 +328,8 @@ func (p *sqliteDetailedProvider) MessagesSince(ctx context.Context, start time.T
 		FROM mai_messages ml
 		LEFT JOIN conversation_targets ct
 			ON ct.conversation_kind = ml.conversation_kind AND ct.target_id = ml.target_id
-		WHERE (` + sqliteTimeCompare("ml.received_at") + ` >= ?
-			OR ` + sqliteTimeCompare("ml.timestamp") + ` >= ?)`
-	bound := sqliteBoundTime(start)
-	rows, err := p.db.WithContext(ctx).Raw(query, bound, bound).Rows()
+		WHERE ` + sqliteTimeCompare("ml.received_at, ml.timestamp") + ` >= ?`
+	rows, err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start)).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +415,8 @@ func (p *sqliteDetailedProvider) MessageCountBetween(ctx context.Context, start,
 	}
 	var count int64
 	query := `SELECT COUNT(*) FROM mai_messages
-		WHERE COALESCE(received_at, timestamp) >= ? AND COALESCE(received_at, timestamp) < ?
+		WHERE ` + sqliteTimeCompare("received_at, timestamp") + ` >= ?
+			AND ` + sqliteTimeCompare("received_at, timestamp") + ` < ?
 			AND (COALESCE(group_id, '') <> '' OR user_id <> 0)`
 	if err := p.db.WithContext(ctx).Raw(query, sqliteBoundTime(start), sqliteBoundTime(end)).Scan(&count).Error; err != nil {
 		return 0, err

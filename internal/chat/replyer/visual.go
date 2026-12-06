@@ -2,9 +2,11 @@ package replyer
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"hash/maphash"
 	"image"
 	"image/jpeg"
 	"image/png"
@@ -24,13 +26,14 @@ import (
 
 // 对齐 MaiBot maisaka/context/messages.py
 const (
-	imageQualityNormal = "normal"
-	imageQualityHigh   = "high"
-	imageMaxSideNormal = 512
-	imageMaxSideHigh   = 1024
-	emojiMaxSide       = 256
-	defaultMaxImages   = 64
-	transcodedCacheCap = 16
+	imageQualityNormal      = "normal"
+	imageQualityHigh        = "high"
+	imageMaxSideNormal      = 512
+	imageMaxSideHigh        = 1024
+	emojiMaxSide            = 256
+	defaultMaxImages        = 64
+	transcodedCacheCap      = 128
+	transcodedCacheMaxBytes = 16 << 20
 )
 
 var supportedImageFormats = map[string]bool{
@@ -83,6 +86,30 @@ func encodeImageForContext(raw []byte, maxSide int) (RequestImage, bool) {
 	if cached, ok := loadTranscodedImage(key); ok {
 		return cached, true
 	}
+	result, ok := transcodeDecodedImage(raw, maxSide)
+	if !ok {
+		return RequestImage{}, false
+	}
+	storeTranscodedImage(key, result)
+	return result, true
+}
+
+func encodeImageForContextDirect(raw []byte, maxSide int) (RequestImage, bool) {
+	if len(raw) == 0 {
+		return RequestImage{}, false
+	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return RequestImage{}, false
+	}
+	normalized := normalizeImageFormat(format)
+	if supportedImageFormats[normalized] && (maxSide <= 0 || (config.Width <= maxSide && config.Height <= maxSide)) {
+		return RequestImage{Format: normalized, Base64: base64.StdEncoding.EncodeToString(raw)}, true
+	}
+	return transcodeDecodedImage(raw, maxSide)
+}
+
+func transcodeDecodedImage(raw []byte, maxSide int) (RequestImage, bool) {
 	decoded, err := imaging.Decode(bytes.NewReader(raw), imaging.AutoOrientation(true))
 	if err != nil {
 		return RequestImage{}, false
@@ -92,9 +119,7 @@ func encodeImageForContext(raw []byte, maxSide int) (RequestImage, bool) {
 	if err != nil {
 		return RequestImage{}, false
 	}
-	result := RequestImage{Format: encodedFormat, Base64: base64.StdEncoding.EncodeToString(encoded)}
-	storeTranscodedImage(key, result)
-	return result, true
+	return RequestImage{Format: encodedFormat, Base64: base64.StdEncoding.EncodeToString(encoded)}, true
 }
 
 func normalizeImageFormat(format string) string {
@@ -147,11 +172,52 @@ func encodeContextImage(img image.Image) ([]byte, string, error) {
 }
 
 func hasTransparency(img image.Image) bool {
+	switch typed := img.(type) {
+	case *image.NRGBA:
+		return hasAlphaLessThanFF(typed.Pix, typed.Stride, typed.Rect.Dx(), typed.Rect.Dy())
+	case *image.RGBA:
+		return hasAlphaLessThanFF(typed.Pix, typed.Stride, typed.Rect.Dx(), typed.Rect.Dy())
+	}
+	if opaque, ok := img.(interface{ Opaque() bool }); ok {
+		return !opaque.Opaque()
+	}
 	bounds := img.Bounds()
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			_, _, _, alpha := img.At(x, y).RGBA()
 			if alpha != 0xffff {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasAlphaLessThanFF(pix []byte, stride, width, height int) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+	rowBytes := width * 4
+	if stride == rowBytes {
+		total := height * rowBytes
+		if total > len(pix) {
+			total = len(pix)
+		}
+		for i := 3; i < total; i += 4 {
+			if pix[i] != 0xff {
+				return true
+			}
+		}
+		return false
+	}
+	for y := 0; y < height; y++ {
+		rowStart := y * stride
+		rowEnd := rowStart + rowBytes
+		if rowEnd > len(pix) {
+			rowEnd = len(pix)
+		}
+		for i := rowStart + 3; i < rowEnd; i += 4 {
+			if pix[i] != 0xff {
 				return true
 			}
 		}
@@ -173,20 +239,42 @@ func TranscodeContextImage(base64Data string, maxSide int) (string, string, bool
 	return encoded.Base64, mimeTypeForImageFormat(encoded.Format), true
 }
 
-// transcodeImage 按 base64 内容编码单张图片
+// transcodeImage 按 base64 内容或延迟媒体路径编码单张图片
 func transcodeImage(base64Data string, maxSide int) (RequestImage, bool) {
+	if base64Data == "" {
+		return RequestImage{}, false
+	}
+	key := transcodeInputCacheKey(base64Data, maxSide)
+	if cached, ok := loadTranscodedImage(key); ok {
+		return cached, true
+	}
+	var raw []byte
 	if strings.HasPrefix(base64Data, media.DeferredImagePrefix) {
-		raw, ok := media.ReadDeferredImage(base64Data)
+		var ok bool
+		raw, ok = media.ReadDeferredImage(base64Data)
 		if !ok {
 			return RequestImage{}, false
 		}
-		return encodeImageForContext(raw, maxSide)
+	} else {
+		var err error
+		raw, err = decodeBase64Image(base64Data)
+		if err != nil {
+			return RequestImage{}, false
+		}
 	}
-	raw, err := decodeBase64Image(base64Data)
-	if err != nil {
+	result, ok := encodeImageForContextDirect(raw, maxSide)
+	if !ok {
 		return RequestImage{}, false
 	}
-	return encodeImageForContext(raw, maxSide)
+	storeTranscodedImage(key, result)
+	return result, true
+}
+
+func lookupTranscodedImage(base64Data string, maxSide int) (RequestImage, bool) {
+	if base64Data == "" {
+		return RequestImage{}, false
+	}
+	return loadTranscodedImage(transcodeInputCacheKey(base64Data, maxSide))
 }
 
 func decodeBase64Image(raw string) ([]byte, error) {
@@ -208,37 +296,92 @@ func trimBase64Prefix(raw string) string {
 	return raw
 }
 
+var (
+	inlineImageHashSeed1 = maphash.MakeSeed()
+	inlineImageHashSeed2 = maphash.MakeSeed()
+)
+
+func transcodeInputCacheKey(base64Data string, maxSide int) string {
+	if strings.HasPrefix(base64Data, media.DeferredImagePrefix) {
+		return "d:" + base64Data + ":" + strconv.Itoa(maxSide)
+	}
+	trimmed := trimBase64Prefix(base64Data)
+	h1 := maphash.String(inlineImageHashSeed1, trimmed)
+	h2 := maphash.String(inlineImageHashSeed2, trimmed)
+	return "b:" + strconv.FormatUint(h1, 16) + ":" + strconv.FormatUint(h2, 16) + ":" + strconv.Itoa(len(trimmed)) + ":" + strconv.Itoa(maxSide)
+}
+
 func cacheKey(raw []byte, maxSide int) string {
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]) + ":" + strconv.Itoa(maxSide)
+	return "r:" + hex.EncodeToString(sum[:]) + ":" + strconv.Itoa(maxSide)
+}
+
+type transcodedCacheEntry struct {
+	key   string
+	value RequestImage
+	bytes int
 }
 
 type transcodedImageCache struct {
-	mu      sync.Mutex
-	order   []string
-	entries map[string]RequestImage
+	mu         sync.Mutex
+	order      *list.List
+	entries    map[string]*list.Element
+	totalBytes int
 }
 
-var contextImageCache = &transcodedImageCache{entries: map[string]RequestImage{}}
+var contextImageCache = &transcodedImageCache{
+	order:   list.New(),
+	entries: map[string]*list.Element{},
+}
+
+func transcodedImageBytes(value RequestImage) int {
+	return len(value.Base64) + len(value.Format)
+}
 
 func loadTranscodedImage(key string) (RequestImage, bool) {
 	contextImageCache.mu.Lock()
 	defer contextImageCache.mu.Unlock()
-	value, ok := contextImageCache.entries[key]
-	return value, ok
+	elem, ok := contextImageCache.entries[key]
+	if !ok {
+		return RequestImage{}, false
+	}
+	contextImageCache.order.MoveToFront(elem)
+	return elem.Value.(*transcodedCacheEntry).value, true
 }
 
 func storeTranscodedImage(key string, value RequestImage) {
+	size := transcodedImageBytes(value)
+	if size <= 0 || size > transcodedCacheMaxBytes {
+		return
+	}
 	contextImageCache.mu.Lock()
 	defer contextImageCache.mu.Unlock()
-	if _, exists := contextImageCache.entries[key]; !exists {
-		contextImageCache.order = append(contextImageCache.order, key)
+	if elem, exists := contextImageCache.entries[key]; exists {
+		entry := elem.Value.(*transcodedCacheEntry)
+		contextImageCache.totalBytes -= entry.bytes
+		entry.value = value
+		entry.bytes = size
+		contextImageCache.totalBytes += size
+		contextImageCache.order.MoveToFront(elem)
+	} else {
+		elem := contextImageCache.order.PushFront(&transcodedCacheEntry{
+			key:   key,
+			value: value,
+			bytes: size,
+		})
+		contextImageCache.entries[key] = elem
+		contextImageCache.totalBytes += size
 	}
-	contextImageCache.entries[key] = value
-	for len(contextImageCache.order) > transcodedCacheCap {
-		oldest := contextImageCache.order[0]
-		contextImageCache.order = contextImageCache.order[1:]
-		delete(contextImageCache.entries, oldest)
+	for len(contextImageCache.entries) > transcodedCacheCap ||
+		contextImageCache.totalBytes > transcodedCacheMaxBytes {
+		back := contextImageCache.order.Back()
+		if back == nil {
+			break
+		}
+		contextImageCache.order.Remove(back)
+		entry := back.Value.(*transcodedCacheEntry)
+		delete(contextImageCache.entries, entry.key)
+		contextImageCache.totalBytes -= entry.bytes
 	}
 }
 

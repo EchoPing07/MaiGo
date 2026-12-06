@@ -44,6 +44,27 @@ func ImageComponentPayload(component ImageComponent) (string, string, bool) {
 		mimeHint = strings.TrimSpace(strings.Split(metadata, ";")[0])
 		ref = ref[comma+1:]
 	}
+	if isStrictStdBase64(ref) {
+		prefixLen := len(ref)
+		if prefixLen > base64SniffPrefixChars {
+			prefixLen = base64SniffPrefixChars
+		}
+		var headSrc [base64SniffPrefixChars]byte
+		copy(headSrc[:prefixLen], ref[:prefixLen])
+		var headDst [base64SniffDecodedBytes]byte
+		n, err := base64.StdEncoding.Decode(headDst[:], headSrc[:prefixLen])
+		if err != nil || n == 0 {
+			return "", "", false
+		}
+		mime := strings.TrimSpace(http.DetectContentType(headDst[:n]))
+		if !strings.HasPrefix(mime, "image/") {
+			mime = normalizeImageMIME(mimeHint)
+		}
+		if !strings.HasPrefix(mime, "image/") {
+			return "", "", false
+		}
+		return ref, mime, true
+	}
 	raw, encoding := decodeImageBase64WithEncoding(ref)
 	if encoding == nil {
 		return "", "", false
@@ -55,14 +76,46 @@ func ImageComponentPayload(component ImageComponent) (string, string, bool) {
 	if !strings.HasPrefix(mime, "image/") {
 		return "", "", false
 	}
-	if encoding == base64.StdEncoding && !strings.ContainsAny(ref, "\r\n") {
-		// Verify trailing bits before reusing the original encoding.
-		var tail [3]byte
-		if _, err := base64.StdEncoding.Strict().Decode(tail[:], []byte(ref[len(ref)-4:])); err == nil {
-			return ref, mime, true
+	return base64.StdEncoding.EncodeToString(raw), mime, true
+}
+
+const (
+	// http.DetectContentType 最多读取前 512 字节，对应 684 个 base64 字符（解码后 513 字节）
+	base64SniffPrefixChars  = 684
+	base64SniffDecodedBytes = 513
+)
+
+var stdBase64BodyTable = func() [256]bool {
+	var table [256]bool
+	for c := 'A'; c <= 'Z'; c++ {
+		table[c] = true
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		table[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		table[c] = true
+	}
+	table['+'] = true
+	table['/'] = true
+	return table
+}()
+
+func isStrictStdBase64(value string) bool {
+	n := len(value)
+	if n < 4 || n%4 != 0 {
+		return false
+	}
+	for i := 0; i < n-4; i++ {
+		if !stdBase64BodyTable[value[i]] {
+			return false
 		}
 	}
-	return base64.StdEncoding.EncodeToString(raw), mime, true
+	var tailSrc [4]byte
+	copy(tailSrc[:], value[n-4:])
+	var tailDst [3]byte
+	decoded, err := base64.StdEncoding.Strict().Decode(tailDst[:], tailSrc[:])
+	return err == nil && decoded > 0
 }
 
 func decodeImageBase64(value string) ([]byte, bool) {
@@ -106,7 +159,11 @@ func referenceContextImages(directory string, images []ImageComponent) []ImageCo
 			ref = content
 		}
 		raw, ok := decodeImageBase64(ref)
-		if !ok || !strings.HasPrefix(http.DetectContentType(raw), "image/") {
+		if !ok {
+			continue
+		}
+		mime := http.DetectContentType(raw)
+		if !strings.HasPrefix(mime, "image/") {
 			continue
 		}
 		ref, ok = media.StoreDeferredImage(directory, raw)
@@ -117,7 +174,7 @@ func referenceContextImages(directory string, images []ImageComponent) []ImageCo
 			out = append([]ImageComponent(nil), images...)
 		}
 		image.MediaRef = ref
-		image.Format = http.DetectContentType(raw)
+		image.Format = mime
 		out[i] = image
 	}
 	if out == nil {

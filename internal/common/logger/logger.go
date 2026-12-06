@@ -15,11 +15,18 @@ import (
 type logBuffer struct {
 	mu      sync.RWMutex
 	lines   []string
+	head    int
+	count   int
 	written uint64
 	max     int
 }
 
-func newLogBuffer(max int) *logBuffer { return &logBuffer{max: max} }
+func newLogBuffer(max int) *logBuffer {
+	if max < 1 {
+		max = 1
+	}
+	return &logBuffer{lines: make([]string, max), max: max}
+}
 
 func (b *logBuffer) Write(p []byte) (int, error) {
 	line := strings.TrimSpace(string(p))
@@ -27,12 +34,15 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	b.mu.Lock()
-	b.lines = append(b.lines, line)
+	if b.count < b.max {
+		b.lines[(b.head+b.count)%b.max] = line
+		b.count++
+	} else {
+		b.lines[b.head] = line
+		b.head = (b.head + 1) % b.max
+	}
 	seq := b.written
 	b.written++
-	if len(b.lines) > b.max {
-		b.lines = b.lines[len(b.lines)-b.max:]
-	}
 	b.mu.Unlock()
 	publishRawLogLine(line, seq)
 	return len(p), nil
@@ -44,9 +54,18 @@ func (b *logBuffer) Sync() error { return nil }
 func (b *logBuffer) Snapshot() ([]string, uint64) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	result := make([]string, len(b.lines))
-	copy(result, b.lines)
-	return result, b.written - uint64(len(b.lines))
+	result := make([]string, b.count)
+	if b.count > 0 {
+		firstPart := b.max - b.head
+		if firstPart > b.count {
+			firstPart = b.count
+		}
+		copy(result, b.lines[b.head:b.head+firstPart])
+		if firstPart < b.count {
+			copy(result[firstPart:], b.lines[:b.count-firstPart])
+		}
+	}
+	return result, b.written - uint64(b.count)
 }
 
 var recentLogs = newLogBuffer(300)
@@ -112,26 +131,40 @@ func InitWithOptions(opts InitOptions) {
 		zapcore.NewCore(consoleEncoder, zapcore.AddSync(os.Stdout), consoleLevel),
 		zapcore.NewCore(bufferEncoder, recentLogs, consoleLevel),
 	}
+	var nextWriter *rotatingFileWriter
 	if opts.FileEnabled {
 		if writer, err := newRotatingFileWriter(opts.File); err == nil {
 			fileEncoder := zapcore.NewJSONEncoder(bufferConfig)
 			cores = append(cores, zapcore.NewCore(fileEncoder, zapcore.AddSync(writer), fileLevel))
-			activeFileWriter = writer
+			nextWriter = writer
 		}
 	}
 	zap.ReplaceGlobals(zap.New(zapcore.NewTee(cores...)))
+	activeFileWriterMu.Lock()
+	prevWriter := activeFileWriter
+	activeFileWriter = nextWriter
+	activeFileWriterMu.Unlock()
+	if prevWriter != nil {
+		_ = prevWriter.Sync()
+		_ = prevWriter.Close()
+	}
 }
 
 // activeFileWriter 当前文件写入器，供关停时刷新
-var activeFileWriter *rotatingFileWriter
+var (
+	activeFileWriterMu sync.Mutex
+	activeFileWriter   *rotatingFileWriter
+)
 
 // CloseFile 刷新并关闭文件日志
 func CloseFile() error {
-	if activeFileWriter == nil {
-		return nil
-	}
+	activeFileWriterMu.Lock()
 	writer := activeFileWriter
 	activeFileWriter = nil
+	activeFileWriterMu.Unlock()
+	if writer == nil {
+		return nil
+	}
 	_ = writer.Sync()
 	return writer.Close()
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -375,6 +376,8 @@ func sessionPlatform(session *Session, agent *Agent) string {
 	return agent.conversationPlatform(session.kind, session.targetID)
 }
 
+const maxImageMemoryQueries = 3
+
 func maisakaImageSources(messages []maisaka.ContextMessage, windowSize int) ([][]maisakamemory.ContextImageSource, []string) {
 	if windowSize <= 0 {
 		windowSize = defaultHeuristicWindowSize
@@ -383,13 +386,12 @@ func maisakaImageSources(messages []maisaka.ContextMessage, windowSize int) ([][
 	if start < 0 {
 		start = 0
 	}
-	sources := make([][]maisakamemory.ContextImageSource, 0, len(messages)-start)
-	ids := make([]string, 0, len(messages)-start)
-	for _, message := range messages[start:] {
+	for msgIdx := len(messages) - 1; msgIdx >= start; msgIdx-- {
+		message := messages[msgIdx]
 		if len(message.Images) == 0 {
 			continue
 		}
-		components := make([]maisakamemory.ContextImageSource, 0, len(message.Images))
+		components := make([]maisakamemory.ContextImageSource, 0, min(len(message.Images), maxImageMemoryQueries))
 		for index, image := range message.Images {
 			hash := imageMediaHash(image.MediaRef)
 			if hash == "" {
@@ -399,14 +401,34 @@ func maisakaImageSources(messages []maisaka.ContextMessage, windowSize int) ([][
 				BinaryHash:    hash,
 				ComponentPath: strconv.Itoa(index),
 			})
+			if len(components) >= maxImageMemoryQueries {
+				break
+			}
 		}
-		if len(components) == 0 {
-			continue
+		if len(components) > 0 {
+			return [][]maisakamemory.ContextImageSource{components}, []string{message.MessageID}
 		}
-		sources = append(sources, components)
-		ids = append(ids, message.MessageID)
 	}
-	return sources, ids
+	return nil, nil
+}
+
+// deferredMediaSHA256 从 deferred-media:<dir>/<64-hex-sha256> 直接提取文件名中的 SHA-256，避免读盘
+func deferredMediaSHA256(mediaRef string) (string, bool) {
+	if !strings.HasPrefix(mediaRef, maisaka.DeferredMediaMarkerPrefix) {
+		return "", false
+	}
+	path := strings.TrimPrefix(mediaRef, maisaka.DeferredMediaMarkerPrefix)
+	base := filepath.Base(path)
+	if len(base) != 64 {
+		return "", false
+	}
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return "", false
+		}
+	}
+	return strings.ToLower(base), true
 }
 
 // imageMediaHash 对 base64、文件或引用计算内容哈希
@@ -415,7 +437,19 @@ func imageMediaHash(mediaRef string) string {
 	if raw == "" {
 		return ""
 	}
-	raw = strings.TrimPrefix(raw, maisaka.DeferredMediaMarkerPrefix)
+	if strings.HasPrefix(raw, maisaka.DeferredMediaMarkerPrefix) {
+		if hash, ok := deferredMediaSHA256(raw); ok {
+			return hash
+		}
+		path := strings.TrimPrefix(raw, maisaka.DeferredMediaMarkerPrefix)
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			return imageSHA256(data)
+		}
+		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+			return imageSHA256([]byte(path))
+		}
+		return ""
+	}
 	if strings.HasPrefix(raw, "base64://") {
 		raw = strings.TrimPrefix(raw, "base64://")
 	}

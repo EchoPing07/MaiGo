@@ -3,14 +3,17 @@ package replyer
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
-	retroRecentImageCount    = 3
-	retroRecentImageMaxSide  = 640
-	retroHistoryImageMaxSide = 128
-	retroImageMarkerPrefix   = "\x00retro-image:"
-	retroImageMarkerSuffix   = "\x00"
+	retroRecentImageCount       = 3
+	retroRecentImageMaxSide     = 640
+	retroHistoryImageMaxSide    = 128
+	retroImageMarkerPrefix      = "\x00retro-image:"
+	retroImageMarkerSuffix      = "\x00"
+	retroVisualTranscodeWorkers = 4
 )
 
 // retroVisualCandidate 一条历史消息里的图片/表情包出现位置
@@ -25,6 +28,11 @@ type retroVisualImage struct {
 	marker       string
 	image        RequestImage
 	messageIndex int
+}
+
+type retroTranscodeResult struct {
+	image RequestImage
+	ok    bool
 }
 
 // buildRetroVisualRequest 对齐 _prepare_retro_visual_history：
@@ -45,6 +53,9 @@ func (b *PromptBuilder) buildRetroVisualRequest(history []ChatMessage, maxImages
 		recentStart = 0
 	}
 	qualityMaxSide := imageMaxSideForQuality(quality)
+	maxSides := make([]int, len(retained))
+	results := make([]retroTranscodeResult, len(retained))
+	misses := make([]int, 0)
 	for index, candidate := range retained {
 		maxSide := retroHistoryImageMaxSide
 		if index >= recentStart {
@@ -53,8 +64,40 @@ func (b *PromptBuilder) buildRetroVisualRequest(history []ChatMessage, maxImages
 		if !candidate.emoji && qualityMaxSide < maxSide {
 			maxSide = qualityMaxSide
 		}
-		encoded, ok := transcodeImage(candidate.image.Base64, maxSide)
-		if !ok {
+		maxSides[index] = maxSide
+		if cached, ok := lookupTranscodedImage(candidate.image.Base64, maxSide); ok {
+			results[index] = retroTranscodeResult{image: cached, ok: true}
+			continue
+		}
+		misses = append(misses, index)
+	}
+	if len(misses) == 1 {
+		idx := misses[0]
+		encoded, ok := transcodeImage(retained[idx].image.Base64, maxSides[idx])
+		results[idx] = retroTranscodeResult{image: encoded, ok: ok}
+	} else if len(misses) > 1 {
+		workers := min(len(misses), retroVisualTranscodeWorkers)
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(next.Add(1) - 1)
+					if pos >= len(misses) {
+						return
+					}
+					idx := misses[pos]
+					encoded, ok := transcodeImage(retained[idx].image.Base64, maxSides[idx])
+					results[idx] = retroTranscodeResult{image: encoded, ok: ok}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for index, candidate := range retained {
+		if !results[index].ok {
 			continue
 		}
 		marker := retroImageMarker(candidate.messageIndex, candidate.partIndex)
@@ -62,7 +105,7 @@ func (b *PromptBuilder) buildRetroVisualRequest(history []ChatMessage, maxImages
 			sent[candidate.messageIndex] = make(map[int]bool)
 		}
 		sent[candidate.messageIndex][candidate.partIndex] = true
-		retroImages = append(retroImages, retroVisualImage{marker: marker, image: encoded, messageIndex: candidate.messageIndex})
+		retroImages = append(retroImages, retroVisualImage{marker: marker, image: results[index].image, messageIndex: candidate.messageIndex})
 	}
 	return b.buildRetroDialogueWithVisual(history, sent), retroImages, sent
 }

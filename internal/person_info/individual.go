@@ -386,11 +386,33 @@ func (r *Registry) ListIndividualDirectory(ctx context.Context, filter Individua
 			Offset((page - 1) * size).Limit(size).Find(&people).Error; err != nil {
 			return nil, err
 		}
-		for _, person := range people {
-			var count int64
-			if err := db.WithContext(ctx).Model(&PersonInfo{}).Where("individual_id = ?", person.IndividualID).Count(&count).Error; err != nil {
+		memberCounts := make(map[string]int, len(people))
+		if len(people) > 0 {
+			individualIDs := make([]string, 0, len(people))
+			seenIDs := make(map[string]struct{}, len(people))
+			for _, person := range people {
+				if _, ok := seenIDs[person.IndividualID]; ok {
+					continue
+				}
+				seenIDs[person.IndividualID] = struct{}{}
+				individualIDs = append(individualIDs, person.IndividualID)
+			}
+			var countRows []struct {
+				IndividualID string `gorm:"column:individual_id"`
+				MemberCount  int    `gorm:"column:member_count"`
+			}
+			if err := db.WithContext(ctx).Model(&PersonInfo{}).
+				Select("individual_id, COUNT(*) AS member_count").
+				Where("individual_id IN ?", individualIDs).
+				Group("individual_id").
+				Scan(&countRows).Error; err != nil {
 				return nil, err
 			}
+			for _, row := range countRows {
+				memberCounts[row.IndividualID] = row.MemberCount
+			}
+		}
+		for _, person := range people {
 			sources, err := decodeIndividualSources(person.Individual.ProfileSourcesJSON)
 			if err != nil {
 				return nil, err
@@ -398,7 +420,7 @@ func (r *Registry) ListIndividualDirectory(ctx context.Context, filter Individua
 			result.Data = append(result.Data, IndividualDirectoryEntry{
 				IndividualID: person.IndividualID, DisplayName: person.Individual.DisplayName,
 				IsKnown: person.Individual.IsKnown, ProfileSources: sources,
-				MemberCount: int(count), Members: []PersonInfo{person},
+				MemberCount: memberCounts[person.IndividualID], Members: []PersonInfo{person},
 			})
 		}
 		return result, nil

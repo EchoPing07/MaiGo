@@ -92,7 +92,7 @@ func newChatCompletionsClient(cfg ModelConfig) (*chatCompletionsClient, error) {
 		auth.Headers["OpenAI-Project"] = value
 	}
 
-	httpClient := newLLMHTTPClient(0)
+	httpClient := newLLMHTTPClientForKey(llmHTTPClientIsolationKey(cfg.ProviderName, cfg.ClientType, baseURL), 0)
 	httpClient.Transport = newProviderTransport(httpClient.Transport, auth)
 
 	return &chatCompletionsClient{

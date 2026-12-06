@@ -84,7 +84,7 @@ func newOpenAIResponsesClient(cfg ModelConfig) (model.AgenticModel, error) {
 	}
 
 	// 重试统一由调度层按 api_providers.max_retry 控制，关闭 SDK 内部重试（对齐 MaiBot max_retries=0）
-	httpClient := newLLMHTTPClient(0)
+	httpClient := newLLMHTTPClientForKey(llmHTTPClientIsolationKey(cfg.ProviderName, cfg.ClientType, baseURL), 0)
 	httpClient.Transport = newProviderTransport(httpClient.Transport, auth)
 	noRetry := 0
 	// 对齐 MaiBot Responses 请求固定 store=false

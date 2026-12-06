@@ -1,6 +1,8 @@
 package logger
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,8 +14,12 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-// defaultLogPattern 日志文件主名，对齐 Python LOG_DIR 下的 *.log*
-const defaultLogPattern = "maibot"
+const (
+	// defaultLogPattern 日志文件主名，对齐 Python LOG_DIR 下的 *.log*
+	defaultLogPattern         = "maibot"
+	rotatingFileBufferSize    = 16 * 1024
+	rotatingFileFlushInterval = time.Second
+)
 
 // FileOptions 文件日志配置，对齐 Python src/common/logger.py:57-73 的 RotatingFileHandler 参数
 type FileOptions struct {
@@ -56,11 +62,14 @@ func (o FileOptions) normalized() FileOptions {
 
 // rotatingFileWriter 按大小轮转的日志写入器，对齐 TimestampedFileHandler 的轮转份数语义
 type rotatingFileWriter struct {
-	mu      sync.Mutex
-	opts    FileOptions
-	file    *os.File
-	size    int64
-	pattern string
+	mu         sync.Mutex
+	opts       FileOptions
+	file       *os.File
+	buf        *bufio.Writer
+	flushTimer *time.Timer
+	flushGen   uint64
+	size       int64
+	pattern    string
 }
 
 // newRotatingFileWriter 打开或创建当前日志文件
@@ -93,8 +102,54 @@ func (w *rotatingFileWriter) openCurrent() error {
 		return fmt.Errorf("读取日志文件状态失败: %w", statErr)
 	}
 	w.file = file
+	if w.buf == nil {
+		w.buf = bufio.NewWriterSize(file, rotatingFileBufferSize)
+	} else {
+		w.buf.Reset(file)
+	}
 	w.size = info.Size()
 	return nil
+}
+
+func (w *rotatingFileWriter) flushLocked() error {
+	w.flushGen++
+	if w.flushTimer != nil {
+		w.flushTimer.Stop()
+		w.flushTimer = nil
+	}
+	if w.buf != nil && w.buf.Buffered() > 0 {
+		return w.buf.Flush()
+	}
+	return nil
+}
+
+func (w *rotatingFileWriter) scheduleFlushLocked() {
+	if w.flushTimer != nil || w.buf == nil || w.buf.Buffered() == 0 {
+		return
+	}
+	gen := w.flushGen
+	w.flushTimer = time.AfterFunc(rotatingFileFlushInterval, func() {
+		w.flushScheduled(gen)
+	})
+}
+
+func (w *rotatingFileWriter) flushScheduled(gen uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.flushGen != gen {
+		return
+	}
+	w.flushTimer = nil
+	if w.file != nil && w.buf != nil && w.buf.Buffered() > 0 {
+		_ = w.buf.Flush()
+	}
+}
+
+func shouldFlushImmediately(p []byte) bool {
+	return bytes.Contains(p, []byte(`"level":"error"`)) ||
+		bytes.Contains(p, []byte(`"level":"dpanic"`)) ||
+		bytes.Contains(p, []byte(`"level":"panic"`)) ||
+		bytes.Contains(p, []byte(`"level":"fatal"`))
 }
 
 // Write 写入日志，超过上限时先轮转
@@ -111,13 +166,26 @@ func (w *rotatingFileWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	written, err := w.file.Write(p)
+	written, err := w.buf.Write(p)
 	w.size += int64(written)
-	return written, err
+	if err != nil {
+		return written, err
+	}
+	if shouldFlushImmediately(p) {
+		if flushErr := w.flushLocked(); flushErr != nil {
+			return written, flushErr
+		}
+		return written, nil
+	}
+	if w.buf.Buffered() > 0 {
+		w.scheduleFlushLocked()
+	}
+	return written, nil
 }
 
 // rotateLocked 关闭当前文件并按序号重命名，超出保留份数的旧文件删除
 func (w *rotatingFileWriter) rotateLocked() error {
+	_ = w.flushLocked()
 	if w.file != nil {
 		_ = w.file.Close()
 		w.file = nil
@@ -155,6 +223,9 @@ func (w *rotatingFileWriter) Sync() error {
 	if w.file == nil {
 		return nil
 	}
+	if err := w.flushLocked(); err != nil {
+		return err
+	}
 	return w.file.Sync()
 }
 
@@ -163,11 +234,16 @@ func (w *rotatingFileWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.file == nil {
+		_ = w.flushLocked()
 		return nil
 	}
-	err := w.file.Close()
+	flushErr := w.flushLocked()
+	closeErr := w.file.Close()
 	w.file = nil
-	return err
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }
 
 // CleanupOldLogs 删除超过保留天数的日志文件，对齐 Python cleanup_old_logs

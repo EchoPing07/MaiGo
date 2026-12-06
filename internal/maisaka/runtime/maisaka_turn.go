@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,17 +47,75 @@ type maisakaPromptSource struct {
 	Dir string
 }
 
+const maxSharedPromptManagers = 16
+
+var (
+	sharedPromptManagersMu      sync.RWMutex
+	sharedPromptManagers        = make(map[string]*prompt.Manager, 4)
+	sharedPromptInvalidatorOnce sync.Once
+)
+
+func sharedMaisakaPromptManager(dir string) (*prompt.Manager, error) {
+	customRoot := ""
+	if trimmed := strings.TrimSpace(dir); trimmed != "" {
+		customRoot = filepath.Clean(prompt.CustomPromptsRoot(trimmed))
+	}
+
+	sharedPromptManagersMu.RLock()
+	if cached, ok := sharedPromptManagers[customRoot]; ok {
+		sharedPromptManagersMu.RUnlock()
+		return cached, nil
+	}
+	sharedPromptManagersMu.RUnlock()
+
+	manager, err := prompt.NewManager()
+	if err != nil {
+		return nil, err
+	}
+	if customRoot != "" {
+		if loadErr := manager.LoadFromDir(customRoot); loadErr != nil {
+			zap.L().Warn("加载实例 Maisaka 提示词失败", zap.Error(loadErr))
+		}
+	}
+
+	sharedPromptInvalidatorOnce.Do(func() {
+		prompt.RegisterCacheInvalidator(reloadSharedMaisakaPromptManagers)
+	})
+
+	sharedPromptManagersMu.Lock()
+	defer sharedPromptManagersMu.Unlock()
+	if cached, ok := sharedPromptManagers[customRoot]; ok {
+		return cached, nil
+	}
+	if len(sharedPromptManagers) >= maxSharedPromptManagers {
+		sharedPromptManagers = make(map[string]*prompt.Manager, 4)
+	}
+	sharedPromptManagers[customRoot] = manager
+	return manager, nil
+}
+
+func reloadSharedMaisakaPromptManagers() {
+	sharedPromptManagersMu.RLock()
+	entries := make(map[string]*prompt.Manager, len(sharedPromptManagers))
+	for root, mgr := range sharedPromptManagers {
+		if root != "" && mgr != nil {
+			entries[root] = mgr
+		}
+	}
+	sharedPromptManagersMu.RUnlock()
+	for root, mgr := range entries {
+		if err := mgr.LoadFromDir(root); err != nil {
+			zap.L().Warn("刷新共享 Maisaka 提示词失败", zap.String("custom_prompts_dir", root), zap.Error(err))
+		}
+	}
+}
+
 func (s *maisakaPromptSource) initialize() error {
 	s.once.Do(func() {
-		manager, err := prompt.NewManager()
+		manager, err := sharedMaisakaPromptManager(s.Dir)
 		if err != nil {
 			s.err = err
 			return
-		}
-		if dir := strings.TrimSpace(s.Dir); dir != "" {
-			if loadErr := manager.LoadFromDir(prompt.CustomPromptsRoot(dir)); loadErr != nil {
-				zap.L().Warn("加载实例 Maisaka 提示词失败", zap.Error(loadErr))
-			}
 		}
 		s.manager = manager
 	})

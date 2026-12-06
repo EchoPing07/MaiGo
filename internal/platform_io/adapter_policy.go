@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +66,11 @@ func (r AdapterPolicyResult) ToMap() map[string]any {
 // AdapterPolicyManager 读取并执行主程序统一适配器黑白名单策略
 type AdapterPolicyManager struct {
 	policyPath string
+
+	cacheMu   sync.RWMutex
+	cacheInit bool
+	cacheFile policyFileStamp
+	cacheSnap *compiledPolicySnapshot
 }
 
 // NewAdapterPolicyManager 创建策略管理器；policyPath 为空时使用实例默认路径
@@ -162,13 +166,33 @@ func (m *AdapterPolicyManager) Evaluate(identity AdapterIdentity, chatType strin
 		}, nil
 	}
 
-	policyData, err := m.loadPolicyData()
+	snap, err := m.loadCompiledSnapshot()
 	if err != nil {
 		return AdapterPolicyResult{}, err
 	}
-	for _, candidate := range m.resolvedPolicies(policyData, identity, normalizedChatType) {
-		policyResult, matched := evaluatePolicy(candidate.policy, candidate.source, normalizedChatType, normalizedTargetID)
-		if matched {
+	for i := range snap.adapters {
+		entry := &snap.adapters[i]
+		if !entry.matches(identity) {
+			continue
+		}
+		if entry.disabled {
+			return AdapterPolicyResult{
+				Allowed:    false,
+				Configured: true,
+				ChatType:   normalizedChatType,
+				TargetID:   normalizedTargetID,
+				Source:     "adapter",
+				Reason:     reasonAdapterDisabled,
+			}, nil
+		}
+		if cp := entry.byChatType[normalizedChatType]; cp != nil {
+			if policyResult, matched := evaluateCompiledPolicy(cp, "adapter", normalizedChatType, normalizedTargetID); matched {
+				return policyResult, nil
+			}
+		}
+	}
+	if cp := snap.defaults[normalizedChatType]; cp != nil {
+		if policyResult, matched := evaluateCompiledPolicy(cp, "defaults", normalizedChatType, normalizedTargetID); matched {
 			return policyResult, nil
 		}
 	}
@@ -185,94 +209,203 @@ func (m *AdapterPolicyManager) Evaluate(identity AdapterIdentity, chatType strin
 
 // GetDefaultActions 返回群聊和私聊当前生效的全局默认动作
 func (m *AdapterPolicyManager) GetDefaultActions() (map[ChatType]string, error) {
-	policyData, err := m.loadPolicyData()
+	snap, err := m.loadCompiledSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	defaults, _ := policyData[policyDefaultsKey].(map[string]any)
 	actions := make(map[ChatType]string, len(supportedChatTypes))
 	for _, chatType := range supportedChatTypes {
 		action := implicitDefaultAction
-		if defaults != nil {
-			if typedPolicy := resolveTypedPolicy(defaults, chatType); typedPolicy != nil {
-				configuredAction := strings.ToLower(policyStringValue(typedPolicy[policyDefaultActionKey]))
-				if isSupportedDefaultAction(configuredAction) {
-					action = configuredAction
-				}
-			}
+		if cp := snap.defaults[chatType]; cp != nil && cp.defaultAction != "" {
+			action = cp.defaultAction
 		}
 		actions[chatType] = action
 	}
 	return actions, nil
 }
 
-// policyCandidate 一条待求值的策略及其来源
-type policyCandidate struct {
-	policy map[string]any
-	source string
+type policyFileStamp struct {
+	exists  bool
+	modTime int64
+	size    int64
 }
 
-// resolvedPolicies 按适配器实例到默认模板的顺序解析候选策略
-func (m *AdapterPolicyManager) resolvedPolicies(policyData map[string]any, identity AdapterIdentity, chatType ChatType) []policyCandidate {
-	candidates := adapterPolicyCandidates(policyData, identity, chatType)
-	defaults, _ := policyData[policyDefaultsKey].(map[string]any)
-	if defaults != nil {
-		if defaultPolicy := resolveTypedPolicy(defaults, chatType); defaultPolicy != nil {
-			candidates = append(candidates, policyCandidate{policy: defaultPolicy, source: "defaults"})
-		}
-	}
-	return candidates
+type compiledChatPolicy struct {
+	disabled      bool
+	denySet       map[string]struct{}
+	denyWildcard  bool
+	allowSet      map[string]struct{}
+	allowWildcard bool
+	hasListOrIDs  bool
+	defaultAction string
+	listType      string
+	idsSet        map[string]struct{}
+	idsWildcard   bool
 }
 
-// adapterPolicyCandidates 按 specificity 从高到低取命中的适配器条目
-func adapterPolicyCandidates(policyData map[string]any, identity AdapterIdentity, chatType ChatType) []policyCandidate {
-	adapters, ok := policyData[policyAdaptersKey].([]any)
-	if !ok {
-		return nil
-	}
-
-	type scoredPolicy struct {
-		specificity int
-		policy      map[string]any
-	}
-	matched := make([]scoredPolicy, 0, len(adapters))
-	for _, rawItem := range adapters {
-		item, ok := rawItem.(map[string]any)
-		if !ok {
-			continue
-		}
-		if !adapterPolicyMatches(item, identity) {
-			continue
-		}
-		if policyBoolValue(item[policyDisabledKey]) {
-			matched = append(matched, scoredPolicy{
-				specificity: adapterPolicySpecificity(item),
-				policy:      map[string]any{policyDisabledKey: true},
-			})
-			continue
-		}
-		if typedPolicy := resolveTypedPolicy(item, chatType); typedPolicy != nil {
-			matched = append(matched, scoredPolicy{
-				specificity: adapterPolicySpecificity(item),
-				policy:      typedPolicy,
-			})
-		}
-	}
-	// 同等 specificity 保持策略文件中的原始顺序
-	sort.SliceStable(matched, func(i, j int) bool {
-		return matched[i].specificity > matched[j].specificity
-	})
-
-	candidates := make([]policyCandidate, 0, len(matched))
-	for _, item := range matched {
-		candidates = append(candidates, policyCandidate{policy: item.policy, source: "adapter"})
-	}
-	return candidates
+type compiledAdapterPolicy struct {
+	adapterID   string
+	pluginID    string
+	gatewayName string
+	platform    string
+	accountID   string
+	scope       string
+	specificity int
+	disabled    bool
+	byChatType  map[ChatType]*compiledChatPolicy
 }
 
-// evaluatePolicy 求值单条策略；返回 false 表示该条策略对本聊天类型不生效
-func evaluatePolicy(policy map[string]any, source string, chatType ChatType, targetID string) (AdapterPolicyResult, bool) {
-	if policyBoolValue(policy[policyDisabledKey]) {
+func (p *compiledAdapterPolicy) matches(identity AdapterIdentity) bool {
+	if p.adapterID != "" && p.adapterID != identity.AdapterID {
+		return false
+	}
+	if p.pluginID != "" && p.pluginID != identity.PluginID {
+		return false
+	}
+	if p.gatewayName != "" && p.gatewayName != identity.GatewayName {
+		return false
+	}
+	if p.platform != "" && p.platform != identity.Platform {
+		return false
+	}
+	if p.accountID != "" && p.accountID != identity.AccountID {
+		return false
+	}
+	if p.scope != "" && p.scope != identity.Scope {
+		return false
+	}
+	return p.specificity > 0
+}
+
+type compiledPolicySnapshot struct {
+	raw      map[string]any
+	defaults map[ChatType]*compiledChatPolicy
+	adapters []compiledAdapterPolicy
+}
+
+func compilePolicySnapshot(policyData map[string]any) *compiledPolicySnapshot {
+	snap := &compiledPolicySnapshot{raw: policyData}
+	if rawDefaults, ok := policyData[policyDefaultsKey].(map[string]any); ok && rawDefaults != nil {
+		snap.defaults = make(map[ChatType]*compiledChatPolicy, len(supportedChatTypes))
+		for _, chatType := range supportedChatTypes {
+			if chatPolicy, ok := rawDefaults[string(chatType)].(map[string]any); ok {
+				snap.defaults[chatType] = compileChatPolicy(chatPolicy)
+			}
+		}
+	}
+	if rawAdapters, ok := policyData[policyAdaptersKey].([]any); ok && len(rawAdapters) > 0 {
+		adapters := make([]compiledAdapterPolicy, 0, len(rawAdapters))
+		for _, rawItem := range rawAdapters {
+			item, ok := rawItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			entry := compileAdapterPolicy(item)
+			if entry.specificity == 0 {
+				continue
+			}
+			adapters = append(adapters, entry)
+		}
+		// 同等 specificity 保持策略文件中的原始顺序
+		sort.SliceStable(adapters, func(i, j int) bool {
+			return adapters[i].specificity > adapters[j].specificity
+		})
+		snap.adapters = adapters
+	}
+	return snap
+}
+
+func compileAdapterPolicy(item map[string]any) compiledAdapterPolicy {
+	entry := compiledAdapterPolicy{
+		adapterID:   strings.TrimSpace(policyStringValue(item[policyAdapterIDKey])),
+		pluginID:    strings.TrimSpace(policyStringValue(item[policyPluginIDKey])),
+		gatewayName: strings.TrimSpace(policyStringValue(item[policyGatewayNameKey])),
+		platform:    strings.TrimSpace(policyStringValue(item[policyPlatformKey])),
+		accountID:   strings.TrimSpace(policyStringValue(item[policyAccountIDKey])),
+		scope:       strings.TrimSpace(policyStringValue(item[policyScopeKey])),
+		disabled:    policyBoolValue(item[policyDisabledKey]),
+	}
+	for _, value := range [6]string{entry.adapterID, entry.pluginID, entry.gatewayName, entry.platform, entry.accountID, entry.scope} {
+		if value != "" {
+			entry.specificity++
+		}
+	}
+	if entry.specificity == 0 || entry.disabled {
+		return entry
+	}
+	var byChatType map[ChatType]*compiledChatPolicy
+	for _, chatType := range supportedChatTypes {
+		if chatPolicy, ok := item[string(chatType)].(map[string]any); ok {
+			if byChatType == nil {
+				byChatType = make(map[ChatType]*compiledChatPolicy, len(supportedChatTypes))
+			}
+			byChatType[chatType] = compileChatPolicy(chatPolicy)
+		}
+	}
+	entry.byChatType = byChatType
+	return entry
+}
+
+func compileChatPolicy(policy map[string]any) *compiledChatPolicy {
+	cp := &compiledChatPolicy{
+		disabled: policyBoolValue(policy[policyDisabledKey]),
+	}
+	action := strings.ToLower(policyStringValue(policy[policyDefaultActionKey]))
+	if isSupportedDefaultAction(action) {
+		cp.defaultAction = action
+	}
+	if cp.disabled {
+		return cp
+	}
+	disabledList := normalizeIDList(policy[policyDisabledIDsKey])
+	var disabledSet map[string]struct{}
+	if len(disabledList) > 0 {
+		disabledSet = make(map[string]struct{}, len(disabledList))
+		for _, id := range disabledList {
+			disabledSet[id] = struct{}{}
+		}
+	}
+	cp.denySet, cp.denyWildcard = buildPolicyIDSet(policy[policyDenyIDsKey], disabledSet)
+	cp.allowSet, cp.allowWildcard = buildPolicyIDSet(policy[policyAllowIDsKey], disabledSet)
+
+	cp.hasListOrIDs = hasPolicyKey(policy, policyListTypeKey) || hasPolicyKey(policy, policyIDsKey)
+	if !cp.hasListOrIDs {
+		return cp
+	}
+	listType := strings.ToLower(policyStringValue(policy[policyListTypeKey]))
+	if listType != listTypeWhitelist && listType != listTypeBlacklist {
+		listType = listTypeWhitelist
+	}
+	cp.listType = listType
+	cp.idsSet, cp.idsWildcard = buildPolicyIDSet(policy[policyIDsKey], nil)
+	return cp
+}
+
+func buildPolicyIDSet(value any, excluded map[string]struct{}) (map[string]struct{}, bool) {
+	ids := normalizeIDList(value)
+	if len(ids) == 0 {
+		return nil, false
+	}
+	set := make(map[string]struct{}, len(ids))
+	wildcard := false
+	for _, id := range ids {
+		if _, skip := excluded[id]; skip {
+			continue
+		}
+		if id == "*" {
+			wildcard = true
+		}
+		set[id] = struct{}{}
+	}
+	if len(set) == 0 {
+		return nil, false
+	}
+	return set, wildcard
+}
+
+// evaluateCompiledPolicy 求值编译后的单条策略；返回 false 表示该条策略对本聊天类型不生效
+func evaluateCompiledPolicy(cp *compiledChatPolicy, source string, chatType ChatType, targetID string) (AdapterPolicyResult, bool) {
+	if cp.disabled {
 		return AdapterPolicyResult{
 			Allowed:    false,
 			Configured: true,
@@ -283,11 +416,7 @@ func evaluatePolicy(policy map[string]any, source string, chatType ChatType, tar
 		}, true
 	}
 
-	// 停用条目仍保存在名单中，但不参与运行时匹配（包括通配符）
-	disabledIDs := normalizeIDList(policy[policyDisabledIDsKey])
-	denyIDs := excludeStrings(normalizeIDList(policy[policyDenyIDsKey]), disabledIDs)
-	allowIDs := excludeStrings(normalizeIDList(policy[policyAllowIDsKey]), disabledIDs)
-	if wildcard := slices.Contains(denyIDs, "*"); slices.Contains(denyIDs, targetID) || wildcard {
+	if cp.denyWildcard {
 		return AdapterPolicyResult{
 			Allowed:    false,
 			Configured: true,
@@ -296,10 +425,23 @@ func evaluatePolicy(policy map[string]any, source string, chatType ChatType, tar
 			ListType:   listTypeOverride,
 			Source:     source,
 			Reason:     reasonMatchedDenyOverride,
-			MatchedIDs: matchedIDs(denyIDs, targetID),
+			MatchedIDs: []string{"*"},
 		}, true
 	}
-	if wildcard := slices.Contains(allowIDs, "*"); slices.Contains(allowIDs, targetID) || wildcard {
+	if _, ok := cp.denySet[targetID]; ok {
+		return AdapterPolicyResult{
+			Allowed:    false,
+			Configured: true,
+			ChatType:   chatType,
+			TargetID:   targetID,
+			ListType:   listTypeOverride,
+			Source:     source,
+			Reason:     reasonMatchedDenyOverride,
+			MatchedIDs: []string{targetID},
+		}, true
+	}
+
+	if cp.allowWildcard {
 		return AdapterPolicyResult{
 			Allowed:    true,
 			Configured: true,
@@ -308,41 +450,52 @@ func evaluatePolicy(policy map[string]any, source string, chatType ChatType, tar
 			ListType:   listTypeOverride,
 			Source:     source,
 			Reason:     reasonMatchedAllowOverride,
-			MatchedIDs: matchedIDs(allowIDs, targetID),
+			MatchedIDs: []string{"*"},
+		}, true
+	}
+	if _, ok := cp.allowSet[targetID]; ok {
+		return AdapterPolicyResult{
+			Allowed:    true,
+			Configured: true,
+			ChatType:   chatType,
+			TargetID:   targetID,
+			ListType:   listTypeOverride,
+			Source:     source,
+			Reason:     reasonMatchedAllowOverride,
+			MatchedIDs: []string{targetID},
 		}, true
 	}
 
-	if !hasPolicyKey(policy, policyListTypeKey) && !hasPolicyKey(policy, policyIDsKey) {
-		defaultAction := strings.ToLower(policyStringValue(policy[policyDefaultActionKey]))
-		if !isSupportedDefaultAction(defaultAction) {
+	if !cp.hasListOrIDs {
+		if cp.defaultAction == "" {
 			return AdapterPolicyResult{}, false
 		}
 		return AdapterPolicyResult{
-			Allowed:    defaultAction == defaultActionAllow,
+			Allowed:    cp.defaultAction == defaultActionAllow,
 			Configured: true,
 			ChatType:   chatType,
 			TargetID:   targetID,
 			ListType:   listTypeDefault,
 			Source:     source,
-			Reason:     "default_" + defaultAction,
+			Reason:     "default_" + cp.defaultAction,
 		}, true
 	}
 
-	listType := strings.ToLower(policyStringValue(policy[policyListTypeKey]))
-	if listType == "" {
-		listType = listTypeWhitelist
+	var matched []string
+	targetMatched := false
+	if cp.idsWildcard {
+		targetMatched = true
+		matched = []string{"*"}
+	} else if _, ok := cp.idsSet[targetID]; ok {
+		targetMatched = true
+		matched = []string{targetID}
+	} else {
+		matched = []string{}
 	}
-	if listType != listTypeWhitelist && listType != listTypeBlacklist {
-		listType = listTypeWhitelist
-	}
-
-	ids := normalizeIDList(policy[policyIDsKey])
-	wildcardMatched := slices.Contains(ids, "*")
-	targetMatched := wildcardMatched || slices.Contains(ids, targetID)
 
 	var allowed bool
 	var reason string
-	if listType == listTypeWhitelist {
+	if cp.listType == listTypeWhitelist {
 		allowed = targetMatched
 		reason = reasonNotInWhitelist
 		if allowed {
@@ -361,22 +514,11 @@ func evaluatePolicy(policy map[string]any, source string, chatType ChatType, tar
 		Configured: true,
 		ChatType:   chatType,
 		TargetID:   targetID,
-		ListType:   listType,
+		ListType:   cp.listType,
 		Source:     source,
 		Reason:     reason,
-		MatchedIDs: matchedIDs(ids, targetID),
+		MatchedIDs: matched,
 	}, true
-}
-
-// matchedIDs 返回命中的名单项，通配符优先
-func matchedIDs(ids []string, targetID string) []string {
-	if slices.Contains(ids, "*") {
-		return []string{"*"}
-	}
-	if slices.Contains(ids, targetID) {
-		return []string{targetID}
-	}
-	return []string{}
 }
 
 // adapterPolicyMatches 判断策略条目是否可能命中指定身份

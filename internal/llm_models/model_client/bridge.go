@@ -175,6 +175,7 @@ var (
 	normalizeOpenAIBaseURL          = contract.NormalizeOpenAIBaseURL
 	newProviderTransport            = contract.NewProviderTransport
 	newLLMHTTPClient                = contract.NewLLMHTTPClient
+	newLLMHTTPClientForKey          = contract.NewLLMHTTPClientForKey
 	applyReplayHeaders              = contract.ApplyReplayHeaders
 	buildAuthHeaderValue            = contract.BuildAuthHeaderValue
 	providerRequestID               = contract.ProviderRequestID
@@ -219,6 +220,14 @@ var (
 
 func newRequestSnapshotSpec(ctx context.Context, cfg ModelConfig, operation, requestKind string, input []*schema.AgenticMessage, options *model.Options, providerRequest, internalRequest map[string]any) RequestSnapshotSpec {
 	return contract.NewRequestSnapshotSpec(ctx, cfg, operation, requestKind, input, options, providerRequest, internalRequest)
+}
+
+func llmHTTPClientIsolationKey(providerName, clientType, baseURL string) string {
+	provider := trimTask(providerName)
+	if provider == "" {
+		provider = normalizeClientType(clientType)
+	}
+	return provider + "\x00" + trimTask(baseURL)
 }
 
 var (

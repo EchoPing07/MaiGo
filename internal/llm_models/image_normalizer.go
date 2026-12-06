@@ -10,15 +10,21 @@ package llm
 // Responses 客户端把请求交给 eino，只能用消息级入口在投影前改写图片，见 normalizeAgenticMessageImages。
 
 import (
+	"bufio"
 	"bytes"
+	"container/list"
+	"crypto/sha256"
 	"encoding/base64"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/disintegration/imaging"
@@ -31,13 +37,125 @@ import (
 )
 
 const (
-	modelImageMaxSide       = contract.DefaultModelImageMaxSide
-	modelImageMinSide       = contract.DefaultModelImageMinSide
-	modelImageSplitRatio    = 3
-	modelImageOverlap       = 24
-	modelImageMaxSegments   = 16
-	modelImageOmittedNotice = "[图片因模型数量限制已省略]"
+	modelImageMaxSide              = contract.DefaultModelImageMaxSide
+	modelImageMinSide              = contract.DefaultModelImageMinSide
+	modelImageSplitRatio           = 3
+	modelImageOverlap              = 24
+	modelImageMaxSegments          = 16
+	modelImageOmittedNotice        = "[图片因模型数量限制已省略]"
+	normalizedImageCacheMaxEntries = 64
+	normalizedImageCacheMaxBytes   = 8 << 20
 )
+
+var imageConfigReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 8*1024)
+	},
+}
+
+type normalizedImageCacheKey struct {
+	digest  [32]byte
+	rawLen  int
+	maxSide int
+	minSide int
+}
+
+type normalizedImageCacheEntry struct {
+	key   normalizedImageCacheKey
+	parts []ContextContentPart
+	bytes int
+}
+
+type normalizedImageCache struct {
+	mu         sync.Mutex
+	order      *list.List
+	entries    map[normalizedImageCacheKey]*list.Element
+	totalBytes int
+}
+
+var sharedNormalizedImageCache = &normalizedImageCache{
+	order:   list.New(),
+	entries: make(map[normalizedImageCacheKey]*list.Element),
+}
+
+func newNormalizedImageCacheKey(encoded string, maxSide, minSide int) normalizedImageCacheKey {
+	h := sha256.New()
+	_, _ = io.WriteString(h, encoded)
+	var digest [32]byte
+	h.Sum(digest[:0])
+	return normalizedImageCacheKey{
+		digest:  digest,
+		rawLen:  len(encoded),
+		maxSide: maxSide,
+		minSide: minSide,
+	}
+}
+
+func normalizedImagePartsBytes(parts []ContextContentPart) int {
+	total := 0
+	for _, p := range parts {
+		total += len(p.ImageBase64) + len(p.ImageFormat)
+	}
+	return total
+}
+
+func loadNormalizedImage(key normalizedImageCacheKey) ([]ContextContentPart, bool) {
+	sharedNormalizedImageCache.mu.Lock()
+	defer sharedNormalizedImageCache.mu.Unlock()
+	elem, ok := sharedNormalizedImageCache.entries[key]
+	if !ok {
+		return nil, false
+	}
+	sharedNormalizedImageCache.order.MoveToFront(elem)
+	entry := elem.Value.(*normalizedImageCacheEntry)
+	return slices.Clone(entry.parts), true
+}
+
+func storeNormalizedImage(key normalizedImageCacheKey, parts []ContextContentPart) {
+	size := normalizedImagePartsBytes(parts)
+	if size <= 0 || size > normalizedImageCacheMaxBytes {
+		return
+	}
+	stored := slices.Clone(parts)
+	sharedNormalizedImageCache.mu.Lock()
+	defer sharedNormalizedImageCache.mu.Unlock()
+	if elem, ok := sharedNormalizedImageCache.entries[key]; ok {
+		entry := elem.Value.(*normalizedImageCacheEntry)
+		sharedNormalizedImageCache.totalBytes -= entry.bytes
+		entry.parts = stored
+		entry.bytes = size
+		sharedNormalizedImageCache.totalBytes += size
+		sharedNormalizedImageCache.order.MoveToFront(elem)
+	} else {
+		elem := sharedNormalizedImageCache.order.PushFront(&normalizedImageCacheEntry{
+			key:   key,
+			parts: stored,
+			bytes: size,
+		})
+		sharedNormalizedImageCache.entries[key] = elem
+		sharedNormalizedImageCache.totalBytes += size
+	}
+	for len(sharedNormalizedImageCache.entries) > normalizedImageCacheMaxEntries ||
+		sharedNormalizedImageCache.totalBytes > normalizedImageCacheMaxBytes {
+		back := sharedNormalizedImageCache.order.Back()
+		if back == nil {
+			break
+		}
+		sharedNormalizedImageCache.order.Remove(back)
+		entry := back.Value.(*normalizedImageCacheEntry)
+		delete(sharedNormalizedImageCache.entries, entry.key)
+		sharedNormalizedImageCache.totalBytes -= entry.bytes
+	}
+}
+
+func decodeContextImageConfig(encoded string) (image.Config, bool) {
+	reader := imageConfigReaderPool.Get().(*bufio.Reader)
+	reader.Reset(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+	cfg, _, err := image.DecodeConfig(reader)
+	reader.Reset(nil)
+	imageConfigReaderPool.Put(reader)
+	return cfg, err == nil
+}
 
 // imageLimits 单次请求的图片限制；零值按默认边长与不限数量处理
 type imageLimits struct {
@@ -169,6 +287,19 @@ func normalizeContextImagePart(part ContextContentPart, limits imageLimits) []Co
 	if part.Type != ContextPartImage || part.ImageBase64 == "" {
 		return []ContextContentPart{part}
 	}
+	if cfg, ok := decodeContextImageConfig(part.ImageBase64); ok {
+		longSide, shortSide := cfg.Width, cfg.Height
+		if shortSide > longSide {
+			longSide, shortSide = shortSide, longSide
+		}
+		if shortSide <= 0 || (longSide <= limits.maxSide && shortSide >= limits.minSide) {
+			return []ContextContentPart{part}
+		}
+	}
+	cacheKey := newNormalizedImageCacheKey(part.ImageBase64, limits.maxSide, limits.minSide)
+	if cached, ok := loadNormalizedImage(cacheKey); ok {
+		return cached
+	}
 	raw, err := base64.StdEncoding.DecodeString(part.ImageBase64)
 	if err != nil {
 		return []ContextContentPart{part}
@@ -261,6 +392,7 @@ func normalizeContextImagePart(part ContextContentPart, limits imageLimits) []Co
 	if len(normalized) == 0 {
 		return []ContextContentPart{part}
 	}
+	storeNormalizedImage(cacheKey, normalized)
 	return normalized
 }
 

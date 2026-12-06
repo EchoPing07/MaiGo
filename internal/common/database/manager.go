@@ -87,7 +87,7 @@ func OpenDB(dsn string) (*gorm.DB, error) {
 	}
 	sqlDB, err := sqliteconn.OpenWithDriver(path, &pythonTimeDriver{inner: sqliteconn.NewDriver()},
 		"busy_timeout=5000", "journal_mode=WAL", "cache_size=-2048",
-		"foreign_keys=ON", "synchronous=NORMAL")
+		"foreign_keys=ON", "synchronous=NORMAL", "temp_store=MEMORY")
 	if err != nil {
 		return nil, err
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"MaiGo/internal/common/database"
@@ -15,12 +17,70 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const maxPersonInfoTableCacheEntries = 128
+
+var (
+	personInfoTableCache      sync.Map
+	personInfoTableCacheCount atomic.Int64
+)
+
+func personInfoDBKey(db *gorm.DB) any {
+	if db == nil {
+		return nil
+	}
+	if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
+		return sqlDB
+	}
+	if db.Config != nil && db.Config.ConnPool != nil {
+		return db.Config.ConnPool
+	}
+	return db
+}
+
+func hasPersonInfoTable(db *gorm.DB) bool {
+	if db == nil {
+		return false
+	}
+	key := personInfoDBKey(db)
+	if _, ok := personInfoTableCache.Load(key); ok {
+		return true
+	}
+	if !db.Migrator().HasTable((PersonInfo{}).TableName()) {
+		return false
+	}
+	if personInfoTableCacheCount.Load() >= maxPersonInfoTableCacheEntries {
+		personInfoTableCache.Range(func(k, _ any) bool {
+			personInfoTableCache.Delete(k)
+			return true
+		})
+		personInfoTableCacheCount.Store(0)
+	}
+	if _, loaded := personInfoTableCache.LoadOrStore(key, struct{}{}); !loaded {
+		personInfoTableCacheCount.Add(1)
+	}
+	return true
+}
+
+func groupCardNeedsUpdate(raw *string, groupID, card string) bool {
+	groupID = strings.TrimSpace(groupID)
+	card = strings.TrimSpace(card)
+	if groupID == "" || card == "" {
+		return false
+	}
+	for _, entry := range decodeGroupCards(raw) {
+		if entry.GroupID == groupID {
+			return entry.GroupCardname != card
+		}
+	}
+	return true
+}
+
 func (r *Registry) upsertPersonOnRegister(ctx context.Context, pid, platform, userID, nickname string, in RegisterInput) (*PersonInfo, bool, error) {
 	db := r.db(ctx)
 	if db == nil {
 		return nil, false, errMemoryUnavailable
 	}
-	if !db.Migrator().HasTable((PersonInfo{}).TableName()) {
+	if !hasPersonInfoTable(db) {
 		// 仅 member_profiles 路径时仍返回合成 Profile
 		now := time.Now()
 		return &PersonInfo{
@@ -36,19 +96,33 @@ func (r *Registry) upsertPersonOnRegister(ctx context.Context, pid, platform, us
 	}
 	groupNick := strings.TrimSpace(in.GroupNickName)
 
+	state, err := identity.LoadDatabase(ctx, db, memory.InstanceRoot())
+	if err != nil {
+		return nil, false, err
+	}
+	resolvedUserID := state.ResolveUserID(platform, userID)
+	resolvedPID := PersonID(platform, resolvedUserID)
+
+	var existing PersonInfo
+	if findErr := db.Preload("Individual").Where("person_id = ?", resolvedPID).First(&existing).Error; findErr == nil {
+		if existing.Individual == nil {
+			return nil, false, fmt.Errorf("personinfo: 人物账号缺少 Individual 归属")
+		}
+		if !groupCardNeedsUpdate(existing.GroupCardname, groupKey, groupNick) {
+			return &existing, false, nil
+		}
+	} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+		return nil, false, findErr
+	}
+
 	var record PersonInfo
 	created := false
-	err := db.Transaction(func(tx *gorm.DB) error {
-		if tx.Dialector.Name() == "sqlite" {
-			if err := tx.Exec("UPDATE person_info SET id=id WHERE person_id=?", pid).Error; err != nil {
-				return err
-			}
-		}
-		state, err := identity.LoadDatabase(ctx, tx, memory.InstanceRoot())
+	err = db.Transaction(func(tx *gorm.DB) error {
+		txState, err := identity.LoadDatabase(ctx, tx, memory.InstanceRoot())
 		if err != nil {
 			return err
 		}
-		userID = state.ResolveUserID(platform, userID)
+		userID = txState.ResolveUserID(platform, userID)
 		pid = PersonID(platform, userID)
 		findErr := lockPersonRow(tx, pid).Preload("Individual").First(&record).Error
 		if findErr == nil {
@@ -94,7 +168,7 @@ func lockPersonRow(tx *gorm.DB, personID string) *gorm.DB {
 }
 
 func updatePersonGroupCard(tx *gorm.DB, rec *PersonInfo, groupID, card string) error {
-	if groupID == "" || card == "" {
+	if !groupCardNeedsUpdate(rec.GroupCardname, groupID, card) {
 		return nil
 	}
 	raw, err := encodeGroupCards(upsertGroupCard(decodeGroupCards(rec.GroupCardname), groupID, card))
@@ -147,7 +221,7 @@ func (r *Registry) GetPersonIDByPersonName(ctx context.Context, personName strin
 		return ""
 	}
 	db := r.db(ctx)
-	if db == nil || !db.Migrator().HasTable((PersonInfo{}).TableName()) {
+	if !hasPersonInfoTable(db) {
 		return ""
 	}
 	var ids []string
@@ -167,7 +241,7 @@ func (r *Registry) loadPersonByID(ctx context.Context, personID string) (*Person
 	if db == nil {
 		return nil, errMemoryUnavailable
 	}
-	if !db.Migrator().HasTable((PersonInfo{}).TableName()) {
+	if !hasPersonInfoTable(db) {
 		return nil, gorm.ErrRecordNotFound
 	}
 	state, err := r.IdentityState(ctx)
@@ -277,7 +351,7 @@ func (r *Registry) UpdateProfileFields(ctx context.Context, personID string, upd
 	if db == nil {
 		return nil, errMemoryUnavailable
 	}
-	if !db.Migrator().HasTable((PersonInfo{}).TableName()) {
+	if !hasPersonInfoTable(db) {
 		return nil, errPersonNotFound
 	}
 

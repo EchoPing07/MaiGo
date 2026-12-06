@@ -59,13 +59,14 @@ func newGeminiClient(cfg ModelConfig) (*geminiClient, error) {
 	if apiKey == "" || modelName == "" {
 		return nil, fmt.Errorf("Gemini 模型配置不完整（需要 api_key 与 model）")
 	}
+	baseURL := resolveGeminiBaseURL(cfg.BaseURL)
 	return &geminiClient{
 		apiKey:     apiKey,
-		baseURL:    resolveGeminiBaseURL(cfg.BaseURL),
+		baseURL:    baseURL,
 		model:      strings.TrimPrefix(modelName, "models/"),
 		timeout:    cfg.Timeout,
 		extra:      cloneAnyMap(cfg.ExtraParams),
-		httpClient: newLLMHTTPClient(0),
+		httpClient: newLLMHTTPClientForKey(llmHTTPClientIsolationKey(cfg.ProviderName, cfg.ClientType, baseURL), 0),
 		cfg:        cfg,
 	}, nil
 }

@@ -40,8 +40,12 @@ func (m *Manager) FindMessageBySessionIDAndMessageID(ctx context.Context, sessio
 	var rows []MessageLog
 	query := m.db.WithContext(ctx).
 		Where("session_id=?", sessionID).
-		Where(NoticeExternalMessageIDPredicate("external_message_id")).
-		Where("(external_message_id = ? OR CAST(message_id AS TEXT) = ?)", messageID, messageID)
+		Where(NoticeExternalMessageIDPredicate("external_message_id"))
+	if parsed, err := strconv.ParseInt(messageID, 10, 64); err == nil && strconv.FormatInt(parsed, 10) == messageID {
+		query = query.Where("(external_message_id = ? OR message_id = ?)", messageID, parsed)
+	} else {
+		query = query.Where("external_message_id = ?", messageID)
+	}
 	if err := query.Order("timestamp DESC, id DESC").Limit(1).Find(&rows).Error; err != nil {
 		return nil, err
 	}

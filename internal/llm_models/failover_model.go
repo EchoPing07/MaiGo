@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
@@ -43,13 +44,15 @@ func (m *failoverModel) recordSuccessfulModel(ctx context.Context, name string, 
 //   - 同一模型内先按 api_providers.max_retry 重试，再切换下一个模型
 //   - 单模型尝试受任务级 hard_timeout 约束，超时直接切换下一个
 type failoverModel struct {
-	router   *Router
-	task     TaskName
-	strategy SelectionStrategy
-	models   []string
-	clients  map[string]model.AgenticModel
-	attempts map[string]modelAttempt
-	configs  map[string]ModelConfig
+	router     *Router
+	task       TaskName
+	strategy   SelectionStrategy
+	models     []string
+	mu         sync.Mutex
+	clients    map[string]model.AgenticModel
+	failedInit map[string]bool
+	attempts   map[string]modelAttempt
+	configs    map[string]ModelConfig
 }
 
 // newFailoverModel 创建请求级模型包装器
@@ -104,13 +107,13 @@ func (m *failoverModel) GenerateWithModelContext(ctx context.Context, build func
 			return nil, err
 		}
 		var message *schema.AgenticMessage
-		err = m.runner(name, input, opts...).run(ctx, func(runCtx context.Context) error {
+		err = m.runAttempt(ctx, name, input, opts, func(runCtx context.Context) error {
 			var callErr error
 			message, callErr = client.Generate(runCtx, input, opts...)
 			return callErr
 		})
 		if compressed, ok := m.compressedInputForImageError(err, input, client); ok {
-			err = m.runner(name, compressed, opts...).run(ctx, func(runCtx context.Context) error {
+			err = m.runAttempt(ctx, name, compressed, opts, func(runCtx context.Context) error {
 				var callErr error
 				message, callErr = client.Generate(runCtx, compressed, opts...)
 				return callErr
@@ -193,7 +196,7 @@ func (m *failoverModel) bufferedStreamAttempt(
 	opts ...model.Option,
 ) ([]*schema.AgenticMessage, error) {
 	var buffered []*schema.AgenticMessage
-	err := m.runner(name, input, opts...).run(ctx, func(runCtx context.Context) error {
+	err := m.runAttempt(ctx, name, input, opts, func(runCtx context.Context) error {
 		reader, callErr := client.Stream(runCtx, input, opts...)
 		if callErr != nil {
 			return callErr
@@ -222,14 +225,51 @@ func (m *failoverModel) compressedInputForImageError(err error, input []*schema.
 	return imageCompressionRetryInput(err, input, client)
 }
 
-// runner 单个模型的重试与超时配置，并携带本次逻辑请求的快照来源
+// runner 单个模型的重试与超时配置
 func (m *failoverModel) runner(name string, input []*schema.AgenticMessage, opts ...model.Option) attemptRunner {
 	limits := m.attempts[name]
 	runner := attemptRunner{Task: m.task, Model: name, Policy: limits.Policy, Timeout: limits.HardTimeout}
 	if cfg, ok := m.configs[name]; ok {
-		runner.Snapshot = responseAttemptSnapshot(cfg, input, opts)
+		runner.Snapshot = &attemptSnapshotSource{
+			Config:      cfg,
+			RequestKind: requestKindResponse,
+			Input:       input,
+		}
 	}
 	return runner
+}
+
+// runAttempt 执行单次模型尝试；仅在启用 hard_timeout 且尝试失败时惰性构造完整快照来源
+func (m *failoverModel) runAttempt(
+	ctx context.Context,
+	name string,
+	input []*schema.AgenticMessage,
+	opts []model.Option,
+	call func(context.Context) error,
+) error {
+	limits := m.attempts[name]
+	runner := attemptRunner{Task: m.task, Model: name, Policy: limits.Policy, Timeout: limits.HardTimeout}
+	cfg, hasCfg := m.configs[name]
+	var snapshot *attemptSnapshotSource
+	if hasCfg {
+		snapshot = &attemptSnapshotSource{
+			Config:      cfg,
+			RequestKind: requestKindResponse,
+			Input:       input,
+		}
+		runner.Snapshot = snapshot
+	}
+	materialized := false
+	return runner.run(ctx, func(runCtx context.Context) error {
+		err := call(runCtx)
+		if err != nil && hasCfg && limits.HardTimeout > 0 && !materialized {
+			if built := responseAttemptSnapshot(cfg, input, opts); built != nil {
+				*snapshot = *built
+			}
+			materialized = true
+		}
+		return err
+	})
 }
 
 func (m *failoverModel) emitFinalError(ctx context.Context, err error, modelName string) {
@@ -280,6 +320,8 @@ func (m *failoverModel) logModelAttemptFailure(ctx context.Context, name string,
 }
 
 func (m *failoverModel) hasCandidate(excluded map[string]struct{}) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, name := range m.models {
 		if _, skip := excluded[name]; skip {
 			continue
@@ -287,8 +329,46 @@ func (m *failoverModel) hasCandidate(excluded map[string]struct{}) bool {
 		if m.clients[name] != nil {
 			return true
 		}
+		if _, ok := m.configs[name]; ok && !m.failedInit[name] {
+			return true
+		}
 	}
 	return false
+}
+
+func (m *failoverModel) clientFor(name string) (model.AgenticModel, bool) {
+	m.mu.Lock()
+	if client := m.clients[name]; client != nil {
+		m.mu.Unlock()
+		return client, true
+	}
+	if m.failedInit[name] {
+		m.mu.Unlock()
+		return nil, false
+	}
+	cfg, ok := m.configs[name]
+	m.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	client, err := NewClient(cfg)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err != nil {
+		if m.failedInit == nil {
+			m.failedInit = make(map[string]bool)
+		}
+		m.failedInit[name] = true
+		return nil, false
+	}
+	if m.clients == nil {
+		m.clients = make(map[string]model.AgenticModel)
+	}
+	if existing := m.clients[name]; existing != nil {
+		return existing, true
+	}
+	m.clients[name] = client
+	return client, true
 }
 
 func (m *failoverModel) monitorIdentity(ctx context.Context) (sessionID, requestType string) {
@@ -326,8 +406,8 @@ func (m *failoverModel) nextModel(excluded map[string]struct{}) (string, model.A
 	if !ok {
 		return "", nil, false
 	}
-	client := m.clients[name]
-	if client == nil {
+	client, ok := m.clientFor(name)
+	if !ok {
 		excluded[name] = struct{}{}
 		return m.nextModel(excluded)
 	}

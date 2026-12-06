@@ -102,6 +102,7 @@ func (s *EventStore) Record(eventType string, payload map[string]any) (map[strin
 		sessionID = strings.TrimSpace(fmt.Sprint(value))
 	}
 
+	cleaned["schema_version"] = MonitorEventSchemaVersion
 	createdAt := time.Now().UTC()
 	var eventID int64
 	err = s.db.Transaction(func(tx *gorm.DB) error {
@@ -109,27 +110,26 @@ func (s *EventStore) Record(eventType string, payload map[string]any) (map[strin
 			"INSERT INTO maisaka_monitor_events(event_type,session_id,timestamp,schema_version,payload_json,created_at) VALUES(?,?,?,?, '{}', ?)",
 			eventType, sessionID, timestamp, MonitorEventSchemaVersion, createdAt,
 		).Error; err != nil {
-			return err
+			return fmt.Errorf("写入麦麦观察事件失败: %w", err)
 		}
 		if err := tx.Raw("SELECT last_insert_rowid()").Scan(&eventID).Error; err != nil {
-			return err
+			return fmt.Errorf("写入麦麦观察事件失败: %w", err)
 		}
 		if eventID == 0 {
-			return fmt.Errorf("未获得 event_id")
+			return fmt.Errorf("写入麦麦观察事件失败: 未获得 event_id")
+		}
+		cleaned["event_id"] = eventID
+		raw, err := sonic.MarshalString(cleaned)
+		if err != nil {
+			return fmt.Errorf("序列化麦麦观察事件失败: %w", err)
+		}
+		if err := tx.Exec("UPDATE maisaka_monitor_events SET payload_json=? WHERE event_id=?", raw, eventID).Error; err != nil {
+			return fmt.Errorf("更新麦麦观察事件失败: %w", err)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("写入麦麦观察事件失败: %w", err)
-	}
-	cleaned["event_id"] = eventID
-	cleaned["schema_version"] = MonitorEventSchemaVersion
-	raw, err := sonic.MarshalString(cleaned)
-	if err != nil {
-		return nil, fmt.Errorf("序列化麦麦观察事件失败: %w", err)
-	}
-	if err := s.db.Exec("UPDATE maisaka_monitor_events SET payload_json=? WHERE event_id=?", raw, eventID).Error; err != nil {
-		return nil, fmt.Errorf("更新麦麦观察事件失败: %w", err)
+		return nil, err
 	}
 	if err := s.maybeCleanup(); err != nil {
 		zap.L().Debug("麦麦观察事件清理失败", zap.Error(err))
@@ -357,8 +357,8 @@ func (s *EventStore) cleanupLocked() (int, error) {
 		return 0, fmt.Errorf("清理过期麦麦观察事件失败: %w", age.Error)
 	}
 	excess := s.db.Exec(
-		"DELETE FROM maisaka_monitor_events WHERE event_id NOT IN (SELECT event_id FROM maisaka_monitor_events ORDER BY event_id DESC LIMIT ?)",
-		MaxMonitorEventRecords,
+		"DELETE FROM maisaka_monitor_events WHERE event_id < (SELECT event_id FROM maisaka_monitor_events ORDER BY event_id DESC LIMIT 1 OFFSET ?)",
+		MaxMonitorEventRecords-1,
 	)
 	if excess.Error != nil {
 		return 0, fmt.Errorf("清理超量麦麦观察事件失败: %w", excess.Error)

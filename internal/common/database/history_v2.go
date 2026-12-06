@@ -115,13 +115,13 @@ func (m *Manager) SearchHistoryV2(ctx context.Context, input HistoryQueryV2) (Hi
 	scoreArgs := make([]any, 0, len(keywords))
 	if len(keywords) > 0 {
 		parts := make([]string, 0, len(keywords))
-		args := make([]any, 0, len(keywords)*2)
+		args := make([]any, 0, len(keywords))
 		for _, keyword := range keywords {
-			pattern := "%" + strings.ToLower(keyword) + "%"
-			parts = append(parts, "(lower(ml.processed_plain_text) LIKE ? OR lower(ml.processed_plain_text) LIKE ?)")
-			args = append(args, pattern, pattern)
+			lowerKeyword := strings.ToLower(keyword)
+			parts = append(parts, "lower(ml.processed_plain_text) LIKE ?")
+			args = append(args, "%"+lowerKeyword+"%")
 			scoreParts = append(scoreParts, historyKeywordScoreExpr())
-			scoreArgs = append(scoreArgs, strings.ToLower(keyword))
+			scoreArgs = append(scoreArgs, lowerKeyword)
 		}
 		join := " AND "
 		if match == "or" {
@@ -131,7 +131,7 @@ func (m *Manager) SearchHistoryV2(ctx context.Context, input HistoryQueryV2) (Hi
 	}
 	for _, keyword := range excludes {
 		pattern := "%" + strings.ToLower(keyword) + "%"
-		q = q.Where("NOT (lower(ml.processed_plain_text) LIKE ? OR lower(ml.processed_plain_text) LIKE ?)", pattern, pattern)
+		q = q.Where("NOT (lower(ml.processed_plain_text) LIKE ?)", pattern)
 	}
 
 	scoreExpr := ""

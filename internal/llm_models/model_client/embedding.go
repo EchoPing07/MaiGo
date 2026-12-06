@@ -104,7 +104,7 @@ func newOpenAIEmbeddingClient(cfg ModelConfig) (EmbeddingClient, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	httpClient := newLLMHTTPClient(timeout)
+	httpClient := newLLMHTTPClientForKey(llmHTTPClientIsolationKey(cfg.ProviderName, cfg.ClientType, baseURL), timeout)
 	httpClient.Transport = newProviderTransport(httpClient.Transport, auth)
 	sdkKey := auth.APIKey
 	if sdkKey == "" {
@@ -290,12 +290,13 @@ func newGeminiEmbeddingClient(cfg ModelConfig) (EmbeddingClient, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	baseURL := resolveGeminiBaseURL(cfg.BaseURL)
 	return &geminiEmbeddingClient{
 		cfg:        cfg,
 		apiKey:     apiKey,
-		baseURL:    resolveGeminiBaseURL(cfg.BaseURL),
+		baseURL:    baseURL,
 		model:      strings.TrimPrefix(modelName, "models/"),
-		httpClient: newLLMHTTPClient(timeout),
+		httpClient: newLLMHTTPClientForKey(llmHTTPClientIsolationKey(cfg.ProviderName, cfg.ClientType, baseURL), timeout),
 	}, nil
 }
 

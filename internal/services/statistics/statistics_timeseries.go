@@ -126,7 +126,10 @@ func buildTimeSeriesQuery(dialect string, loc *time.Location, start, end time.Ti
 }
 
 func sqliteTimestampExpression(column string) string {
-	return "replace(substr(" + column + ", 1, 19), 'T', ' ')"
+	if strings.HasPrefix(column, "COALESCE(") && strings.HasSuffix(column, ")") {
+		return "replace(substr(" + column[:len(column)-1] + ", ''), 1, 19), 'T', ' ')"
+	}
+	return "replace(substr(COALESCE(" + column + ", ''), 1, 19), 'T', ' ')"
 }
 
 func postgresTimeZoneName(loc *time.Location) string {

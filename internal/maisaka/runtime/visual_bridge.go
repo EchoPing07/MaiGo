@@ -21,7 +21,11 @@ import (
 	"MaiGo/internal/emoji_system"
 	"MaiGo/internal/maisaka"
 	"MaiGo/internal/maisaka/visual"
-	"MaiGo/internal/prompt"
+)
+
+const (
+	maxVisualHashCacheEntries = 1024
+	maxVisualHashCacheKeyLen  = 4096
 )
 
 // agentVisualBridge 把 Maisaka 视觉刷新端口接到 images 表与 VLM 描述管理器
@@ -32,7 +36,8 @@ type agentVisualBridge struct {
 	manager         *imagesystem.Manager
 	refresher       visual.Refresher
 	err             error
-	hashCache       sync.Map
+	hashCacheMu     sync.RWMutex
+	hashCache       map[string]string
 	stickerCaptions singleflight.Group
 	download        func(context.Context, string) ([]byte, error)
 }
@@ -63,16 +68,15 @@ func (b *agentVisualBridge) initialize() {
 	if err := store.AutoMigrate(); err != nil {
 		zap.L().Warn("初始化视觉桥接时迁移 images 表失败", zap.Error(err))
 	}
-	prompts, err := prompt.NewManager()
+	dir := ""
+	if instance := b.agent.instanceConfigSnapshot(); instance != nil {
+		dir = instance.Dir
+	}
+	prompts, err := sharedMaisakaPromptManager(dir)
 	if err != nil {
 		b.err = err
 		zap.L().Warn("初始化视觉桥接时加载提示词失败", zap.Error(err))
 		return
-	}
-	if instance := b.agent.instanceConfigSnapshot(); instance != nil && strings.TrimSpace(instance.Dir) != "" {
-		if err := prompts.LoadFromDir(prompt.CustomPromptsRoot(instance.Dir)); err != nil {
-			zap.L().Warn("加载实例图片描述提示词失败", zap.Error(err))
-		}
 	}
 	root := strings.TrimSpace(os.Getenv("MAIBOT_INSTANCE_DIR"))
 	if root == "" {
@@ -243,7 +247,7 @@ func (b *agentVisualBridge) ScheduleToolResultMediaImageRecognition(images []mai
 		hash := ""
 		if len(data) > 0 {
 			hash = imageSHA256(data)
-			b.hashCache.Store(ref, hash)
+			b.storeImageHashCache(ref, hash)
 		}
 		if len(data) == 0 && isHTTPImageRef(ref) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -256,7 +260,7 @@ func (b *agentVisualBridge) ScheduleToolResultMediaImageRecognition(images []mai
 			}
 			data = downloaded
 			hash = imageSHA256(data)
-			b.hashCache.Store(ref, hash)
+			b.storeImageHashCache(ref, hash)
 		}
 		if hash == "" {
 			hash = b.imageHash(ref)
@@ -289,7 +293,7 @@ func (b *agentVisualBridge) ScheduleToolResultMediaEmojiRecognition(emojis []mai
 		hash := ""
 		if len(data) > 0 {
 			hash = imageSHA256(data)
-			b.hashCache.Store(ref, hash)
+			b.storeImageHashCache(ref, hash)
 		}
 		if len(data) == 0 && isHTTPImageRef(ref) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -302,7 +306,7 @@ func (b *agentVisualBridge) ScheduleToolResultMediaEmojiRecognition(emojis []mai
 			}
 			data = downloaded
 			hash = imageSHA256(data)
-			b.hashCache.Store(ref, hash)
+			b.storeImageHashCache(ref, hash)
 		}
 		if hash == "" {
 			hash = b.imageHash(ref)
@@ -418,16 +422,42 @@ type agentVisualError struct{ message string }
 
 func (e *agentVisualError) Error() string { return e.message }
 
-// imageHash 优先读取下载后缓存的真实内容 hash，未命中时回退到引用归一化
-func (b *agentVisualBridge) imageHash(ref string) string {
-	if b != nil {
-		if cached, ok := b.hashCache.Load(strings.TrimSpace(ref)); ok {
-			if hash, ok := cached.(string); ok && hash != "" {
-				return hash
-			}
-		}
+func (b *agentVisualBridge) loadImageHashCache(key string) (string, bool) {
+	if b == nil || key == "" || len(key) > maxVisualHashCacheKeyLen {
+		return "", false
 	}
-	return agentVisualHash(ref)
+	b.hashCacheMu.RLock()
+	hash, ok := b.hashCache[key]
+	b.hashCacheMu.RUnlock()
+	return hash, ok && hash != ""
+}
+
+func (b *agentVisualBridge) storeImageHashCache(key, hash string) {
+	if b == nil || key == "" || hash == "" || len(key) > maxVisualHashCacheKeyLen {
+		return
+	}
+	b.hashCacheMu.Lock()
+	if b.hashCache == nil || len(b.hashCache) >= maxVisualHashCacheEntries {
+		b.hashCache = make(map[string]string, 64)
+	}
+	b.hashCache[key] = hash
+	b.hashCacheMu.Unlock()
+}
+
+// imageHash 优先读取缓存的内容 hash，未命中时归一化并写回有界缓存
+func (b *agentVisualBridge) imageHash(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return ""
+	}
+	if hash, ok := b.loadImageHashCache(trimmed); ok {
+		return hash
+	}
+	hash := agentVisualHash(trimmed)
+	if hash != "" && hash != trimmed {
+		b.storeImageHashCache(trimmed, hash)
+	}
+	return hash
 }
 
 func isHTTPImageRef(ref string) bool {
@@ -481,6 +511,19 @@ func agentVisualHash(ref string) string {
 			return strings.ToLower(raw)
 		}
 	}
+	if strings.HasPrefix(raw, maisaka.DeferredMediaMarkerPrefix) {
+		if hash, ok := deferredMediaSHA256(raw); ok {
+			return hash
+		}
+		path := strings.TrimPrefix(raw, maisaka.DeferredMediaMarkerPrefix)
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			return imageSHA256(data)
+		}
+		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+			return imageSHA256([]byte(path))
+		}
+		return ""
+	}
 	if strings.HasPrefix(raw, "data:") {
 		if comma := strings.Index(raw, ","); comma >= 0 {
 			raw = raw[comma+1:]
@@ -490,7 +533,6 @@ func agentVisualHash(ref string) string {
 	if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && len(decoded) > 0 {
 		return imageSHA256(decoded)
 	}
-	raw = strings.TrimPrefix(raw, maisaka.DeferredMediaMarkerPrefix)
 	if data, err := os.ReadFile(raw); err == nil && len(data) > 0 {
 		return imageSHA256(data)
 	}

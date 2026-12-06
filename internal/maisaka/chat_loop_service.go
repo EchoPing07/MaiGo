@@ -650,7 +650,7 @@ func (s *ChatLoopService) SelectLLMContextMessages(chatHistory []ContextMessage,
 	counted := 0
 	for index := len(filtered) - 1; index >= 0; index-- {
 		message := filtered[index]
-		if len(BuildContextItemsFromHistoryEntry(message, enableVisual)) == 0 {
+		if !historyEntryHasContextItems(message) {
 			continue
 		}
 		selectedIndices = append(selectedIndices, index)
@@ -781,7 +781,7 @@ func dropOrphanToolResultPrefix(history []ContextMessage) []ContextMessage {
 func dropUnauthorizedToolCallPrefix(history []ContextMessage) []ContextMessage {
 	anchor := -1
 	for index, message := range history {
-		if len(BuildContextItemsFromHistoryEntry(message, false)) == 0 {
+		if !historyEntryHasContextItems(message) {
 			continue
 		}
 		if message.Role == RoleUser || message.Role == RoleTool {
@@ -803,7 +803,7 @@ func CollectToolTurnAnchorIndices(fullHistory []ContextMessage, turnIDs map[stri
 	anchors := map[string]int{}
 	lastUserIndex := -1
 	for index, message := range fullHistory {
-		if message.Role == RoleUser && len(BuildContextItemsFromHistoryEntry(message, false)) > 0 {
+		if message.Role == RoleUser && historyEntryHasContextItems(message) {
 			lastUserIndex = index
 			continue
 		}
@@ -833,7 +833,7 @@ func CollectAlwaysSelectedReferenceIndices(chatHistory []ContextMessage, enableV
 		if !IsContextSummaryMessage(message) && message.MetadataString("reference_type") != ReferenceContextRestoreType {
 			continue
 		}
-		if len(BuildContextItemsFromHistoryEntry(message, enableVisual)) == 0 {
+		if !historyEntryHasContextItems(message) {
 			continue
 		}
 		indices = append(indices, index)
@@ -887,8 +887,15 @@ func requestRoleOf(message ContextMessage) ContextRole {
 	return message.Role
 }
 
+func historyEntryHasContextItems(message ContextMessage) bool {
+	return message.Content != "" || len(message.ToolCalls) > 0 || len(message.Images) > 0 || len(message.Emojis) > 0
+}
+
 // BuildContextItemsFromHistoryEntry 把一条历史消息转换为请求项
 func BuildContextItemsFromHistoryEntry(message ContextMessage, enableVisual bool) []ContextItem {
+	if !historyEntryHasContextItems(message) {
+		return nil
+	}
 	item := ContextItem{
 		Role:       requestRoleOf(message),
 		ToolCalls:  message.ToolCalls,
@@ -897,9 +904,6 @@ func BuildContextItemsFromHistoryEntry(message ContextMessage, enableVisual bool
 		Visual:     enableVisual,
 	}
 	text := message.Content
-	if text == "" && len(message.ToolCalls) == 0 && len(message.Images) == 0 && len(message.Emojis) == 0 {
-		return nil
-	}
 	if len(message.Emojis) > 0 {
 		item.Emojis = message.Emojis
 		emojiText := emojiPlaceholderText(message.Emojis, enableVisual)

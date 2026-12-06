@@ -738,23 +738,20 @@ func (m *Manager) acceptInbound(ctx context.Context, envelope InboundMessageEnve
 
 func (m *Manager) routeInbound(ctx context.Context, envelope InboundMessageEnvelope) (bool, error) {
 	m.mu.RLock()
-	receiveTable := m.receiveRouteTable
+	hasBinding := m.receiveRouteTable.HasBindingForDriver(envelope.RouteKey, envelope.DriverID)
 	dispatcher := m.inboundDispatcher
 	dedupe := m.deduplicator
 	m.mu.RUnlock()
+
+	if !hasBinding || dispatcher == nil {
+		return false, nil
+	}
 
 	if envelope.ReceivedAt.IsZero() {
 		envelope.ReceivedAt = time.Now()
 	}
 	if envelope.ChatMessage != nil && envelope.ChatMessage.ReceivedAt.IsZero() {
 		envelope.ChatMessage.ReceivedAt = envelope.ReceivedAt
-	}
-
-	if !receiveTable.HasBindingForDriver(envelope.RouteKey, envelope.DriverID) {
-		return false, nil
-	}
-	if dispatcher == nil {
-		return false, nil
 	}
 
 	dedupeKey := buildInboundDedupeKey(envelope)

@@ -42,10 +42,10 @@ func (r *Router) NewClientForTaskWithFailover(ctx context.Context, task TaskName
 
 	strategy := NormalizeSelectionStrategy(task, taskRes.Config.SelectionStrategy)
 	hardTimeout := hardTimeoutForTask(task, taskRes.Config.HardTimeout)
-	clients := make(map[string]model.AgenticModel, len(models))
 	routes := make(map[string]ResolvedRoute, len(models))
 	attempts := make(map[string]modelAttempt, len(models))
 	configs := make(map[string]ModelConfig, len(models))
+	resolvedModels := make([]string, 0, len(models))
 	var lastErr error
 	for _, modelName := range models {
 		resolved, err := r.resolveMaiBotModel(ctx, task, taskRes.Effective, taskRes.Config, modelName)
@@ -54,43 +54,53 @@ func (r *Router) NewClientForTaskWithFailover(ctx context.Context, task TaskName
 			continue
 		}
 		applyRouteTaskMetadata(&resolved, task)
-		client, err := NewClient(resolved.Config)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		clients[modelName] = client
 		routes[modelName] = resolved
 		configs[modelName] = resolved.Config
 		attempts[modelName] = modelAttempt{
 			Policy:      retryPolicyFromConfig(resolved.Config),
 			HardTimeout: hardTimeout,
 		}
+		resolvedModels = append(resolvedModels, modelName)
 	}
-	if len(clients) == 0 {
+	if len(resolvedModels) == 0 {
 		if lastErr != nil {
 			return ResolvedRoute{}, nil, fmt.Errorf("任务 '%s' 的候选模型全部初始化失败：%w", task, lastErr)
 		}
 		return ResolvedRoute{}, nil, fmt.Errorf("没有可用的模型可供选择。所有模型均已尝试失败。")
 	}
 
-	available := make([]string, 0, len(models))
-	for _, modelName := range models {
-		if _, ok := clients[modelName]; ok {
-			available = append(available, modelName)
-		}
-	}
 	usage := r.modelUsageSnapshot()
-	initial, ok := PickNextModel(ModelSelectInput{
-		Task:     task,
-		Models:   available,
-		Strategy: strategy,
-		Score: func(candidate string) int {
-			return usage[candidate].BalanceScore()
-		},
-	})
-	if !ok {
-		return ResolvedRoute{}, nil, fmt.Errorf("没有可用的模型可供选择。所有模型均已尝试失败。")
+	excluded := make(map[string]struct{})
+	clients := make(map[string]model.AgenticModel, 1)
+	var initial string
+	for {
+		candidate, ok := PickNextModel(ModelSelectInput{
+			Task:     task,
+			Models:   resolvedModels,
+			Strategy: strategy,
+			Excluded: excluded,
+			Score: func(name string) int {
+				return usage[name].BalanceScore()
+			},
+		})
+		if !ok {
+			if lastErr != nil {
+				return ResolvedRoute{}, nil, fmt.Errorf("任务 '%s' 的候选模型全部初始化失败：%w", task, lastErr)
+			}
+			return ResolvedRoute{}, nil, fmt.Errorf("没有可用的模型可供选择。所有模型均已尝试失败。")
+		}
+		client, err := NewClient(configs[candidate])
+		if err != nil {
+			lastErr = err
+			excluded[candidate] = struct{}{}
+			delete(configs, candidate)
+			delete(attempts, candidate)
+			delete(routes, candidate)
+			continue
+		}
+		clients[candidate] = client
+		initial = candidate
+		break
 	}
 	return routes[initial], newFailoverModel(r, task, models, strategy, clients, attempts, configs), nil
 }

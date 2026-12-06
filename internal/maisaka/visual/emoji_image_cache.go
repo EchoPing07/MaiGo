@@ -25,13 +25,19 @@ const (
 
 // PrepareEmojiImage 小图保持原样；大图取首帧并等比例缩小，保留透明度
 func PrepareEmojiImage(imageBytes []byte) (ImagePart, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imageBytes))
+	if err != nil {
+		return ImagePart{}, err
+	}
+	if cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= EmojiMaxSide && cfg.Height <= EmojiMaxSide {
+		return ImagePart{Format: "png", Base64: base64.StdEncoding.EncodeToString(imageBytes)}, nil
+	}
 	decoded, _, err := image.Decode(bytes.NewReader(imageBytes))
 	if err != nil {
 		return ImagePart{}, err
 	}
 	bounds := decoded.Bounds()
-	width, height := bounds.Dx(), bounds.Dy()
-	if width <= EmojiMaxSide && height <= EmojiMaxSide {
+	if bounds.Dx() <= EmojiMaxSide && bounds.Dy() <= EmojiMaxSide {
 		return ImagePart{Format: "png", Base64: base64.StdEncoding.EncodeToString(imageBytes)}, nil
 	}
 	scaled := scaleToFit(decoded, EmojiMaxSide)
