@@ -89,13 +89,41 @@ func (m *csrMatrix) sumCols() []float32 {
 }
 
 func (m *csrMatrix) transpose() *csrMatrix {
-	entries := make([]csrEntry, 0, m.nnz())
+	if m == nil {
+		return nil
+	}
+	indptr := make([]int, m.cols+1)
+	nnz := 0
 	for i := 0; i < m.rows; i++ {
 		for k := m.indptr[i]; k < m.indptr[i+1]; k++ {
-			entries = append(entries, csrEntry{row: int(m.indices[k]), col: i, val: m.data[k]})
+			col := int(m.indices[k])
+			if col < 0 || col >= m.cols || m.data[k] == 0 {
+				continue
+			}
+			indptr[col+1]++
+			nnz++
 		}
 	}
-	return buildCSR(m.cols, m.rows, entries)
+	for i := 1; i <= m.cols; i++ {
+		indptr[i] += indptr[i-1]
+	}
+	indices := make([]int32, nnz)
+	data := make([]float32, nnz)
+	cursor := append([]int(nil), indptr...)
+	for i := 0; i < m.rows; i++ {
+		for k := m.indptr[i]; k < m.indptr[i+1]; k++ {
+			col := int(m.indices[k])
+			val := m.data[k]
+			if col < 0 || col >= m.cols || val == 0 {
+				continue
+			}
+			position := cursor[col]
+			indices[position] = int32(i)
+			data[position] = val
+			cursor[col]++
+		}
+	}
+	return &csrMatrix{rows: m.cols, cols: m.rows, indptr: indptr, indices: indices, data: data}
 }
 
 func (m *csrMatrix) scaleRows(scale []float32) *csrMatrix {

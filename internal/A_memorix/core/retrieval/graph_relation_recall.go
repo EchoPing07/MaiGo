@@ -73,6 +73,18 @@ type RelationRecallMetadata interface {
 	GetParagraphsByRelation(relationHash string) ([]map[string]any, error)
 }
 
+type relationRecallBatchMetadata interface {
+	GetRelationsByHashes(hashValues []string, includeInactive bool) (map[string]map[string]any, error)
+}
+
+type relationRecallParagraphCounter interface {
+	CountParagraphsByRelationHashes(relationHashes []string) (map[string]int, error)
+}
+
+type relationRecallParagraphHashLoader interface {
+	GetParagraphHashesByRelationHashes(relationHashes []string) (map[string][]string, error)
+}
+
 // GraphRelationRecallService 按受控策略从实体图中收集关系候选
 type GraphRelationRecallService struct {
 	graphStore    RelationRecallGraph
@@ -191,6 +203,10 @@ func (s *GraphRelationRecallService) collectOneHopSeedCandidates(seed string, se
 
 // appendRelationHashes 对齐 _append_relation_hashes，按 hash 排序保证确定性
 func (s *GraphRelationRecallService) appendRelationHashes(relationHashes []string, seenHashes map[string]struct{}, allowed map[string]struct{}, out *[]GraphRelationCandidate, candidateType string, graphHops int, seedEntities []string) {
+	remaining := s.config.CandidateK - len(*out)
+	if remaining <= 0 || len(relationHashes) == 0 {
+		return
+	}
 	unique := map[string]struct{}{}
 	for _, raw := range relationHashes {
 		trimmed := strings.TrimSpace(raw)
@@ -204,10 +220,8 @@ func (s *GraphRelationRecallService) appendRelationHashes(relationHashes []strin
 	}
 	sort.Strings(ordered)
 
+	pending := make([]string, 0, len(ordered))
 	for _, relationHash := range ordered {
-		if len(*out) >= s.config.CandidateK {
-			break
-		}
 		if _, exists := seenHashes[relationHash]; exists {
 			continue
 		}
@@ -216,25 +230,109 @@ func (s *GraphRelationRecallService) appendRelationHashes(relationHashes []strin
 				continue
 			}
 		}
-		candidate, ok := s.buildCandidate(relationHash, candidateType, graphHops, seedEntities)
-		if !ok {
+		pending = append(pending, relationHash)
+	}
+	if len(pending) == 0 {
+		return
+	}
+
+	var relationMap map[string]map[string]any
+	if batchMeta, ok := s.metadataStore.(relationRecallBatchMetadata); ok {
+		loaded, err := batchMeta.GetRelationsByHashes(pending, false)
+		if err == nil {
+			relationMap = loaded
+		}
+	}
+
+	type selectedRelation struct {
+		hashValue string
+		row       map[string]any
+	}
+	selected := make([]selectedRelation, 0, min(remaining, len(pending)))
+	selectedHashes := make([]string, 0, min(remaining, len(pending)))
+	for _, relationHash := range pending {
+		if len(selected) >= remaining {
+			break
+		}
+		var relation map[string]any
+		if relationMap != nil {
+			relation = relationMap[relationHash]
+		} else {
+			loaded, err := s.metadataStore.GetRelation(relationHash, false)
+			if err != nil {
+				continue
+			}
+			relation = loaded
+		}
+		if relation == nil {
 			continue
 		}
-		seenHashes[relationHash] = struct{}{}
+		selected = append(selected, selectedRelation{hashValue: relationHash, row: relation})
+		selectedHashes = append(selectedHashes, relationHash)
+	}
+	if len(selected) == 0 {
+		return
+	}
+
+	supportCounts := s.countSupportingParagraphs(selectedHashes)
+	for _, item := range selected {
+		candidate := buildRelationCandidateFromRow(
+			item.hashValue,
+			item.row,
+			supportCounts[item.hashValue],
+			candidateType,
+			graphHops,
+			seedEntities,
+		)
+		seenHashes[item.hashValue] = struct{}{}
 		*out = append(*out, candidate)
 	}
 }
 
-// buildCandidate 对齐 _build_candidate：关系不存在或查询失败即跳过
-func (s *GraphRelationRecallService) buildCandidate(relationHash string, candidateType string, graphHops int, seedEntities []string) (GraphRelationCandidate, bool) {
-	relation, err := s.metadataStore.GetRelation(relationHash, false)
-	if err != nil || relation == nil {
-		return GraphRelationCandidate{}, false
+// countSupportingParagraphs 批量统计每个候选关系的支撑段落数量
+func (s *GraphRelationRecallService) countSupportingParagraphs(relationHashes []string) map[string]int {
+	counts := make(map[string]int, len(relationHashes))
+	if len(relationHashes) == 0 {
+		return counts
 	}
-	paragraphs, err := s.metadataStore.GetParagraphsByRelation(relationHash)
-	if err != nil {
-		paragraphs = nil
+	if counter, ok := s.metadataStore.(relationRecallParagraphCounter); ok {
+		loaded, err := counter.CountParagraphsByRelationHashes(relationHashes)
+		if err == nil {
+			for _, hashValue := range relationHashes {
+				if cnt, exists := loaded[hashValue]; exists {
+					counts[hashValue] = cnt
+				} else if trimmed := strings.TrimSpace(hashValue); trimmed != hashValue {
+					counts[hashValue] = loaded[trimmed]
+				}
+			}
+			return counts
+		}
 	}
+	if hashLoader, ok := s.metadataStore.(relationRecallParagraphHashLoader); ok {
+		loaded, err := hashLoader.GetParagraphHashesByRelationHashes(relationHashes)
+		if err == nil {
+			for _, hashValue := range relationHashes {
+				if hashes, exists := loaded[hashValue]; exists {
+					counts[hashValue] = len(hashes)
+				} else if trimmed := strings.TrimSpace(hashValue); trimmed != hashValue {
+					counts[hashValue] = len(loaded[trimmed])
+				}
+			}
+			return counts
+		}
+	}
+	for _, hashValue := range relationHashes {
+		paragraphs, err := s.metadataStore.GetParagraphsByRelation(hashValue)
+		if err != nil {
+			continue
+		}
+		counts[hashValue] = len(paragraphs)
+	}
+	return counts
+}
+
+// buildRelationCandidateFromRow 由关系行和支撑段落数构造候选对象
+func buildRelationCandidateFromRow(relationHash string, relation map[string]any, supportingParagraphCount int, candidateType string, graphHops int, seedEntities []string) GraphRelationCandidate {
 	// 对齐 Python float(relation.get("confidence", 1.0) or 1.0)：0/None 回落 1.0
 	confidence := 1.0
 	if value, ok := numericValue(relation["confidence"]); ok && value != 0 {
@@ -251,8 +349,8 @@ func (s *GraphRelationRecallService) buildCandidate(relationHash string, candida
 		GraphSeedEntities:        seeds,
 		GraphHops:                graphHops,
 		GraphCandidateType:       candidateType,
-		SupportingParagraphCount: len(paragraphs),
-	}, true
+		SupportingParagraphCount: supportingParagraphCount,
+	}
 }
 
 // stringValue 将元数据值转为字符串；nil 视为空串，对齐 Python str(value or "")

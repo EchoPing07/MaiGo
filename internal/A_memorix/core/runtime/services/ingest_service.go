@@ -71,6 +71,7 @@ type IngestDeps struct {
 	RecordVectorInput              func(pool string, hashValue string, text string)
 	RelationVectorsEnabled         func() bool
 	UpsertRelationWithVector       func(ctx context.Context, subject, predicate, object string, confidence float64, sourceParagraph string, metadata map[string]any, writeVector bool) (string, error)
+	UpsertRelationsWithVectors     func(ctx context.Context, relations [][3]string, confidence float64, sourceParagraph string, metadata map[string]any, writeVector bool) ([]string, error)
 	EnsureRelationVector           func(ctx context.Context, hashValue, subject, predicate, object string, typedID bool, beforeVectorWrite func()) (vectorWritten bool, already bool, err error)
 	BuildRelationVectorText        func(subject, predicate, object string) string
 	PlanSourceRebuild              func(ctx context.Context, source string, generation any) (map[string]any, error)
@@ -354,16 +355,24 @@ func (s *IngestService) ingestTextUnlocked(ctx context.Context, params IngestTex
 	if warning := strings.TrimSpace(asString(vectorResult["warning"])); warning != "" {
 		warnings = append(warnings, warning)
 	}
-	for _, name := range entityTokens {
-		entityHash, err := store.AddEntity(name, nil, paragraphHash, nil)
+	if len(entityTokens) > 0 {
+		entityHashes, err := store.AddEntitiesBatch(entityTokens, nil, paragraphHash, nil)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := s.EnsureEntityVector(ctx, map[string]any{"hash": entityHash, "name": name}); err != nil {
+		if err := s.ensureEntityVectorsBatch(ctx, entityHashes, entityTokens); err != nil {
 			return nil, err
 		}
 	}
-	storedRelations := make([]string, 0)
+	type parsedRelationInput struct {
+		subject       string
+		predicate     string
+		object        string
+		confidence    float64
+		customMeta    map[string]any
+		hasCustomMeta bool
+	}
+	parsedRelations := make([]parsedRelationInput, 0, len(params.Relations))
 	for _, raw := range params.Relations {
 		row := asMap(raw)
 		subject := strings.TrimSpace(asString(row["subject"]))
@@ -377,20 +386,58 @@ func (s *IngestService) ingestTextUnlocked(ctx context.Context, params IngestTex
 			confidenceValue, _ = asFloat(value)
 		}
 		relationMetadata := asMap(row["metadata"])
-		if relationMetadata == nil {
-			relationMetadata = map[string]any{"external_id": externalToken, "source_type": params.SourceType}
+		parsedRelations = append(parsedRelations, parsedRelationInput{
+			subject:       subject,
+			predicate:     predicate,
+			object:        object,
+			confidence:    confidenceValue,
+			customMeta:    relationMetadata,
+			hasCustomMeta: relationMetadata != nil,
+		})
+	}
+	storedRelations := make([]string, 0, len(parsedRelations))
+	if len(parsedRelations) > 0 {
+		writeRelVectors := s.relationVectorsEnabled()
+		defaultRelMeta := map[string]any{"external_id": externalToken, "source_type": params.SourceType}
+		canBatchUpsert := s.deps.UpsertRelationsWithVectors != nil && len(parsedRelations) > 1
+		if canBatchUpsert {
+			firstConf := parsedRelations[0].confidence
+			for _, item := range parsedRelations {
+				if item.hasCustomMeta || item.confidence != firstConf {
+					canBatchUpsert = false
+					break
+				}
+			}
 		}
-		if s.deps.UpsertRelationWithVector == nil {
-			return nil, fmt.Errorf("关系写入服务未注入")
+		if canBatchUpsert {
+			triples := make([][3]string, 0, len(parsedRelations))
+			for _, item := range parsedRelations {
+				triples = append(triples, [3]string{item.subject, item.predicate, item.object})
+			}
+			hashes, err := s.deps.UpsertRelationsWithVectors(ctx, triples, parsedRelations[0].confidence, paragraphHash, defaultRelMeta, writeRelVectors)
+			if err != nil {
+				return nil, err
+			}
+			storedRelations = append(storedRelations, hashes...)
+		} else {
+			if s.deps.UpsertRelationWithVector == nil {
+				return nil, fmt.Errorf("关系写入服务未注入")
+			}
+			for _, item := range parsedRelations {
+				relationMetadata := item.customMeta
+				if relationMetadata == nil {
+					relationMetadata = defaultRelMeta
+				}
+				relationHash, err := s.deps.UpsertRelationWithVector(ctx, item.subject, item.predicate, item.object, item.confidence, paragraphHash, relationMetadata, writeRelVectors)
+				if err != nil {
+					return nil, err
+				}
+				storedRelations = append(storedRelations, relationHash)
+			}
 		}
-		relationHash, err := s.deps.UpsertRelationWithVector(ctx, subject, predicate, object, confidenceValue, paragraphHash, relationMetadata, s.relationVectorsEnabled())
-		if err != nil {
+		if err := linkParagraphRelationsBatch(store, paragraphHash, storedRelations); err != nil {
 			return nil, err
 		}
-		if _, err := store.LinkParagraphRelation(paragraphHash, relationHash); err != nil {
-			return nil, err
-		}
-		storedRelations = append(storedRelations, relationHash)
 	}
 	factClaimIDs := make([]string, 0)
 	if strings.TrimSpace(params.SourceType) == "person_fact" && !pyTruthy(paragraphMeta["dedup_managed"]) {
@@ -752,6 +799,179 @@ func (s *IngestService) EnsureEntityVector(ctx context.Context, payload map[stri
 	return s.EnsureVectorForText(ctx, map[string]any{"item_hash": hashValue, "text": name, "vector_store": s.deps.VectorStore()})
 }
 
+// ensureEntityVectorsBatch 批量补齐实体向量，合并墓碑恢复与批量 embedding 编码
+func (s *IngestService) ensureEntityVectorsBatch(ctx context.Context, hashes []string, names []string) error {
+	count := len(hashes)
+	if len(names) < count {
+		count = len(names)
+	}
+	if count == 0 {
+		return nil
+	}
+	dualEnabled := s.deps.DualVectorPoolsEnabled != nil && s.deps.DualVectorPoolsEnabled(ctx)
+	var targetStore *storage.VectorStore
+	if dualEnabled {
+		if s.deps.GraphVectorStore != nil {
+			targetStore = s.deps.GraphVectorStore()
+		}
+	} else if s.deps.VectorStore != nil {
+		targetStore = s.deps.VectorStore()
+	}
+	if targetStore == nil {
+		return nil
+	}
+
+	type pendingEntityVec struct {
+		itemHash string
+		text     string
+	}
+	seen := make(map[string]struct{}, count)
+	tombstonedIDs := make([]string, 0)
+	tombstonedItems := make([]pendingEntityVec, 0)
+	encodeItems := make([]pendingEntityVec, 0, count)
+
+	for idx := 0; idx < count; idx++ {
+		rawHash := hashes[idx]
+		itemHash := rawHash
+		if dualEnabled && s.deps.GraphVectorID != nil {
+			itemHash = s.deps.GraphVectorID("entity", rawHash)
+		}
+		token := strings.TrimSpace(itemHash)
+		text := strings.TrimSpace(names[idx])
+		if token == "" || text == "" {
+			continue
+		}
+		if _, dup := seen[token]; dup {
+			continue
+		}
+		seen[token] = struct{}{}
+		if targetStore.Contains(token) {
+			continue
+		}
+		tombstoned, err := targetStore.IsTombstoned(token)
+		if err != nil {
+			s.LoggerWarn("检查待恢复向量状态失败: %v", err)
+			continue
+		}
+		if tombstoned {
+			tombstonedIDs = append(tombstonedIDs, token)
+			tombstonedItems = append(tombstonedItems, pendingEntityVec{itemHash: token, text: text})
+			continue
+		}
+		encodeItems = append(encodeItems, pendingEntityVec{itemHash: token, text: text})
+	}
+
+	if len(tombstonedIDs) > 0 {
+		restored, restoreErr := targetStore.Restore(tombstonedIDs)
+		if restoreErr != nil || restored != len(tombstonedIDs) {
+			for _, item := range tombstonedItems {
+				if _, err := s.EnsureVectorForText(ctx, map[string]any{"item_hash": item.itemHash, "text": item.text, "vector_store": targetStore}); err != nil {
+					return err
+				}
+			}
+		} else {
+			for _, item := range tombstonedItems {
+				if !targetStore.Contains(item.itemHash) {
+					s.LoggerWarn("重建向量失败: 向量恢复后成员校验失败")
+				}
+			}
+		}
+	}
+
+	if len(encodeItems) == 0 || s.deps.EmbeddingEncode == nil {
+		return nil
+	}
+	texts := make([]string, len(encodeItems))
+	itemIDs := make([]string, len(encodeItems))
+	for idx, item := range encodeItems {
+		texts[idx] = item.text
+		itemIDs[idx] = item.itemHash
+	}
+	vectors, err := s.deps.EmbeddingEncode(ctx, texts)
+	if err != nil || len(vectors) != len(encodeItems) {
+		if err != nil {
+			s.LoggerWarn("生成待恢复向量失败: %v", err)
+			if len(encodeItems) == 1 {
+				return nil
+			}
+		}
+		for _, item := range encodeItems {
+			if _, ensureErr := s.EnsureVectorForText(ctx, map[string]any{"item_hash": item.itemHash, "text": item.text, "vector_store": targetStore}); ensureErr != nil {
+				return ensureErr
+			}
+		}
+		return nil
+	}
+
+	validVectors := make([][]float32, 0, len(encodeItems))
+	validIDs := make([]string, 0, len(encodeItems))
+	for idx, vec := range vectors {
+		if len(vec) == 0 {
+			continue
+		}
+		validVectors = append(validVectors, vec)
+		validIDs = append(validIDs, itemIDs[idx])
+	}
+	if len(validVectors) == 0 {
+		return nil
+	}
+	if _, addErr := targetStore.Add(validVectors, validIDs); addErr != nil {
+		s.LoggerWarn("重建向量失败: %v", addErr)
+		return nil
+	}
+	for _, token := range validIDs {
+		if !targetStore.Contains(token) {
+			s.LoggerWarn("重建向量失败: 向量写入后成员校验失败")
+		}
+	}
+	return nil
+}
+
+// linkParagraphRelationsBatch 在单事务内批量幂等关联段落与关系
+func linkParagraphRelationsBatch(store *storage.Store, paragraphHash string, relationHashes []string) error {
+	if len(relationHashes) == 0 {
+		return nil
+	}
+	if len(relationHashes) == 1 {
+		_, err := store.LinkParagraphRelation(paragraphHash, relationHashes[0])
+		return err
+	}
+	err := store.Transaction(true, func(tx *storage.Tx) error {
+		newlyLinked := make([]string, 0, len(relationHashes))
+		for _, relationHash := range relationHashes {
+			result, execErr := tx.Exec(
+				"INSERT OR IGNORE INTO paragraph_relations (paragraph_hash, relation_hash) VALUES (?, ?)",
+				paragraphHash, relationHash,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			affected, affErr := result.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			if affected > 0 {
+				newlyLinked = append(newlyLinked, relationHash)
+			}
+		}
+		if len(newlyLinked) > 0 {
+			now := float64(time.Now().UnixNano()) / 1e9
+			store.ObserveRelationEvidence(newlyLinked, now, tx.Conn())
+			sources := store.GetSourcesForParagraphHashes([]string{paragraphHash}, true, tx.Conn())
+			store.EnqueueEpisodeSourceRebuilds(sources, "paragraph_relation_linked", storage.EpisodeEnqueueOptions{Conn: tx.Conn()})
+		}
+		return nil
+	})
+	if err != nil {
+		for _, relationHash := range relationHashes {
+			if _, linkErr := store.LinkParagraphRelation(paragraphHash, relationHash); linkErr != nil {
+				return linkErr
+			}
+		}
+	}
+	return nil
+}
+
 // RestoreRelationHashes 为给定关系补齐向量
 func (s *IngestService) RestoreRelationHashes(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	store := s.store()
@@ -759,13 +979,14 @@ func (s *IngestService) RestoreRelationHashes(ctx context.Context, payload map[s
 		return nil, fmt.Errorf("元数据存储未初始化")
 	}
 	hashes := stringTokens(payload["hashes"])
+	relationsByHash, err := store.GetRelationsByHashes(hashes, true)
+	if err != nil {
+		return nil, err
+	}
 	restored := make([]string, 0)
 	skipped := make([]string, 0)
 	for _, hashValue := range hashes {
-		relation, err := store.GetRelation(hashValue, true)
-		if err != nil {
-			return nil, err
-		}
+		relation := relationsByHash[hashValue]
 		if relation == nil {
 			skipped = append(skipped, hashValue)
 			continue

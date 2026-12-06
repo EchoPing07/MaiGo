@@ -27,22 +27,38 @@ type EpisodeQueryFilter struct {
 	Source string
 }
 
+const episodeActiveCountJoinSQL = `LEFT JOIN (
+		SELECT ep_current.episode_id, COUNT(*) AS active_count
+		FROM episode_paragraphs ep_current
+		JOIN paragraphs p_current ON p_current.hash = ep_current.paragraph_hash
+		WHERE (p_current.is_deleted IS NULL OR p_current.is_deleted = 0)
+		GROUP BY ep_current.episode_id
+	) ep_active ON ep_active.episode_id = e.episode_id`
+
 // buildEpisodeQueryComponents 对齐 Python _build_episode_query_components
 // 返回来源表达式、有效起点表达式、有效终点表达式、条件列表与参数
 func buildEpisodeQueryComponents(filter EpisodeQueryFilter) (string, string, string, []string, []any) {
+	return buildEpisodeQueryComponentsWithActiveCount(filter, false)
+}
+
+func buildEpisodeQueryComponentsWithActiveCount(filter EpisodeQueryFilter, useJoinedActiveCount bool) (string, string, string, []string, []any) {
 	sourceExpr := "TRIM(COALESCE(e.source, ''))"
 	effectiveStart := "COALESCE(e.event_time_start, e.event_time_end, e.updated_at)"
 	effectiveEnd := "COALESCE(e.event_time_end, e.event_time_start, e.updated_at)"
-	conditions := []string{
-		sourceExpr + " != ''",
-		"COALESCE(e.paragraph_count, 0) > 0",
-		`COALESCE(e.paragraph_count, 0) = (
+	activeCountCond := `COALESCE(e.paragraph_count, 0) = (
 				SELECT COUNT(*)
 				FROM episode_paragraphs ep_current
 				JOIN paragraphs p_current ON p_current.hash = ep_current.paragraph_hash
 				WHERE ep_current.episode_id = e.episode_id
 				  AND (p_current.is_deleted IS NULL OR p_current.is_deleted = 0)
-			)`,
+			)`
+	if useJoinedActiveCount {
+		activeCountCond = "COALESCE(e.paragraph_count, 0) = COALESCE(ep_active.active_count, 0)"
+	}
+	conditions := []string{
+		sourceExpr + " != ''",
+		"COALESCE(e.paragraph_count, 0) > 0",
+		activeCountCond,
 	}
 	params := make([]any, 0, 4)
 
@@ -308,7 +324,7 @@ func (s *Store) QueryEpisodes(query string, filter EpisodeQueryFilter, limit int
 	if safeLimit < 1 {
 		safeLimit = 1
 	}
-	_, _, effectiveEnd, conditions, params := buildEpisodeQueryComponents(filter)
+	_, _, effectiveEnd, conditions, params := buildEpisodeQueryComponentsWithActiveCount(filter, true)
 	if allowedEpisodeIDs != nil {
 		normalized := make([]string, 0, len(allowedEpisodeIDs))
 		for _, value := range allowedEpisodeIDs {
@@ -325,12 +341,11 @@ func (s *Store) QueryEpisodes(query string, filter EpisodeQueryFilter, limit int
 	}
 
 	phrase, tokens := s.tokenizeEpisodeQuery(query)
-	selectScoreSQL := "0.0 AS lexical_score"
-	orderSQL := fmt.Sprintf("%s DESC, e.updated_at DESC", effectiveEnd)
-	selectParams := make([]any, 0, 4+8*len(tokens))
-	queryParams := make([]any, 0, 4*len(tokens))
-	effectiveStart := "COALESCE(e.event_time_start, e.event_time_end, e.updated_at)"
-	_ = effectiveStart
+
+	var (
+		sqlQuery    string
+		finalParams []any
+	)
 
 	if phrase != "" {
 		titleExpr := "LOWER(COALESCE(e.title, ''))"
@@ -339,59 +354,112 @@ func (s *Store) QueryEpisodes(query string, filter EpisodeQueryFilter, limit int
 		participantsExpr := "LOWER(COALESCE(e.participants_json, ''))"
 
 		phraseLike := "%" + phrase + "%"
-		scoreParts := []string{
+		phraseScoreParts := []string{
 			fmt.Sprintf("CASE WHEN %s LIKE ? THEN 6.0 ELSE 0.0 END", titleExpr),
 			fmt.Sprintf("CASE WHEN %s LIKE ? THEN 4.5 ELSE 0.0 END", keywordsExpr),
 			fmt.Sprintf("CASE WHEN %s LIKE ? THEN 3.0 ELSE 0.0 END", summaryExpr),
 			fmt.Sprintf("CASE WHEN %s LIKE ? THEN 2.0 ELSE 0.0 END", participantsExpr),
 		}
-		selectParams = append(selectParams, phraseLike, phraseLike, phraseLike, phraseLike)
+		phraseParams := []any{phraseLike, phraseLike, phraseLike, phraseLike}
 
-		tokenPredicates := make([]string, 0, len(tokens))
-		for _, token := range tokens {
-			like := "%" + token + "%"
-			tokenAny := fmt.Sprintf("(%s LIKE ? OR %s LIKE ? OR %s LIKE ? OR %s LIKE ?)",
-				titleExpr, summaryExpr, keywordsExpr, participantsExpr)
-			tokenPredicates = append(tokenPredicates, tokenAny)
-			queryParams = append(queryParams, like, like, like, like)
+		if len(tokens) > 0 {
+			tokenScoreCols := make([]string, 0, len(tokens))
+			tokenSelectParams := make([]any, 0, 4*len(tokens))
+			tokenPredicates := make([]string, 0, len(tokens))
+			queryParams := make([]any, 0, 4*len(tokens))
+			outerScoreParts := make([]string, 0, len(phraseScoreParts)+len(tokens))
+			outerScoreParts = append(outerScoreParts, phraseScoreParts...)
 
-			scoreParts = append(scoreParts, fmt.Sprintf("(%s + %s)",
-				fmt.Sprintf("CASE WHEN %s LIKE ? THEN 3.0 ELSE 0.0 END", titleExpr),
-				fmt.Sprintf("CASE WHEN %s LIKE ? THEN 2.5 ELSE 0.0 END + %s + %s + CASE WHEN %s THEN 2.0 ELSE 0.0 END",
-					keywordsExpr,
-					fmt.Sprintf("CASE WHEN %s LIKE ? THEN 2.0 ELSE 0.0 END", summaryExpr),
-					fmt.Sprintf("CASE WHEN %s LIKE ? THEN 1.5 ELSE 0.0 END", participantsExpr),
-					tokenAny,
-				),
-			))
-			selectParams = append(selectParams, like, like, like, like, like, like, like, like)
-		}
-		if len(tokenPredicates) > 0 {
+			for i, token := range tokens {
+				like := "%" + token + "%"
+				tokenAny := fmt.Sprintf("(%s LIKE ? OR %s LIKE ? OR %s LIKE ? OR %s LIKE ?)",
+					titleExpr, summaryExpr, keywordsExpr, participantsExpr)
+				tokenPredicates = append(tokenPredicates, tokenAny)
+				queryParams = append(queryParams, like, like, like, like)
+
+				alias := fmt.Sprintf("_tok_%d", i)
+				tokenScoreCols = append(tokenScoreCols, fmt.Sprintf(
+					"(CASE WHEN %s LIKE ? THEN 3.0 ELSE 0.0 END + CASE WHEN %s LIKE ? THEN 2.5 ELSE 0.0 END + CASE WHEN %s LIKE ? THEN 2.0 ELSE 0.0 END + CASE WHEN %s LIKE ? THEN 1.5 ELSE 0.0 END) AS %s",
+					titleExpr, keywordsExpr, summaryExpr, participantsExpr, alias,
+				))
+				tokenSelectParams = append(tokenSelectParams, like, like, like, like)
+				outerScoreParts = append(outerScoreParts, fmt.Sprintf("CASE WHEN matched.%s > 0.0 THEN matched.%s + 2.0 ELSE 0.0 END", alias, alias))
+			}
+
 			conditions = append(conditions, "("+strings.Join(tokenPredicates, " OR ")+")")
+			whereSQL := "WHERE " + strings.Join(conditions, " AND ")
+			orderSQL := fmt.Sprintf("lexical_score DESC, %s DESC, e.updated_at DESC", effectiveEnd)
+			sqlQuery = fmt.Sprintf(`WITH matched AS MATERIALIZED (
+					SELECT e.episode_id, %s
+					FROM episodes e
+					%s
+					%s
+				)
+				SELECT e.*, (%s) AS lexical_score
+				FROM matched
+				JOIN episodes e ON e.episode_id = matched.episode_id
+				ORDER BY %s
+				LIMIT ?`,
+				strings.Join(tokenScoreCols, ", "),
+				episodeActiveCountJoinSQL,
+				whereSQL,
+				strings.Join(outerScoreParts, " + "),
+				orderSQL,
+			)
+			finalParams = make([]any, 0, len(tokenSelectParams)+len(params)+len(queryParams)+len(phraseParams)+1)
+			finalParams = append(finalParams, tokenSelectParams...)
+			finalParams = append(finalParams, params...)
+			finalParams = append(finalParams, queryParams...)
+			finalParams = append(finalParams, phraseParams...)
+			finalParams = append(finalParams, safeLimit)
+		} else {
+			whereSQL := ""
+			if len(conditions) > 0 {
+				whereSQL = "WHERE " + strings.Join(conditions, " AND ")
+			}
+			orderSQL := fmt.Sprintf("lexical_score DESC, %s DESC, e.updated_at DESC", effectiveEnd)
+			sqlQuery = fmt.Sprintf(`SELECT e.*, (%s) AS lexical_score
+				FROM episodes e
+				%s
+				%s
+				ORDER BY %s
+				LIMIT ?`,
+				strings.Join(phraseScoreParts, " + "),
+				episodeActiveCountJoinSQL,
+				whereSQL,
+				orderSQL,
+			)
+			finalParams = make([]any, 0, len(phraseParams)+len(params)+1)
+			finalParams = append(finalParams, phraseParams...)
+			finalParams = append(finalParams, params...)
+			finalParams = append(finalParams, safeLimit)
 		}
-		selectScoreSQL = fmt.Sprintf("(%s) AS lexical_score", strings.Join(scoreParts, " + "))
-		orderSQL = fmt.Sprintf("lexical_score DESC, %s DESC, e.updated_at DESC", effectiveEnd)
+	} else {
+		whereSQL := ""
+		if len(conditions) > 0 {
+			whereSQL = "WHERE " + strings.Join(conditions, " AND ")
+		}
+		orderSQL := fmt.Sprintf("%s DESC, e.updated_at DESC", effectiveEnd)
+		sqlQuery = fmt.Sprintf(`SELECT e.*, 0.0 AS lexical_score
+			FROM episodes e
+			%s
+			%s
+			ORDER BY %s
+			LIMIT ?`,
+			episodeActiveCountJoinSQL,
+			whereSQL,
+			orderSQL,
+		)
+		finalParams = make([]any, 0, len(params)+1)
+		finalParams = append(finalParams, params...)
+		finalParams = append(finalParams, safeLimit)
 	}
-
-	whereSQL := ""
-	if len(conditions) > 0 {
-		whereSQL = "WHERE " + strings.Join(conditions, " AND ")
-	}
-	finalParams := make([]any, 0, len(selectParams)+len(params)+len(queryParams)+1)
-	finalParams = append(finalParams, selectParams...)
-	finalParams = append(finalParams, params...)
-	finalParams = append(finalParams, queryParams...)
-	finalParams = append(finalParams, safeLimit)
 
 	c, err := s.ResolveConn(conn)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.Query(fmt.Sprintf(`SELECT e.*, %s
-		FROM episodes e
-		%s
-		ORDER BY %s
-		LIMIT ?`, selectScoreSQL, whereSQL, orderSQL), finalParams...)
+	rows, err := c.Query(sqlQuery, finalParams...)
 	if err != nil {
 		return nil, err
 	}

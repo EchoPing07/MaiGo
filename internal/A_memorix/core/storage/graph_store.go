@@ -114,8 +114,9 @@ type GraphStore struct {
 	graphRevision int64
 	nodeRevision  int64
 
-	edgeHashMap   map[edgeKey]map[string]struct{}
-	edgeHashOrder []edgeKey
+	edgeHashMap         map[edgeKey]map[string]struct{}
+	edgeHashOrder       []edgeKey
+	offMatrixEdgeHashes map[edgeKey]struct{}
 }
 
 // NewGraphStore 创建图存储，matrixFormat 非法时回退为 CSR
@@ -329,16 +330,30 @@ func (g *GraphStore) AddEdges(edges []Edge, weights []float64, relationHashes []
 		for i, entry := range updates {
 			row := int(updatesRow[i])
 			col := int(entry.col)
+			key := edgeKey{src: updatesRow[i], dst: entry.col}
 			if g.adjacency.get(row, col) != entry.weight {
 				graphChanged = true
 				g.adjacency.set(row, col, entry.weight)
 			}
+			if entry.weight == 0 {
+				if _, exists := g.edgeHashMap[key]; exists {
+					g.markOffMatrixEdgeHash(key)
+				}
+			} else if len(g.offMatrixEdgeHashes) > 0 {
+				delete(g.offMatrixEdgeHashes, key)
+			}
 		}
 	} else if g.adjacency.numEdges() == 0 {
 		for i, entry := range updates {
+			key := edgeKey{src: updatesRow[i], dst: entry.col}
 			if entry.weight != 0 {
 				graphChanged = true
 				g.adjacency.setRaw(int(updatesRow[i]), int(entry.col), entry.weight)
+				if len(g.offMatrixEdgeHashes) > 0 {
+					delete(g.offMatrixEdgeHashes, key)
+				}
+			} else if _, exists := g.edgeHashMap[key]; exists {
+				g.markOffMatrixEdgeHash(key)
 			}
 		}
 	} else {
@@ -354,10 +369,22 @@ func (g *GraphStore) AddEdges(edges []Edge, weights []float64, relationHashes []
 			graphChanged = true
 			for i, entry := range updates {
 				if changed[i] {
+					key := edgeKey{src: updatesRow[i], dst: entry.col}
 					g.adjacency.set(int(updatesRow[i]), int(entry.col), entry.weight)
+					if entry.weight == 0 {
+						if _, exists := g.edgeHashMap[key]; exists {
+							g.markOffMatrixEdgeHash(key)
+						}
+					} else if len(g.offMatrixEdgeHashes) > 0 {
+						delete(g.offMatrixEdgeHashes, key)
+					}
 				}
 			}
+			beforeEliminate := g.adjacency.numEdges()
 			g.adjacency.eliminateZeros()
+			if g.adjacency.numEdges() != beforeEliminate && len(g.edgeHashMap) > 0 {
+				g.rebuildOffMatrixEdgeHashes()
+			}
 		}
 	}
 
@@ -480,6 +507,26 @@ func (g *GraphStore) DeleteNodes(nodes []string) int {
 		newOrder = append(newOrder, newKey)
 	}
 
+	var newOffMatrix map[edgeKey]struct{}
+	if len(g.offMatrixEdgeHashes) > 0 {
+		newOffMatrix = make(map[edgeKey]struct{}, len(g.offMatrixEdgeHashes))
+		for key := range g.offMatrixEdgeHashes {
+			if key.src < 0 || key.dst < 0 || int(key.src) >= len(g.nodes) || int(key.dst) >= len(g.nodes) {
+				continue
+			}
+			if oldToNew[key.src] < 0 || oldToNew[key.dst] < 0 {
+				continue
+			}
+			newKey := edgeKey{src: int32(oldToNew[key.src]), dst: int32(oldToNew[key.dst])}
+			if _, ok := newEdgeMap[newKey]; ok {
+				newOffMatrix[newKey] = struct{}{}
+			}
+		}
+		if len(newOffMatrix) == 0 {
+			newOffMatrix = nil
+		}
+	}
+
 	g.nodes = newNodes
 	g.nodeToIdx = newIndex
 	g.nodeAttrs = newAttrs
@@ -487,6 +534,7 @@ func (g *GraphStore) DeleteNodes(nodes []string) int {
 	g.adjacencyT = nil
 	g.edgeHashMap = newEdgeMap
 	g.edgeHashOrder = newOrder
+	g.offMatrixEdgeHashes = newOffMatrix
 	g.adjacencyDirty = true
 	g.saliencyCache = nil
 	g.recordGraphChange(true)
@@ -515,21 +563,56 @@ func (g *GraphStore) DeleteEdges(edges []Edge) int {
 
 	deleted := 0
 	if g.adjacency != nil && len(toDelete) > 0 {
-		oldAdjacency := g.adjacency
-		newAdjacency := newSparseMatrix(oldAdjacency.size)
-		for row := 0; row < oldAdjacency.size; row++ {
-			for _, entry := range oldAdjacency.rows[row] {
-				if _, hit := toDelete[edgeKey{src: int32(row), dst: entry.col}]; hit {
+		affectedRows := make(map[int32]struct{}, len(toDelete))
+		for key := range toDelete {
+			if key.src >= 0 && int(key.src) < g.adjacency.size {
+				affectedRows[key.src] = struct{}{}
+			}
+		}
+		for row32 := range affectedRows {
+			row := int(row32)
+			entries := g.adjacency.rows[row]
+			if len(entries) == 0 {
+				continue
+			}
+			kept := entries[:0]
+			for _, entry := range entries {
+				if _, hit := toDelete[edgeKey{src: row32, dst: entry.col}]; hit {
 					deleted++
 					continue
 				}
-				newAdjacency.setRaw(row, int(entry.col), entry.weight)
+				kept = append(kept, entry)
+			}
+			if len(kept) == 0 {
+				g.adjacency.rows[row] = nil
+			} else {
+				g.adjacency.rows[row] = kept
 			}
 		}
-		g.adjacency = newAdjacency
+		g.adjacency.entryCount -= deleted
+		if deleted > 0 {
+			g.adjacencyT = nil
+		}
 	}
+	removedHashes := false
 	for key := range toDelete {
-		g.removeEdgeHash(key)
+		if _, ok := g.edgeHashMap[key]; ok {
+			delete(g.edgeHashMap, key)
+			removedHashes = true
+		}
+		if len(g.offMatrixEdgeHashes) > 0 {
+			delete(g.offMatrixEdgeHashes, key)
+		}
+	}
+	if removedHashes && len(g.edgeHashOrder) > 0 {
+		keptOrder := g.edgeHashOrder[:0]
+		for _, key := range g.edgeHashOrder {
+			if _, hit := toDelete[key]; hit {
+				continue
+			}
+			keptOrder = append(keptOrder, key)
+		}
+		g.edgeHashOrder = keptOrder
 	}
 
 	g.totalEdgesDeleted += int64(deleted)
@@ -630,6 +713,7 @@ func (g *GraphStore) Clear() {
 	g.saliencyCache = nil
 	g.edgeHashMap = map[edgeKey]map[string]struct{}{}
 	g.edgeHashOrder = nil
+	g.offMatrixEdgeHashes = nil
 	g.totalNodesAdded = 0
 	g.totalEdgesAdded = 0
 	g.totalNodesDeleted = 0
@@ -639,19 +723,58 @@ func (g *GraphStore) Clear() {
 	}
 }
 
+// hasAdjacencyEntry 判断边键是否存在于邻接矩阵存储项中
+func (g *GraphStore) hasAdjacencyEntry(key edgeKey) bool {
+	if g.adjacency == nil || key.src < 0 || key.dst < 0 || int(key.src) >= g.adjacency.size || int(key.dst) >= g.adjacency.size {
+		return false
+	}
+	_, ok := g.adjacency.findEntry(int(key.src), key.dst)
+	return ok
+}
+
+// markOffMatrixEdgeHash 记录不在邻接矩阵中的边关系哈希键
+func (g *GraphStore) markOffMatrixEdgeHash(key edgeKey) {
+	if g.offMatrixEdgeHashes == nil {
+		g.offMatrixEdgeHashes = make(map[edgeKey]struct{})
+	}
+	g.offMatrixEdgeHashes[key] = struct{}{}
+}
+
+// rebuildOffMatrixEdgeHashes 重建不在邻接矩阵中的边关系哈希键集合
+func (g *GraphStore) rebuildOffMatrixEdgeHashes() {
+	g.offMatrixEdgeHashes = nil
+	for _, key := range g.edgeHashOrder {
+		if _, ok := g.edgeHashMap[key]; !ok {
+			continue
+		}
+		if !g.hasAdjacencyEntry(key) {
+			g.markOffMatrixEdgeHash(key)
+		}
+	}
+}
+
 // addEdgeHash 记录边关系哈希并保持首次插入顺序
 func (g *GraphStore) addEdgeHash(key edgeKey, hash string) {
+	if len(g.edgeHashMap) == 0 && len(g.offMatrixEdgeHashes) > 0 {
+		g.offMatrixEdgeHashes = nil
+	}
 	hashes, ok := g.edgeHashMap[key]
 	if !ok {
 		hashes = make(map[string]struct{})
 		g.edgeHashMap[key] = hashes
 		g.edgeHashOrder = append(g.edgeHashOrder, key)
+		if !g.hasAdjacencyEntry(key) {
+			g.markOffMatrixEdgeHash(key)
+		}
 	}
 	hashes[hash] = struct{}{}
 }
 
 // removeEdgeHash 删除边键及其关系哈希
 func (g *GraphStore) removeEdgeHash(key edgeKey) {
+	if len(g.offMatrixEdgeHashes) > 0 {
+		delete(g.offMatrixEdgeHashes, key)
+	}
 	if _, ok := g.edgeHashMap[key]; !ok {
 		return
 	}

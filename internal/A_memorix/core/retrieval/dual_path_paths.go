@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 
+	"MaiGo/internal/A_memorix/core/storage"
+
 	"go.uber.org/zap"
 )
 
@@ -140,7 +142,9 @@ func (r *DualPathRetriever) retrieveRelationsOnly(ctx context.Context, query str
 		if err != nil {
 			return nil, err
 		}
+		seenEntities := make(map[string]struct{}, len(ids))
 		seenRelations := map[string]struct{}{}
+		relationRows := map[string]map[string]any{}
 		relationScores := map[string]float64{}
 		relationPivots := map[string]string{}
 		relationOrder := make([]string, 0, len(ids))
@@ -153,6 +157,10 @@ func (r *DualPathRetriever) retrieveRelationsOnly(ctx context.Context, query str
 				continue
 			}
 			entityName := stringFromMap(entity, "name")
+			if _, queried := seenEntities[entityName]; queried {
+				continue
+			}
+			seenEntities[entityName] = struct{}{}
 			relatedRelations, err := r.metadataStore.GetRelations(entityName, "", "", false)
 			if err != nil {
 				return nil, err
@@ -173,6 +181,7 @@ func (r *DualPathRetriever) retrieveRelationsOnly(ctx context.Context, query str
 					continue
 				}
 				seenRelations[relationHash] = struct{}{}
+				relationRows[relationHash] = relation
 				relationScores[relationHash] = scores[index]
 				relationPivots[relationHash] = entityName
 				relationOrder = append(relationOrder, relationHash)
@@ -186,10 +195,7 @@ func (r *DualPathRetriever) retrieveRelationsOnly(ctx context.Context, query str
 		for _, hashValue := range relationOrder {
 			relationScoresOrdered = append(relationScoresOrdered, relationScores[hashValue])
 		}
-		vectorResults, err = r.buildRelationResultsFromIDs(relationOrder, relationScoresOrdered, "relation_search (via entity)", temporal, pivotMetadata, scope)
-		if err != nil {
-			return nil, err
-		}
+		vectorResults = r.buildRelationResultsFromMap(relationOrder, relationScoresOrdered, relationRows, "relation_search (via entity)", temporal, pivotMetadata, scope)
 	}
 
 	sparseResults := []RetrievalResult{}
@@ -214,6 +220,84 @@ func (r *DualPathRetriever) retrieveRelationsOnly(ctx context.Context, query str
 		results = sparseResults
 	}
 	return sliceTopK(results, topK), nil
+}
+
+// buildRelationResultsFromMap 使用已加载的关系行映射按顺序构造关系检索结果
+func (r *DualPathRetriever) buildRelationResultsFromMap(
+	hashValues []string,
+	scores []float64,
+	relationMap map[string]map[string]any,
+	source string,
+	temporal *TemporalQueryOptions,
+	extraMetadataByHash map[string]map[string]any,
+	scope *RetrievalScope,
+) []RetrievalResult {
+	supportingTimeMeta := map[string]map[string]any{}
+	if temporal != nil {
+		mapKeys := make([]string, 0, len(relationMap))
+		for hashValue := range relationMap {
+			mapKeys = append(mapKeys, hashValue)
+		}
+		supportingTimeMeta = r.bestSupportingTimeMetaBatch(mapKeys, temporal)
+	}
+
+	results := make([]RetrievalResult, 0, len(hashValues))
+	seen := make(map[string]struct{}, len(hashValues))
+	limit := len(hashValues)
+	if len(scores) < limit {
+		limit = len(scores)
+	}
+	for index := 0; index < limit; index++ {
+		hashValue := hashValues[index]
+		if _, exists := seen[hashValue]; exists {
+			continue
+		}
+		relation, exists := relationMap[hashValue]
+		if !exists || relation == nil {
+			continue
+		}
+		if scope != nil {
+			if _, visible := scope.RelationIDs[hashValue]; !visible {
+				continue
+			}
+		}
+		var relationTimeMeta map[string]any
+		if temporal != nil {
+			relationTimeMeta = supportingTimeMeta[hashValue]
+			if relationTimeMeta == nil {
+				continue
+			}
+		}
+		seen[hashValue] = struct{}{}
+		var confidence any = 1.0
+		if value, exists := relation["confidence"]; exists {
+			confidence = value
+		}
+		metadata := map[string]any{
+			"subject":    relation["subject"],
+			"predicate":  relation["predicate"],
+			"object":     relation["object"],
+			"confidence": confidence,
+			"time_meta":  relationTimeMeta,
+		}
+		if extraMetadataByHash != nil {
+			for key, value := range extraMetadataByHash[hashValue] {
+				metadata[key] = value
+			}
+		}
+		results = append(results, RetrievalResult{
+			HashValue:  hashValue,
+			Content:    stringFromMap(relation, "subject") + " " + stringFromMap(relation, "predicate") + " " + stringFromMap(relation, "object"),
+			Score:      scores[index],
+			ResultType: "relation",
+			Source:     source,
+			Metadata:   metadata,
+		})
+	}
+	if temporal != nil {
+		return r.sortResultsWithTemporal(results, temporal)
+	}
+	return results
 }
 
 // retrieveDualPath 对齐 _retrieve_dual_path
@@ -470,6 +554,7 @@ func (r *DualPathRetriever) collectMixedCandidates(queryEmbedding []float32, tem
 	relCandidates := []RetrievalResult{}
 	seenPara := map[string]struct{}{}
 	seenRel := map[string]struct{}{}
+	relationShadowedByParagraph := false
 
 	for index, hashValue := range ids {
 		if index >= len(scores) {
@@ -483,6 +568,9 @@ func (r *DualPathRetriever) collectMixedCandidates(queryEmbedding []float32, tem
 			}
 		}
 		if hasParagraph && paragraph != nil {
+			if _, hasRel := relationMap[hashValue]; hasRel {
+				relationShadowedByParagraph = true
+			}
 			if _, seen := seenPara[hashValue]; !seen {
 				if temporal != nil && !r.isTemporalMatch(paragraph, temporal) {
 					continue
@@ -552,13 +640,27 @@ func (r *DualPathRetriever) collectMixedCandidates(queryEmbedding []float32, tem
 		relCandidates = r.sortResultsWithTemporal(relCandidates, temporal)
 	}
 
-	paraBackfill, err := r.searchParagraphs(queryEmbedding, paraTopK, temporal, scope)
-	if err != nil {
-		return nil, nil, err
+	multiplier := 1
+	if temporal != nil {
+		multiplier = max(1, temporal.CandidateMultiplier)
 	}
-	relBackfill, err := r.searchRelations(queryEmbedding, relTopK, temporal, scope)
-	if err != nil {
-		return nil, nil, err
+	paraBackfillK := r.capTemporalScanK(paraTopK*multiplier, temporal)
+	relBackfillK := r.capTemporalScanK(relTopK*multiplier, temporal)
+	_, isDeterministicStore := r.vectorStore.(*storage.VectorStore)
+
+	var paraBackfill []RetrievalResult
+	if !(scope == nil && isDeterministicStore && candidateK >= paraBackfillK) {
+		paraBackfill, err = r.searchParagraphs(queryEmbedding, paraTopK, temporal, scope)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	var relBackfill []RetrievalResult
+	if !(scope == nil && isDeterministicStore && candidateK >= relBackfillK && !relationShadowedByParagraph) {
+		relBackfill, err = r.searchRelations(queryEmbedding, relTopK, temporal, scope)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	paraResults := r.mergeBackfilledResults(paraCandidates, paraBackfill, paraTopK)
 	relResults := r.mergeBackfilledResults(relCandidates, relBackfill, relTopK)

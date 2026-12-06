@@ -2,7 +2,9 @@ package imagememory
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"MaiGo/internal/A_memorix/core/storage"
@@ -179,42 +181,76 @@ func (r *ImageMemoryRuntime) Search(ctx context.Context, request SearchRequest) 
 	if len(ordered) < limit {
 		limit = len(ordered)
 	}
+	selectedHits := ordered[:limit]
+	hitAssetIDs := make([]string, 0, len(selectedHits))
+	allOccurrenceIDs := make([]string, 0, len(selectedHits))
+	occToAsset := make(map[string]string)
+	for _, hit := range selectedHits {
+		assetID := rowString(hit, "asset_id")
+		hitAssetIDs = append(hitAssetIDs, assetID)
+		for _, occurrence := range occurrencesByAsset[assetID] {
+			occID := rowString(occurrence, "occurrence_id")
+			if occID == "" {
+				continue
+			}
+			allOccurrenceIDs = append(allOccurrenceIDs, occID)
+			occToAsset[occID] = assetID
+		}
+	}
+
+	assetsByID, assetErr := r.batchGetImageAssets(hitAssetIDs)
+	if assetErr != nil {
+		return nil, assetErr
+	}
+	allLinks, linkErr := r.batchListImageMemoryLinks(allOccurrenceIDs)
+	if linkErr != nil {
+		return nil, linkErr
+	}
+	targetContents, contentErr := r.batchTargetContents(allLinks)
+	if contentErr != nil {
+		return nil, contentErr
+	}
+	allObservations, observationErr := r.batchListImageObservations(allOccurrenceIDs)
+	if observationErr != nil {
+		return nil, observationErr
+	}
+
+	linksByAsset := make(map[string][]map[string]any, len(selectedHits))
+	for _, link := range allLinks {
+		if assetID, ok := occToAsset[rowString(link, "occurrence_id")]; ok {
+			linksByAsset[assetID] = append(linksByAsset[assetID], link)
+		}
+	}
+	observationsByAsset := make(map[string][]map[string]any, len(selectedHits))
+	for _, observation := range allObservations {
+		if assetID, ok := occToAsset[rowString(observation, "occurrence_id")]; ok {
+			observationsByAsset[assetID] = append(observationsByAsset[assetID], observation)
+		}
+	}
+
 	expanded := make([]map[string]any, 0, limit)
 	relatedCount := 0
-	for _, hit := range ordered[:limit] {
+	for _, hit := range selectedHits {
 		assetID := rowString(hit, "asset_id")
-		asset, assetErr := r.metadataStore.GetImageAsset(assetID)
-		if assetErr != nil {
-			return nil, assetErr
-		}
+		asset := assetsByID[assetID]
 		if asset == nil {
 			asset = map[string]any{}
 		}
 		occurrences := occurrencesByAsset[assetID]
-		occurrenceIDs := make([]string, 0, len(occurrences))
-		for _, occurrence := range occurrences {
-			occurrenceIDs = append(occurrenceIDs, rowString(occurrence, "occurrence_id"))
-		}
-		links, linkErr := r.metadataStore.ListImageMemoryLinks(occurrenceIDs)
-		if linkErr != nil {
-			return nil, linkErr
-		}
+		links := linksByAsset[assetID]
 		related := make([]map[string]any, 0, len(links))
 		for _, link := range links {
-			content, contentErr := r.targetContent(rowString(link, "target_type"), rowString(link, "target_id"))
-			if contentErr != nil {
-				return nil, contentErr
-			}
-			if content != nil {
+			key := [2]string{rowString(link, "target_type"), rowString(link, "target_id")}
+			if content := targetContents[key]; content != nil {
 				item := map[string]any{}
 				mergeMaps(item, content)
 				item["link_kind"] = rowString(link, "link_kind")
 				related = append(related, item)
 			}
 		}
-		observations, observationErr := r.metadataStore.ListImageObservations(occurrenceIDs)
-		if observationErr != nil {
-			return nil, observationErr
+		observations := observationsByAsset[assetID]
+		if observations == nil {
+			observations = []map[string]any{}
 		}
 		item := map[string]any{}
 		mergeMaps(item, hit)
@@ -253,15 +289,9 @@ func (r *ImageMemoryRuntime) Get(assetID string, chatIDs []string) (map[string]a
 	if asset == nil || rowString(asset, "status") != "active" {
 		return map[string]any{"success": false, "error": "图片不存在"}, nil
 	}
-	visible, err := r.metadataStore.ListVisibleImageOccurrences(chatIDs, "")
+	occurrences, err := r.listVisibleImageOccurrencesForAsset(assetID, chatIDs)
 	if err != nil {
 		return nil, err
-	}
-	occurrences := make([]map[string]any, 0, len(visible))
-	for _, occurrence := range visible {
-		if rowString(occurrence, "asset_id") == assetID {
-			occurrences = append(occurrences, occurrence)
-		}
 	}
 	if chatIDs != nil && len(occurrences) == 0 {
 		return map[string]any{"success": false, "error": "当前范围不可见该图片"}, nil
@@ -270,20 +300,21 @@ func (r *ImageMemoryRuntime) Get(assetID string, chatIDs []string) (map[string]a
 	for _, occurrence := range occurrences {
 		occurrenceIDs = append(occurrenceIDs, rowString(occurrence, "occurrence_id"))
 	}
-	links, err := r.metadataStore.ListImageMemoryLinks(occurrenceIDs)
+	links, err := r.batchListImageMemoryLinks(occurrenceIDs)
 	if err != nil {
 		return nil, err
 	}
-	observations, err := r.metadataStore.ListImageObservations(occurrenceIDs)
+	observations, err := r.batchListImageObservations(occurrenceIDs)
+	if err != nil {
+		return nil, err
+	}
+	targetContents, err := r.batchTargetContents(links)
 	if err != nil {
 		return nil, err
 	}
 	enrichedLinks := make([]map[string]any, 0, len(links))
 	for _, link := range links {
-		content, contentErr := r.targetContent(rowString(link, "target_type"), rowString(link, "target_id"))
-		if contentErr != nil {
-			return nil, contentErr
-		}
+		content := targetContents[[2]string{rowString(link, "target_type"), rowString(link, "target_id")}]
 		item := map[string]any{}
 		mergeMaps(item, link)
 		item["memory"] = content
@@ -296,6 +327,218 @@ func (r *ImageMemoryRuntime) Get(assetID string, chatIDs []string) (map[string]a
 		"observations": observations,
 		"links":        enrichedLinks,
 	}, nil
+}
+
+const imageSQLBatchSize = 900
+
+func imageSQLPlaceholders(count int) string {
+	if count <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", count), ",")
+}
+
+func (r *ImageMemoryRuntime) listVisibleImageOccurrencesForAsset(assetID string, chatIDs []string) ([]map[string]any, error) {
+	query := `
+		SELECT occurrence.*
+		FROM image_occurrences AS occurrence
+		JOIN image_assets AS asset ON asset.asset_id = occurrence.asset_id
+		WHERE occurrence.status = 'active' AND asset.status = 'active' AND occurrence.asset_id = ?
+	`
+	params := make([]any, 0, 4)
+	params = append(params, assetID)
+	if chatIDs != nil {
+		tokens := make([]string, 0, len(chatIDs))
+		seen := make(map[string]struct{}, len(chatIDs))
+		for _, item := range chatIDs {
+			token := strings.TrimSpace(item)
+			if token == "" {
+				continue
+			}
+			if _, ok := seen[token]; ok {
+				continue
+			}
+			seen[token] = struct{}{}
+			tokens = append(tokens, token)
+		}
+		clauses := []string{"occurrence.scope_type = 'global'"}
+		if len(tokens) > 0 {
+			for start := 0; start < len(tokens); start += imageSQLBatchSize {
+				end := start + imageSQLBatchSize
+				if end > len(tokens) {
+					end = len(tokens)
+				}
+				chunk := tokens[start:end]
+				clauses = append(clauses, fmt.Sprintf(
+					"(occurrence.scope_type = 'chat' AND occurrence.chat_id IN (%s))",
+					imageSQLPlaceholders(len(chunk))))
+				for _, token := range chunk {
+					params = append(params, token)
+				}
+			}
+		}
+		query += " AND (" + strings.Join(clauses, " OR ") + ")"
+	}
+	query += " ORDER BY COALESCE(occurrence.occurred_at, occurrence.created_at) DESC"
+	rows, err := r.metadataStore.Query(query, params...)
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		return []map[string]any{}, nil
+	}
+	return rows, nil
+}
+
+func (r *ImageMemoryRuntime) batchGetImageAssets(assetIDs []string) (map[string]map[string]any, error) {
+	result := make(map[string]map[string]any, len(assetIDs))
+	unique := make([]string, 0, len(assetIDs))
+	seen := make(map[string]struct{}, len(assetIDs))
+	for _, id := range assetIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(unique); start += imageSQLBatchSize {
+		end := start + imageSQLBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		args := make([]any, len(chunk))
+		for idx, id := range chunk {
+			args[idx] = id
+		}
+		rows, err := r.metadataStore.Query(
+			"SELECT * FROM image_assets WHERE asset_id IN ("+imageSQLPlaceholders(len(chunk))+")",
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			result[rowString(row, "asset_id")] = row
+		}
+	}
+	return result, nil
+}
+
+func (r *ImageMemoryRuntime) batchListImageMemoryLinks(occurrenceIDs []string) ([]map[string]any, error) {
+	if len(occurrenceIDs) == 0 {
+		return []map[string]any{}, nil
+	}
+	if len(occurrenceIDs) <= imageSQLBatchSize {
+		return r.metadataStore.ListImageMemoryLinks(occurrenceIDs)
+	}
+	out := make([]map[string]any, 0)
+	for start := 0; start < len(occurrenceIDs); start += imageSQLBatchSize {
+		end := start + imageSQLBatchSize
+		if end > len(occurrenceIDs) {
+			end = len(occurrenceIDs)
+		}
+		chunk, err := r.metadataStore.ListImageMemoryLinks(occurrenceIDs[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunk...)
+	}
+	return out, nil
+}
+
+func (r *ImageMemoryRuntime) batchListImageObservations(occurrenceIDs []string) ([]map[string]any, error) {
+	if len(occurrenceIDs) == 0 {
+		return []map[string]any{}, nil
+	}
+	if len(occurrenceIDs) <= imageSQLBatchSize {
+		return r.metadataStore.ListImageObservations(occurrenceIDs)
+	}
+	out := make([]map[string]any, 0)
+	for start := 0; start < len(occurrenceIDs); start += imageSQLBatchSize {
+		end := start + imageSQLBatchSize
+		if end > len(occurrenceIDs) {
+			end = len(occurrenceIDs)
+		}
+		chunk, err := r.metadataStore.ListImageObservations(occurrenceIDs[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunk...)
+	}
+	sort.SliceStable(out, func(left, right int) bool {
+		return rowFloat64(out[left], "created_at") < rowFloat64(out[right], "created_at")
+	})
+	return out, nil
+}
+
+func (r *ImageMemoryRuntime) batchTargetContents(links []map[string]any) (map[[2]string]map[string]any, error) {
+	result := make(map[[2]string]map[string]any, len(links))
+	if len(links) == 0 {
+		return result, nil
+	}
+	byType := make(map[string][]string, 4)
+	seen := make(map[[2]string]struct{}, len(links))
+	for _, link := range links {
+		targetType := rowString(link, "target_type")
+		targetID := rowString(link, "target_id")
+		key := [2]string{targetType, targetID}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		byType[targetType] = append(byType[targetType], targetID)
+	}
+	for targetType, ids := range byType {
+		var queryPrefix string
+		var querySuffix string
+		switch targetType {
+		case "paragraph":
+			queryPrefix = "SELECT hash AS id, content FROM paragraphs WHERE hash IN ("
+			querySuffix = ") AND is_deleted=0"
+		case "entity":
+			queryPrefix = "SELECT hash AS id, name AS content FROM entities WHERE hash IN ("
+			querySuffix = ") AND is_deleted=0"
+		case "relation":
+			queryPrefix = "SELECT hash AS id, subject || ' ' || predicate || ' ' || object AS content FROM relations WHERE hash IN ("
+			querySuffix = ") AND is_inactive=0"
+		case "episode":
+			queryPrefix = "SELECT episode_id AS id, summary AS content FROM episodes WHERE episode_id IN ("
+			querySuffix = ")"
+		default:
+			continue
+		}
+		for start := 0; start < len(ids); start += imageSQLBatchSize {
+			end := start + imageSQLBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			chunk := ids[start:end]
+			args := make([]any, len(chunk))
+			for idx, id := range chunk {
+				args[idx] = id
+			}
+			rows, err := r.metadataStore.Query(queryPrefix+imageSQLPlaceholders(len(chunk))+querySuffix, args...)
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range rows {
+				id := rowString(row, "id")
+				result[[2]string{targetType, id}] = map[string]any{
+					"target_type": targetType,
+					"target_id":   id,
+					"content":     pythonStr(row["content"]),
+				}
+			}
+		}
+	}
+	return result, nil
 }
 
 // LinkRequest 对齐 Python link 的关键字参数

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 // 与 Python 一致的错误文案
@@ -30,9 +31,29 @@ type Store struct {
 	dbName  string
 	dbPath  string
 
-	manager   *Manager
-	override  *Conn
-	segmenter Segmenter
+	manager    *Manager
+	override   *Conn
+	segmenter  Segmenter
+	connectGen atomic.Uint64
+}
+
+// WriteVersion 返回当前存储的写版本号，供只读检索缓存判定失效
+func (s *Store) WriteVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	override := s.override
+	manager := s.manager
+	s.mu.Unlock()
+	gen := s.connectGen.Load() << 48
+	if override != nil {
+		return gen ^ override.WriteVersion()
+	}
+	if manager != nil {
+		return gen ^ manager.WriteVersion()
+	}
+	return gen
 }
 
 // NewStore 创建元数据存储，对齐 Python __init__（不立即连接）
@@ -76,6 +97,7 @@ func (s *Store) Connect(dataDir string, enforceSchema bool) error {
 	oldManager := s.manager
 	s.manager = NewManager(dbPath, DefaultTimeout)
 	s.override = nil
+	s.connectGen.Add(1)
 	s.mu.Unlock()
 
 	if oldManager != nil {
@@ -129,6 +151,7 @@ func (s *Store) Close() error {
 	manager := s.manager
 	s.override = nil
 	s.manager = nil
+	s.connectGen.Add(1)
 	s.mu.Unlock()
 
 	var firstErr error
@@ -164,6 +187,7 @@ func (s *Store) Conn() (*Conn, error) {
 func (s *Store) SetConnOverride(c *Conn) {
 	s.mu.Lock()
 	s.override = c
+	s.connectGen.Add(1)
 	s.mu.Unlock()
 }
 

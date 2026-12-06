@@ -221,6 +221,9 @@ func searchScopeIdentity(scope *RetrievalScope) string {
 	if scope == nil {
 		return ""
 	}
+	if scope.Identity != "" {
+		return scope.Identity
+	}
 	digest := sha1.New()
 	groups := []struct {
 		label  string

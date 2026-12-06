@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // PageRankConfig PageRank 配置
@@ -69,11 +70,13 @@ type PersonalizedPageRank struct {
 	totalIterations    int
 	convergenceHistory []int
 
+	matcherMu      sync.RWMutex
 	matcher        QueryEntityMatcher
 	matcherFactory func() QueryEntityMatcher
 	matcherNodes   int
 	matcherRev     uint64
 	matcherBuilt   bool
+	matcherNodeMap map[string]string
 }
 
 // NewPersonalizedPageRank 构造计算器并校验配置
@@ -86,8 +89,12 @@ func NewPersonalizedPageRank(graphStore PageRankGraph, config PageRankConfig) (*
 
 // SetMatcherFactory 注入匹配器工厂；未注入时查询实体匹配返回空
 func (p *PersonalizedPageRank) SetMatcherFactory(factory func() QueryEntityMatcher) {
+	p.matcherMu.Lock()
+	defer p.matcherMu.Unlock()
 	p.matcherFactory = factory
 	p.matcher = nil
+	p.matcherNodeMap = nil
+	p.matcherNodes = 0
 	p.matcherBuilt = false
 }
 
@@ -320,29 +327,54 @@ func CreatePageRankFromGraph(graphStore PageRankGraph, alpha float64, maxIter in
 
 // extractEntitiesFromQuery 对齐 _extract_entities_from_query；按节点 revision 重建匹配器
 func (p *PersonalizedPageRank) extractEntitiesFromQuery(query string) []string {
-	nodes := p.graphStore.GetNodes()
-	if len(nodes) == 0 {
+	if p.graphStore == nil || p.graphStore.NumNodes() == 0 {
 		return []string{}
 	}
 	revision := p.graphStore.NodeRevision()
-	if p.matcher == nil || p.matcherRev != revision {
-		if p.matcherFactory == nil {
+
+	p.matcherMu.RLock()
+	matcher := p.matcher
+	nodeMap := p.matcherNodeMap
+	cachedRev := p.matcherRev
+	hasFactory := p.matcherFactory != nil
+	p.matcherMu.RUnlock()
+
+	if matcher == nil || nodeMap == nil || cachedRev != revision {
+		if !hasFactory {
 			return []string{}
 		}
-		p.matcher = p.matcherFactory()
-		for _, node := range nodes {
-			p.matcher.AddPattern(lowerText(node))
+		p.matcherMu.Lock()
+		revision = p.graphStore.NodeRevision()
+		if p.matcher == nil || p.matcherNodeMap == nil || p.matcherRev != revision {
+			if p.matcherFactory == nil {
+				p.matcherMu.Unlock()
+				return []string{}
+			}
+			nodes := p.graphStore.GetNodes()
+			if len(nodes) == 0 {
+				p.matcherMu.Unlock()
+				return []string{}
+			}
+			newMatcher := p.matcherFactory()
+			newNodeMap := make(map[string]string, len(nodes))
+			for _, node := range nodes {
+				lower := lowerText(node)
+				newMatcher.AddPattern(lower)
+				newNodeMap[lower] = node
+			}
+			newMatcher.Build()
+			p.matcher = newMatcher
+			p.matcherNodeMap = newNodeMap
+			p.matcherNodes = len(nodes)
+			p.matcherRev = revision
+			p.matcherBuilt = true
 		}
-		p.matcher.Build()
-		p.matcherNodes = len(nodes)
-		p.matcherRev = revision
-		p.matcherBuilt = true
+		matcher = p.matcher
+		nodeMap = p.matcherNodeMap
+		p.matcherMu.Unlock()
 	}
-	nodeMap := make(map[string]string, len(nodes))
-	for _, node := range nodes {
-		nodeMap[lowerText(node)] = node
-	}
-	stats := p.matcher.FindAll(lowerText(query))
+
+	stats := matcher.FindAll(lowerText(query))
 	entities := make([]string, 0, len(stats))
 	for lower := range stats {
 		if original, ok := nodeMap[lower]; ok {

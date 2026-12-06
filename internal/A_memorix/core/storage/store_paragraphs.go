@@ -35,7 +35,7 @@ func (s *Store) AddParagraph(content string, vectorIndex *int, source string, me
 	}
 
 	insertErr := s.Transaction(true, func(tx *Tx) error {
-		if _, err := tx.Exec(`INSERT INTO paragraphs
+		res, err := tx.Exec(`INSERT INTO paragraphs
 			(
 				hash, content, vector_index, created_at, updated_at, metadata, source, word_count,
 				event_time, event_time_start, event_time_end, time_granularity, time_confidence,
@@ -56,11 +56,13 @@ func (s *Store) AddParagraph(content string, vectorIndex *int, source string, me
 			normalizedTime["time_granularity"],
 			confidence,
 			string(resolvedType),
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
+		rowid, idErr := res.LastInsertId()
 		s.UpsertParagraphNgramIfReady(hashValue, content, 1, tx.Conn())
-		s.FtsUpsertTokenizedParagraph(hashValue, tx.Conn())
+		s.ftsInsertNewTokenizedParagraph(rowid, idErr == nil, hashValue, content, tx.Conn())
 		if strings.TrimSpace(source) != "" {
 			s.EnqueueEpisodeSourceRebuild(source, "paragraph_added", EpisodeEnqueueOptions{Conn: tx.Conn()})
 		}

@@ -62,7 +62,7 @@ func beginScope(c *Conn, immediate bool) (*Tx, error) {
 		_ = session.Close()
 		return nil, err
 	}
-	view := &Conn{db: c.db, session: session, state: newManagedState()}
+	view := &Conn{db: c.db, session: session, state: newManagedState(), writeVersion: c.writeVersion}
 	view.state.inTx = true
 	return &Tx{conn: view}, nil
 }

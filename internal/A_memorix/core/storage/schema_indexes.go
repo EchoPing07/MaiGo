@@ -449,3 +449,55 @@ const ddlIdxExternalMemoryRefsParagraph = `
 CREATE INDEX IF NOT EXISTS idx_external_memory_refs_paragraph
 ON external_memory_refs(paragraph_hash)
 `
+
+const ddlIdxRelationsSourceParagraph = `
+CREATE INDEX IF NOT EXISTS idx_relations_source_paragraph
+ON relations(source_paragraph)
+`
+
+const ddlIdxRelationsLowerSubjectActive = `
+CREATE INDEX IF NOT EXISTS idx_relations_lower_subject_active
+ON relations(LOWER(subject))
+WHERE is_inactive IS NULL OR is_inactive = 0
+`
+
+const ddlIdxRelationsLowerObjectActive = `
+CREATE INDEX IF NOT EXISTS idx_relations_lower_object_active
+ON relations(LOWER(object))
+WHERE is_inactive IS NULL OR is_inactive = 0
+`
+
+const ddlIdxParagraphsTemporalEffective = `
+CREATE INDEX IF NOT EXISTS idx_paragraphs_temporal_effective
+ON paragraphs(COALESCE(event_time_end, event_time, event_time_start, created_at))
+WHERE is_deleted IS NULL OR is_deleted = 0
+`
+
+// ensureExtraPerformanceIndexes 幂等创建关系与时序热点查询索引
+func (s *Store) ensureExtraPerformanceIndexes(conn *Conn) error {
+	relationColumns, err := tableColumnSet(conn, "relations")
+	if err != nil {
+		return err
+	}
+	paragraphColumns, err := tableColumnSet(conn, "paragraphs")
+	if err != nil {
+		return err
+	}
+	statements := make([]string, 0, 4)
+	if hasAllColumns(relationColumns, "source_paragraph") {
+		statements = append(statements, ddlIdxRelationsSourceParagraph)
+	}
+	if hasAllColumns(relationColumns, "subject", "is_inactive") {
+		statements = append(statements, ddlIdxRelationsLowerSubjectActive)
+	}
+	if hasAllColumns(relationColumns, "object", "is_inactive") {
+		statements = append(statements, ddlIdxRelationsLowerObjectActive)
+	}
+	if hasAllColumns(paragraphColumns, "event_time_end", "event_time", "event_time_start", "created_at", "is_deleted") {
+		statements = append(statements, ddlIdxParagraphsTemporalEffective)
+	}
+	if len(statements) == 0 {
+		return nil
+	}
+	return execAll(conn, statements...)
+}

@@ -298,16 +298,18 @@ func (s *VectorStore) loadLocked(dataDir string, expectedEmbeddingFingerprint ma
 	s.invalidateScanSnapshotLocked()
 
 	// 先按元数据确定行宽，否则 float16 / float32 成对文件无法正确判长
+	var preloadedMeta map[string]any
 	metaExists := false
 	if _, exists, err := statSize(s.metadataPath()); err != nil {
 		return err
 	} else if exists {
 		metaExists = true
-		peeked, readErr := readJSONObject(s.metadataPath())
+		meta, readErr := readJSONObject(s.metadataPath())
 		if readErr != nil {
 			return readErr
 		}
-		s.vectorDtype = storedVectorDtype(peeked)
+		preloadedMeta = meta
+		s.vectorDtype = storedVectorDtype(preloadedMeta)
 	}
 
 	if err := s.recoverInterruptedAppendLocked(); err != nil {
@@ -315,15 +317,6 @@ func (s *VectorStore) loadLocked(dataDir string, expectedEmbeddingFingerprint ma
 	}
 	if err := s.recoverInterruptedCompactionLocked(); err != nil {
 		return err
-	}
-
-	var preloadedMeta map[string]any
-	if metaExists {
-		meta, readErr := readJSONObject(s.metadataPath())
-		if readErr != nil {
-			return readErr
-		}
-		preloadedMeta = meta
 	}
 	if preloadedMeta != nil {
 		storedDimension := int64(s.dimension)

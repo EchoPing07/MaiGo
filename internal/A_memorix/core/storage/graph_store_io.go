@@ -59,15 +59,28 @@ func (g *GraphStore) Save(dataDir string) error {
 		return fmt.Errorf("创建图数据目录失败: %w", err)
 	}
 
-	metadata := g.buildMetadata()
-	generation, err := g.prepareSnapshot(dataDir, metadata)
+	var adjacencyBytes []byte
+	if g.adjacency != nil {
+		var err error
+		adjacencyBytes, err = encodeAdjacencyNPZ(g.adjacency, g.matrixFormat)
+		if err != nil {
+			return err
+		}
+	}
+
+	encodedMeta, err := g.encodeMetadataFields()
+	if err != nil {
+		return fmt.Errorf("序列化图元数据失败: %w", err)
+	}
+
+	generation, err := g.prepareSnapshot(dataDir, encodedMeta, adjacencyBytes)
 	if err != nil {
 		return err
 	}
 
 	matrixPath := filepath.Join(dataDir, graphAdjacencyFile)
 	if g.adjacency != nil {
-		if err := writeAdjacencyNPZ(matrixPath, g.adjacency, g.matrixFormat); err != nil {
+		if err := atomicWriteFile(matrixPath, adjacencyBytes); err != nil {
 			return err
 		}
 	} else if err := os.Remove(matrixPath); err != nil && !os.IsNotExist(err) {
@@ -78,11 +91,9 @@ func (g *GraphStore) Save(dataDir string) error {
 	if err != nil {
 		return err
 	}
-	if !saved {
-		metadata["edge_hash_map"] = g.serializeEdgeHashMap()
-	}
 
-	if err := writeGraphJSONObject(filepath.Join(dataDir, graphMetadataFile), metadata); err != nil {
+	legacyMetaBytes := encodedMeta.renderLegacy(!saved)
+	if err := atomicWriteFile(filepath.Join(dataDir, graphMetadataFile), legacyMetaBytes); err != nil {
 		return fmt.Errorf("保存图元数据失败: %w", err)
 	}
 	if err := activateSnapshot(dataDir, generation); err != nil {
@@ -93,31 +104,156 @@ func (g *GraphStore) Save(dataDir string) error {
 	return nil
 }
 
-// buildMetadata 组装 legacy 图元数据
-func (g *GraphStore) buildMetadata() map[string]any {
-	nodeToIdx := make(map[string]int, len(g.nodeToIdx))
-	for key, value := range g.nodeToIdx {
-		nodeToIdx[key] = value
+// encodedGraphMetadata 预编码图元数据字段，供快照与 legacy 文件共享序列化字节
+type encodedGraphMetadata struct {
+	edgeHashMap       []byte
+	matrixFormat      []byte
+	nodeAttrs         []byte
+	nodeToIdx         []byte
+	nodes             []byte
+	schemaVersion     []byte
+	totalEdgesAdded   []byte
+	totalEdgesDeleted []byte
+	totalNodesAdded   []byte
+	totalNodesDeleted []byte
+}
+
+func encodeGraphJSONField(value any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("  ", "  ")
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
 	}
-	nodeAttrs := make(map[string]map[string]any, len(g.nodeAttrs))
-	for key, value := range g.nodeAttrs {
-		nodeAttrs[key] = value
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+}
+
+func (g *GraphStore) encodeMetadataFields() (*encodedGraphMetadata, error) {
+	var err error
+	out := &encodedGraphMetadata{}
+	nodes := g.nodes
+	if nodes == nil {
+		nodes = []string{}
 	}
-	return map[string]any{
-		"nodes":               append([]string{}, g.nodes...),
-		"node_to_idx":         nodeToIdx,
-		"node_attrs":          nodeAttrs,
-		"matrix_format":       string(g.matrixFormat),
-		"total_nodes_added":   g.totalNodesAdded,
-		"total_edges_added":   g.totalEdgesAdded,
-		"total_nodes_deleted": g.totalNodesDeleted,
-		"total_edges_deleted": g.totalEdgesDeleted,
-		"schema_version":      graphSchemaVersion,
+	nodeToIdx := g.nodeToIdx
+	if nodeToIdx == nil {
+		nodeToIdx = map[string]int{}
 	}
+	nodeAttrs := g.nodeAttrs
+	if nodeAttrs == nil {
+		nodeAttrs = map[string]map[string]any{}
+	}
+	if out.edgeHashMap, err = encodeGraphJSONField(g.serializeEdgeHashMap()); err != nil {
+		return nil, err
+	}
+	if out.matrixFormat, err = encodeGraphJSONField(string(g.matrixFormat)); err != nil {
+		return nil, err
+	}
+	if out.nodeAttrs, err = encodeGraphJSONField(nodeAttrs); err != nil {
+		return nil, err
+	}
+	if out.nodeToIdx, err = encodeGraphJSONField(nodeToIdx); err != nil {
+		return nil, err
+	}
+	if out.nodes, err = encodeGraphJSONField(nodes); err != nil {
+		return nil, err
+	}
+	if out.schemaVersion, err = encodeGraphJSONField(graphSchemaVersion); err != nil {
+		return nil, err
+	}
+	if out.totalEdgesAdded, err = encodeGraphJSONField(g.totalEdgesAdded); err != nil {
+		return nil, err
+	}
+	if out.totalEdgesDeleted, err = encodeGraphJSONField(g.totalEdgesDeleted); err != nil {
+		return nil, err
+	}
+	if out.totalNodesAdded, err = encodeGraphJSONField(g.totalNodesAdded); err != nil {
+		return nil, err
+	}
+	if out.totalNodesDeleted, err = encodeGraphJSONField(g.totalNodesDeleted); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (m *encodedGraphMetadata) renderSnapshot(generation string, hasAdjacency bool) ([]byte, error) {
+	hasAdjBytes, err := encodeGraphJSONField(hasAdjacency)
+	if err != nil {
+		return nil, err
+	}
+	genBytes, err := encodeGraphJSONField(generation)
+	if err != nil {
+		return nil, err
+	}
+	totalLen := 256 + len(m.edgeHashMap) + len(m.matrixFormat) + len(m.nodeAttrs) + len(m.nodeToIdx) + len(m.nodes) + len(genBytes)
+	var buf bytes.Buffer
+	buf.Grow(totalLen)
+	buf.WriteString("{\n  \"edge_hash_map\": ")
+	buf.Write(m.edgeHashMap)
+	buf.WriteString(",\n  \"has_adjacency\": ")
+	buf.Write(hasAdjBytes)
+	buf.WriteString(",\n  \"matrix_format\": ")
+	buf.Write(m.matrixFormat)
+	buf.WriteString(",\n  \"node_attrs\": ")
+	buf.Write(m.nodeAttrs)
+	buf.WriteString(",\n  \"node_to_idx\": ")
+	buf.Write(m.nodeToIdx)
+	buf.WriteString(",\n  \"nodes\": ")
+	buf.Write(m.nodes)
+	buf.WriteString(",\n  \"schema_version\": ")
+	buf.Write(m.schemaVersion)
+	buf.WriteString(",\n  \"snapshot_generation\": ")
+	buf.Write(genBytes)
+	buf.WriteString(",\n  \"total_edges_added\": ")
+	buf.Write(m.totalEdgesAdded)
+	buf.WriteString(",\n  \"total_edges_deleted\": ")
+	buf.Write(m.totalEdgesDeleted)
+	buf.WriteString(",\n  \"total_nodes_added\": ")
+	buf.Write(m.totalNodesAdded)
+	buf.WriteString(",\n  \"total_nodes_deleted\": ")
+	buf.Write(m.totalNodesDeleted)
+	buf.WriteString("\n}\n")
+	return buf.Bytes(), nil
+}
+
+func (m *encodedGraphMetadata) renderLegacy(includeEdgeHashMap bool) []byte {
+	totalLen := 256 + len(m.matrixFormat) + len(m.nodeAttrs) + len(m.nodeToIdx) + len(m.nodes)
+	if includeEdgeHashMap {
+		totalLen += len(m.edgeHashMap) + 24
+	}
+	var buf bytes.Buffer
+	buf.Grow(totalLen)
+	buf.WriteString("{\n")
+	if includeEdgeHashMap {
+		buf.WriteString("  \"edge_hash_map\": ")
+		buf.Write(m.edgeHashMap)
+		buf.WriteString(",\n")
+	}
+	buf.WriteString("  \"matrix_format\": ")
+	buf.Write(m.matrixFormat)
+	buf.WriteString(",\n  \"node_attrs\": ")
+	buf.Write(m.nodeAttrs)
+	buf.WriteString(",\n  \"node_to_idx\": ")
+	buf.Write(m.nodeToIdx)
+	buf.WriteString(",\n  \"nodes\": ")
+	buf.Write(m.nodes)
+	buf.WriteString(",\n  \"schema_version\": ")
+	buf.Write(m.schemaVersion)
+	buf.WriteString(",\n  \"total_edges_added\": ")
+	buf.Write(m.totalEdgesAdded)
+	buf.WriteString(",\n  \"total_edges_deleted\": ")
+	buf.Write(m.totalEdgesDeleted)
+	buf.WriteString(",\n  \"total_nodes_added\": ")
+	buf.Write(m.totalNodesAdded)
+	buf.WriteString(",\n  \"total_nodes_deleted\": ")
+	buf.Write(m.totalNodesDeleted)
+	buf.WriteString("\n}\n")
+	return buf.Bytes()
 }
 
 // prepareSnapshot 写入不可变快照目录并返回 generation
-func (g *GraphStore) prepareSnapshot(dataDir string, metadata map[string]any) (string, error) {
+func (g *GraphStore) prepareSnapshot(dataDir string, encodedMeta *encodedGraphMetadata, adjacencyBytes []byte) (string, error) {
 	snapshotsRoot := filepath.Join(dataDir, graphSnapshotsDirName)
 	if err := os.MkdirAll(snapshotsRoot, 0o755); err != nil {
 		return "", fmt.Errorf("创建图快照目录失败: %w", err)
@@ -128,20 +264,16 @@ func (g *GraphStore) prepareSnapshot(dataDir string, metadata map[string]any) (s
 		return "", fmt.Errorf("创建图快照失败: %w", err)
 	}
 
-	snapshotMetadata := make(map[string]any, len(metadata)+3)
-	for key, value := range metadata {
-		snapshotMetadata[key] = value
-	}
-	snapshotMetadata["snapshot_generation"] = generation
-	snapshotMetadata["has_adjacency"] = g.adjacency != nil
-	snapshotMetadata["edge_hash_map"] = g.serializeEdgeHashMap()
-
 	if g.adjacency != nil {
-		if err := writeAdjacencyNPZ(filepath.Join(snapshotDir, graphAdjacencyFile), g.adjacency, g.matrixFormat); err != nil {
+		if err := atomicWriteFile(filepath.Join(snapshotDir, graphAdjacencyFile), adjacencyBytes); err != nil {
 			return "", err
 		}
 	}
-	if err := writeGraphJSONObject(filepath.Join(snapshotDir, graphMetadataFile), snapshotMetadata); err != nil {
+	snapshotBytes, err := encodedMeta.renderSnapshot(generation, g.adjacency != nil)
+	if err != nil {
+		return "", fmt.Errorf("序列化图快照元数据失败: %w", err)
+	}
+	if err := atomicWriteFile(filepath.Join(snapshotDir, graphMetadataFile), snapshotBytes); err != nil {
 		return "", fmt.Errorf("写入图快照元数据失败: %w", err)
 	}
 	return generation, nil
@@ -370,6 +502,7 @@ func (g *GraphStore) Load(dataDir string) error {
 	g.totalEdgesDeleted = totalEdgesDeleted
 	g.edgeHashMap = edgeMap
 	g.edgeHashOrder = edgeOrder
+	g.rebuildOffMatrixEdgeHashes()
 	g.adjacencyT = nil
 	g.adjacencyDirty = true
 	g.saliencyCache = nil
@@ -446,9 +579,30 @@ func (g *GraphStore) saveEdgeHashMap(dataDir string) (bool, error) {
 	if err := EnsureGraphEdgeMapTable(conn); err != nil {
 		return false, err
 	}
+	const edgeHashInsertBatchSize = 300
+	insertPrefix := "INSERT OR IGNORE INTO " + graphEdgeMapTable + " (src_idx, dst_idx, relation_hash) VALUES "
+	fullBatchSQL := insertPrefix + strings.TrimSuffix(strings.Repeat("(?, ?, ?),", edgeHashInsertBatchSize), ",")
+
 	err = TransactionOn(conn, false, func(tx *Tx) error {
 		if _, err := tx.Exec("DELETE FROM " + graphEdgeMapTable); err != nil {
 			return err
+		}
+		args := make([]any, 0, edgeHashInsertBatchSize*3)
+		rowCount := 0
+		flush := func() error {
+			if rowCount == 0 {
+				return nil
+			}
+			stmt := fullBatchSQL
+			if rowCount != edgeHashInsertBatchSize {
+				stmt = insertPrefix + strings.TrimSuffix(strings.Repeat("(?, ?, ?),", rowCount), ",")
+			}
+			if _, err := tx.Exec(stmt, args...); err != nil {
+				return err
+			}
+			args = args[:0]
+			rowCount = 0
+			return nil
 		}
 		for _, key := range g.edgeHashOrder {
 			hashes, ok := g.edgeHashMap[key]
@@ -463,12 +617,16 @@ func (g *GraphStore) saveEdgeHashMap(dataDir string) (bool, error) {
 			}
 			sort.Strings(values)
 			for _, hash := range values {
-				if _, err := tx.Exec("INSERT OR IGNORE INTO "+graphEdgeMapTable+" (src_idx, dst_idx, relation_hash) VALUES (?, ?, ?)", key.src, key.dst, hash); err != nil {
-					return err
+				args = append(args, key.src, key.dst, hash)
+				rowCount++
+				if rowCount == edgeHashInsertBatchSize {
+					if err := flush(); err != nil {
+						return err
+					}
 				}
 			}
 		}
-		return nil
+		return flush()
 	})
 	if err != nil {
 		return false, fmt.Errorf("保存图边映射失败: %w", err)

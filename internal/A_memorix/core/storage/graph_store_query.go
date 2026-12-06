@@ -131,45 +131,80 @@ func (g *GraphStore) GetIncidentRelationHashes(node string, limit int) []string 
 	}
 
 	type incidentEntry struct {
-		source string
-		target string
-		hash   string
+		sourceLower string
+		targetLower string
+		hash        string
 	}
 	collected := make([]incidentEntry, 0)
-	for _, key := range g.edgeHashOrder {
-		if int(key.src) != idx && int(key.dst) != idx {
-			continue
-		}
+	appendIncidentKey := func(key edgeKey) {
 		hashes, ok := g.edgeHashMap[key]
-		if !ok {
-			continue
+		if !ok || len(hashes) == 0 {
+			return
 		}
-		sourceName := ""
-		targetName := ""
+		sourceLower := ""
+		targetLower := ""
 		if key.src >= 0 && int(key.src) < len(g.nodes) {
-			sourceName = g.nodes[key.src]
+			sourceLower = strings.ToLower(g.nodes[key.src])
 		}
 		if key.dst >= 0 && int(key.dst) < len(g.nodes) {
-			targetName = g.nodes[key.dst]
+			targetLower = strings.ToLower(g.nodes[key.dst])
 		}
 		for hash := range hashes {
 			text := strings.TrimSpace(hash)
 			if text == "" {
 				continue
 			}
-			collected = append(collected, incidentEntry{source: sourceName, target: targetName, hash: text})
+			collected = append(collected, incidentEntry{
+				sourceLower: sourceLower,
+				targetLower: targetLower,
+				hash:        text,
+			})
 		}
 	}
-	sort.SliceStable(collected, func(i, j int) bool {
-		srcI := strings.ToLower(collected[i].source)
-		srcJ := strings.ToLower(collected[j].source)
-		if srcI != srcJ {
-			return srcI < srcJ
+
+	if g.adjacency != nil && idx < g.adjacency.size {
+		if g.adjacencyDirty {
+			g.saliencyCache = nil
+			g.prTransition = nil
 		}
-		tgtI := strings.ToLower(collected[i].target)
-		tgtJ := strings.ToLower(collected[j].target)
-		if tgtI != tgtJ {
-			return tgtI < tgtJ
+		g.ensureAdjacencyT()
+		idx32 := int32(idx)
+		for _, entry := range g.adjacency.rows[idx] {
+			appendIncidentKey(edgeKey{src: idx32, dst: entry.col})
+		}
+		if g.adjacencyT != nil && idx < g.adjacencyT.size {
+			for _, entry := range g.adjacencyT.rows[idx] {
+				if entry.col == idx32 {
+					continue
+				}
+				appendIncidentKey(edgeKey{src: entry.col, dst: idx32})
+			}
+		}
+	}
+	if len(g.offMatrixEdgeHashes) > 0 {
+		idx32 := int32(idx)
+		for key := range g.offMatrixEdgeHashes {
+			if key.src != idx32 && key.dst != idx32 {
+				continue
+			}
+			if _, exists := g.edgeHashMap[key]; !exists {
+				delete(g.offMatrixEdgeHashes, key)
+				continue
+			}
+			if g.hasAdjacencyEntry(key) {
+				delete(g.offMatrixEdgeHashes, key)
+				continue
+			}
+			appendIncidentKey(key)
+		}
+	}
+
+	sort.SliceStable(collected, func(i, j int) bool {
+		if collected[i].sourceLower != collected[j].sourceLower {
+			return collected[i].sourceLower < collected[j].sourceLower
+		}
+		if collected[i].targetLower != collected[j].targetLower {
+			return collected[i].targetLower < collected[j].targetLower
 		}
 		return collected[i].hash < collected[j].hash
 	})
@@ -234,6 +269,10 @@ func (g *GraphStore) DeactivateEdges(edges []Edge) int {
 				continue
 			}
 			g.adjacency.set(srcIdx, dstIdx, 0)
+			key := edgeKey{src: int32(srcIdx), dst: int32(dstIdx)}
+			if _, exists := g.edgeHashMap[key]; exists {
+				g.markOffMatrixEdgeHash(key)
+			}
 			deactivated++
 		}
 		return nil

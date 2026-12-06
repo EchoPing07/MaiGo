@@ -255,82 +255,88 @@ func (s *Store) EnsureParagraphNgramBackfilled(n int, conn *Conn) bool {
 		return true
 	}
 
-	if _, err := c.Exec("DELETE FROM paragraph_ngrams"); err != nil {
-		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	rows, err := c.Query(`SELECT hash, content
-		FROM paragraphs
-		WHERE is_deleted IS NULL OR is_deleted = 0`)
-	if err != nil {
-		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
 	termCount := 0
-	pendingTerms := make([]string, 0, 2000)
-	pendingHashes := make([]string, 0, 2000)
-	flush := func() error {
-		if len(pendingTerms) == 0 {
-			return nil
+	const pageSize = 500
+	if err := TransactionOn(c, true, func(tx *Tx) error {
+		txConn := tx.Conn()
+		if _, err := txConn.Exec("DELETE FROM paragraph_ngrams"); err != nil {
+			return err
 		}
-		termCount += len(pendingTerms)
-		err := insertNgramPairs(c, pendingTerms, pendingHashes)
-		pendingTerms = pendingTerms[:0]
-		pendingHashes = pendingHashes[:0]
-		return err
-	}
-	for rows.Next() {
-		var hash string
-		var content sql.NullString
-		if err := rows.Scan(&hash, &content); err != nil {
+		pendingTerms := make([]string, 0, 2000)
+		pendingHashes := make([]string, 0, 2000)
+		flush := func() error {
+			if len(pendingTerms) == 0 {
+				return nil
+			}
+			termCount += len(pendingTerms)
+			err := insertNgramPairs(txConn, pendingTerms, pendingHashes)
+			pendingTerms = pendingTerms[:0]
+			pendingHashes = pendingHashes[:0]
+			return err
+		}
+		type paragraphSliceRow struct {
+			hash    string
+			content string
+		}
+		page := make([]paragraphSliceRow, 0, pageSize)
+		var lastRowID int64
+		for {
+			rows, err := txConn.Query(`SELECT rowid, hash, content
+				FROM paragraphs
+				WHERE (is_deleted IS NULL OR is_deleted = 0)
+				  AND rowid > ?
+				ORDER BY rowid ASC
+				LIMIT ?`, lastRowID, pageSize)
+			if err != nil {
+				return err
+			}
+			page = page[:0]
+			for rows.Next() {
+				var rowid int64
+				var hash string
+				var content sql.NullString
+				if err := rows.Scan(&rowid, &hash, &content); err != nil {
+					rows.Close()
+					return err
+				}
+				lastRowID = rowid
+				page = append(page, paragraphSliceRow{hash: hash, content: content.String})
+			}
+			rowsErr := rows.Err()
 			rows.Close()
-			zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-			_ = c.Rollback()
-			return false
-		}
-		for _, term := range dedupeStrings(charNgrams(content.String, n)) {
-			pendingTerms = append(pendingTerms, term)
-			pendingHashes = append(pendingHashes, hash)
-		}
-		if len(pendingTerms) >= 2000 {
-			if err := flush(); err != nil {
-				rows.Close()
-				zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-				_ = c.Rollback()
-				return false
+			if rowsErr != nil {
+				return rowsErr
+			}
+			if len(page) == 0 {
+				break
+			}
+			for _, item := range page {
+				for _, term := range dedupeStrings(charNgrams(item.content, n)) {
+					pendingTerms = append(pendingTerms, term)
+					pendingHashes = append(pendingHashes, item.hash)
+				}
+				if len(pendingTerms) >= 2000 {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+			}
+			if len(page) < pageSize {
+				break
 			}
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		if err := flush(); err != nil {
+			return err
+		}
+		if err := s.setParagraphNgramMetaValue(txConn, "ngram_n", strconv.Itoa(n)); err != nil {
+			return err
+		}
+		if err := s.setParagraphNgramMetaValue(txConn, "paragraph_count", strconv.Itoa(paraCount)); err != nil {
+			return err
+		}
+		return s.setParagraphNgramMetaValue(txConn, "updated_at", formatFloat(nowTimestamp()))
+	}); err != nil {
 		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := flush(); err != nil {
-		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := s.setParagraphNgramMetaValue(c, "ngram_n", strconv.Itoa(n)); err != nil {
-		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := s.setParagraphNgramMetaValue(c, "paragraph_count", strconv.Itoa(paraCount)); err != nil {
-		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := s.setParagraphNgramMetaValue(c, "updated_at", formatFloat(nowTimestamp())); err != nil {
-		zap.L().Warn("paragraph ngram 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := c.Commit(); err != nil {
-		zap.L().Warn("paragraph ngram 回填提交失败", zap.Error(err))
 		return false
 	}
 	zap.L().Info("paragraph ngram 回填完成",

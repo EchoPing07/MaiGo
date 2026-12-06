@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	invNormUncomputed uint32 = 0xFFFFFFFF
-	scanChunkBytes           = 256 * 1024
+	invNormUncomputed       uint32 = 0xFFFFFFFF
+	scanChunkBytes                 = 256 * 1024
+	indexedSearchMaxAllowed        = 4096
 )
 
 type scanChunkBuffer struct {
@@ -469,15 +470,8 @@ func (s *VectorStore) SearchBatch(queries [][]float32, k int, filterDeleted bool
 		normQueries[i] = normed
 	}
 
-	var allowed map[string]struct{}
-	if allowedIDs != nil {
-		allowed = make(map[string]struct{}, len(allowedIDs))
-		for _, value := range allowedIDs {
-			allowed[value] = struct{}{}
-		}
-		if len(allowed) == 0 {
-			return emptyBatchResult(numQueries), emptyBatchScores(numQueries), nil
-		}
+	if allowedIDs != nil && len(allowedIDs) == 0 {
+		return emptyBatchResult(numQueries), emptyBatchScores(numQueries), nil
 	}
 
 	s.lock.Lock()
@@ -498,6 +492,16 @@ func (s *VectorStore) SearchBatch(queries [][]float32, k int, filterDeleted bool
 		s.lock.Unlock()
 		return emptyBatchResult(numQueries), emptyBatchScores(numQueries), nil
 	}
+	checkDeleted := filterDeleted && snap.hasDeleted
+	var indexedRows []int
+	useIndexed := allowedIDs != nil && len(allowedIDs) <= indexedSearchMaxAllowed && len(allowedIDs)*8 < len(snap.rows)
+	if useIndexed {
+		indexedRows = s.resolveAllowedSnapshotRowsLocked(snap, allowedIDs, checkDeleted)
+		if len(indexedRows) == 0 {
+			s.lock.Unlock()
+			return emptyBatchResult(numQueries), emptyBatchScores(numQueries), nil
+		}
+	}
 	file, mapped, err := s.ensureReadFileLocked(snap.binSize)
 	if err != nil {
 		s.lock.Unlock()
@@ -509,7 +513,239 @@ func (s *VectorStore) SearchBatch(queries [][]float32, k int, filterDeleted bool
 	defer s.ioMu.RUnlock()
 
 	requestedK := max(1, k)
-	return scanSnapshotBatch(snap, file, mapped, normQueries, requestedK, filterDeleted && snap.hasDeleted, allowed)
+	if useIndexed {
+		return scanSnapshotIndexedBatch(snap, file, mapped, indexedRows, normQueries, requestedK)
+	}
+	var allowed map[string]struct{}
+	if allowedIDs != nil {
+		allowed = make(map[string]struct{}, len(allowedIDs))
+		for _, value := range allowedIDs {
+			allowed[value] = struct{}{}
+		}
+	}
+	return scanSnapshotBatch(snap, file, mapped, normQueries, requestedK, checkDeleted, allowed)
+}
+
+func (s *VectorStore) resolveAllowedSnapshotRowsLocked(snap *vectorScanSnapshot, allowedIDs []string, checkDeleted bool) []int {
+	rows := snap.rows
+	indices := make([]int, 0, len(allowedIDs))
+	for _, hashValue := range allowedIDs {
+		if _, known := s.knownHashes[hashValue]; !known {
+			continue
+		}
+		intID := s.generateID(hashValue)
+		entry, ok := s.entries[intID]
+		if !ok {
+			continue
+		}
+		idx, found := findSnapshotRowIndex(rows, entry.offset, intID, hashValue)
+		if !found {
+			continue
+		}
+		if checkDeleted && rows[idx].deleted {
+			continue
+		}
+		indices = append(indices, idx)
+	}
+	return indices
+}
+
+func findSnapshotRowIndex(rows []vectorScanRow, offset int64, intID int64, hash string) (int, bool) {
+	idx := sort.Search(len(rows), func(i int) bool {
+		return rows[i].offset >= offset
+	})
+	for ; idx < len(rows) && rows[idx].offset == offset; idx++ {
+		if rows[idx].intID == intID && rows[idx].hash == hash {
+			return idx, true
+		}
+	}
+	return -1, false
+}
+
+func scanSnapshotIndexedBatch(
+	snap *vectorScanSnapshot,
+	file *os.File,
+	mapped []byte,
+	rowIndices []int,
+	queries [][]float32,
+	k int,
+) ([][]string, [][]float64, error) {
+	if len(rowIndices) > 1 {
+		sort.Ints(rowIndices)
+		uniqueCount := 1
+		for i := 1; i < len(rowIndices); i++ {
+			if rowIndices[i] != rowIndices[uniqueCount-1] {
+				rowIndices[uniqueCount] = rowIndices[i]
+				uniqueCount++
+			}
+		}
+		rowIndices = rowIndices[:uniqueCount]
+	}
+	numTargets := len(rowIndices)
+	numQueries := len(queries)
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 || numTargets < 512 {
+		workers = 1
+	}
+
+	ws := borrowSearchWorkspace(workers, numQueries, k)
+	defer returnSearchWorkspace(ws)
+
+	useZeroCopyF32 := snap.vectorDtype != VectorDtypeFloat16 && isLittleEndianHost
+	fullMapped := int64(len(mapped)) >= snap.binSize && snap.binSize > 0
+
+	scanSlice := func(workerIdx, start, end int) error {
+		heaps := ws.heaps[workerIdx*numQueries : (workerIdx+1)*numQueries]
+		dim := snap.dimension
+		rowSize := snap.rowSize
+
+		var buf *scanChunkBuffer
+		var rawRead []byte
+		if !(fullMapped && useZeroCopyF32) {
+			if fullMapped {
+				buf = borrowScanBuffer(dim, 0)
+			} else if useZeroCopyF32 {
+				buf = borrowScanBuffer(dim, 0)
+				rawRead = floatsAsBytes(buf.floats)
+			} else {
+				buf = borrowScanBuffer(dim, rowSize)
+				rawRead = buf.rawF16
+			}
+			defer returnScanBuffer(buf)
+		}
+
+		var batchScores [4]float32
+
+		for pos := start; pos < end; pos++ {
+			idx := rowIndices[pos]
+			row := &snap.rows[idx]
+
+			var vec []float32
+			if row.unquantized != nil {
+				vec = row.unquantized
+			} else {
+				offset := row.offset
+				if fullMapped && offset+int64(rowSize) <= int64(len(mapped)) {
+					raw := mapped[offset : offset+int64(rowSize)]
+					if useZeroCopyF32 {
+						vec = bytesAsFloats(raw)
+					} else if snap.vectorDtype == VectorDtypeFloat16 {
+						decodeFloat16Into(buf.floats[:dim], raw)
+						vec = buf.floats[:dim]
+					} else {
+						decodeFloat32Into(buf.floats[:dim], raw)
+						vec = buf.floats[:dim]
+					}
+				} else {
+					if offset < 0 || offset+int64(rowSize) > snap.binSize {
+						return fmt.Errorf("向量数据读取不完整: int_id=%d", row.intID)
+					}
+					if _, err := file.ReadAt(rawRead[:rowSize], offset); err != nil {
+						return fmt.Errorf("读取向量失败: int_id=%d: %w", row.intID, err)
+					}
+					if useZeroCopyF32 {
+						vec = buf.floats[:dim]
+					} else if snap.vectorDtype == VectorDtypeFloat16 {
+						decodeFloat16Into(buf.floats[:dim], rawRead[:rowSize])
+						vec = buf.floats[:dim]
+					} else {
+						decodeFloat32Into(buf.floats[:dim], rawRead[:rowSize])
+						vec = buf.floats[:dim]
+					}
+				}
+			}
+
+			bits := atomic.LoadUint32(&snap.invNormBits[idx])
+			var invNorm float32
+			if bits == invNormUncomputed {
+				invNorm = computeInvNorm(vec)
+				atomic.StoreUint32(&snap.invNormBits[idx], math.Float32bits(invNorm))
+			} else {
+				invNorm = math.Float32frombits(bits)
+			}
+
+			if numQueries == 1 {
+				score := dotFloat32Fast(queries[0], vec)
+				if invNorm != 1 {
+					score *= invNorm
+				}
+				heaps[0].push(row.seq, row.hash, float64(score))
+				continue
+			}
+
+			q := 0
+			for ; q+3 < numQueries; q += 4 {
+				dotFloat32Batch4Fast(vec, queries[q], queries[q+1], queries[q+2], queries[q+3], &batchScores)
+				if invNorm != 1 {
+					batchScores[0] *= invNorm
+					batchScores[1] *= invNorm
+					batchScores[2] *= invNorm
+					batchScores[3] *= invNorm
+				}
+				heaps[q].push(row.seq, row.hash, float64(batchScores[0]))
+				heaps[q+1].push(row.seq, row.hash, float64(batchScores[1]))
+				heaps[q+2].push(row.seq, row.hash, float64(batchScores[2]))
+				heaps[q+3].push(row.seq, row.hash, float64(batchScores[3]))
+			}
+			for ; q < numQueries; q++ {
+				score := dotFloat32Fast(queries[q], vec)
+				if invNorm != 1 {
+					score *= invNorm
+				}
+				heaps[q].push(row.seq, row.hash, float64(score))
+			}
+		}
+		return nil
+	}
+
+	if workers == 1 {
+		if err := scanSlice(0, 0, numTargets); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		var wg sync.WaitGroup
+		errs := make([]error, workers)
+		chunk := (numTargets + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			start := w * chunk
+			if start >= numTargets {
+				break
+			}
+			end := min(start+chunk, numTargets)
+			wg.Add(1)
+			go func(workerIdx, s, e int) {
+				defer wg.Done()
+				errs[workerIdx] = scanSlice(workerIdx, s, e)
+			}(w, start, end)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	outIDs := make([][]string, numQueries)
+	outScores := make([][]float64, numQueries)
+	if workers == 1 {
+		for q := 0; q < numQueries; q++ {
+			outIDs[q], outScores[q] = finalizeTopKInto(ws.heaps[q:q+1], k, ws.merged)
+		}
+		return outIDs, outScores, nil
+	}
+	qHeaps := make([]topKMinHeap, workers)
+	for q := 0; q < numQueries; q++ {
+		for w := 0; w < workers; w++ {
+			qHeaps[w] = ws.heaps[w*numQueries+q]
+		}
+		outIDs[q], outScores[q] = finalizeTopKInto(qHeaps, k, ws.merged)
+	}
+	return outIDs, outScores, nil
 }
 
 func emptyBatchResult(n int) [][]string {

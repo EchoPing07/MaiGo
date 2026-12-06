@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 )
@@ -72,21 +73,29 @@ func (r *DualPathRetriever) collectDualGraphEvidence(queryEmbedding []float32, t
 	}
 	normalizedItems := normalizeGraphScoresByType(parsedItems)
 
-	relationRows, err := r.metadataStore.GetRelationsByHashes(relationHashes, false)
-	if err != nil {
-		return nil, err
+	var relationRows map[string]map[string]any
+	var relationParagraphs map[string][]map[string]any
+	if len(relationHashes) > 0 {
+		relationRows, err = r.metadataStore.GetRelationsByHashes(relationHashes, false)
+		if err != nil {
+			return nil, err
+		}
+		relationParagraphs, err = r.metadataStore.GetParagraphsByRelationHashes(relationHashes)
+		if err != nil {
+			return nil, err
+		}
 	}
-	entityRows, err := r.metadataStore.GetEntitiesByHashes(entityHashes)
-	if err != nil {
-		return nil, err
-	}
-	relationParagraphs, err := r.metadataStore.GetParagraphsByRelationHashes(relationHashes)
-	if err != nil {
-		return nil, err
-	}
-	entityParagraphs, err := r.metadataStore.GetParagraphsByEntityHashes(entityHashes)
-	if err != nil {
-		return nil, err
+	var entityRows map[string]map[string]any
+	var entityParagraphs map[string][]map[string]any
+	if len(entityHashes) > 0 {
+		entityRows, err = r.metadataStore.GetEntitiesByHashes(entityHashes)
+		if err != nil {
+			return nil, err
+		}
+		entityParagraphs, err = r.metadataStore.GetParagraphsByEntityHashes(entityHashes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	type expandedEntry struct {
@@ -198,10 +207,21 @@ func (r *DualPathRetriever) collectDualGraphEvidence(queryEmbedding []float32, t
 	return payloads, nil
 }
 
-// mergeLegacyVectorCandidates 对齐 _merge_legacy_vector_candidates：旧只读向量视图只做补充
-func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, queryEmbedding []float32, candidates map[string]*RetrievalResult, order *[]string, topK int, temporal *TemporalQueryOptions, scope *RetrievalScope) error {
+// legacyVectorData 旧只读向量视图的只读查询结果
+type legacyVectorData struct {
+	legacyIDs          []string
+	legacyScores       []float64
+	paragraphMap       map[string]map[string]any
+	relationMap        map[string]map[string]any
+	entityMap          map[string]map[string]any
+	relationParagraphs map[string][]map[string]any
+	entityParagraphs   map[string][]map[string]any
+}
+
+// fetchLegacyVectorCandidates 只读抓取旧向量视图候选及支撑段落元数据
+func (r *DualPathRetriever) fetchLegacyVectorCandidates(queryEmbedding []float32, topK int, scope *RetrievalScope) (*legacyVectorData, error) {
 	if r.legacyVectorStore == nil {
-		return nil
+		return nil, nil
 	}
 	var allowed map[string]struct{}
 	if scope != nil {
@@ -218,22 +238,22 @@ func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, que
 	}
 	legacyIDs, legacyScores, err := searchVectorStore(r.legacyVectorStore, queryEmbedding, max(1, topK), allowed)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(legacyIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	paragraphMap, err := r.metadataStore.GetParagraphsByHashes(legacyIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	relationMap, err := r.metadataStore.GetRelationsByHashes(legacyIDs, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entityMap, err := r.metadataStore.GetEntitiesByHashes(legacyIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	relationKeys := make([]string, 0, len(relationMap))
 	seenRelationKey := map[string]struct{}{}
@@ -247,9 +267,12 @@ func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, que
 		seenRelationKey[hashValue] = struct{}{}
 		relationKeys = append(relationKeys, hashValue)
 	}
-	relationParagraphs, err := r.metadataStore.GetParagraphsByRelationHashes(relationKeys)
-	if err != nil {
-		return err
+	var relationParagraphs map[string][]map[string]any
+	if len(relationKeys) > 0 {
+		relationParagraphs, err = r.metadataStore.GetParagraphsByRelationHashes(relationKeys)
+		if err != nil {
+			return nil, err
+		}
 	}
 	entityKeys := make([]string, 0, len(entityMap))
 	seenEntityKey := map[string]struct{}{}
@@ -263,19 +286,37 @@ func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, que
 		seenEntityKey[hashValue] = struct{}{}
 		entityKeys = append(entityKeys, hashValue)
 	}
-	entityParagraphs, err := r.metadataStore.GetParagraphsByEntityHashes(entityKeys)
-	if err != nil {
-		return err
+	var entityParagraphs map[string][]map[string]any
+	if len(entityKeys) > 0 {
+		entityParagraphs, err = r.metadataStore.GetParagraphsByEntityHashes(entityKeys)
+		if err != nil {
+			return nil, err
+		}
 	}
+	return &legacyVectorData{
+		legacyIDs:          legacyIDs,
+		legacyScores:       legacyScores,
+		paragraphMap:       paragraphMap,
+		relationMap:        relationMap,
+		entityMap:          entityMap,
+		relationParagraphs: relationParagraphs,
+		entityParagraphs:   entityParagraphs,
+	}, nil
+}
 
-	limit := len(legacyIDs)
-	if len(legacyScores) < limit {
-		limit = len(legacyScores)
+// applyLegacyVectorCandidates 将旧向量视图只读结果按确定顺序补充到候选集合
+func (r *DualPathRetriever) applyLegacyVectorCandidates(data *legacyVectorData, candidates map[string]*RetrievalResult, order *[]string, temporal *TemporalQueryOptions, scope *RetrievalScope) {
+	if data == nil || len(data.legacyIDs) == 0 {
+		return
+	}
+	limit := len(data.legacyIDs)
+	if len(data.legacyScores) < limit {
+		limit = len(data.legacyScores)
 	}
 	for index := 0; index < limit; index++ {
-		hashValue := legacyIDs[index]
-		score := legacyScores[index]
-		paragraph, hasParagraph := paragraphMap[hashValue]
+		hashValue := data.legacyIDs[index]
+		score := data.legacyScores[index]
+		paragraph, hasParagraph := data.paragraphMap[hashValue]
 		if hasParagraph && paragraph != nil {
 			paragraphHash := stringFromMap(paragraph, "hash")
 			if scope != nil {
@@ -295,11 +336,11 @@ func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, que
 
 		var support []map[string]any
 		evidenceType := ""
-		if _, exists := relationMap[hashValue]; exists {
-			support = relationParagraphs[hashValue]
+		if _, exists := data.relationMap[hashValue]; exists {
+			support = data.relationParagraphs[hashValue]
 			evidenceType = "relation"
-		} else if _, exists := entityMap[hashValue]; exists {
-			support = entityParagraphs[hashValue]
+		} else if _, exists := data.entityMap[hashValue]; exists {
+			support = data.entityParagraphs[hashValue]
 			evidenceType = "entity"
 		} else {
 			continue
@@ -332,6 +373,16 @@ func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, que
 			}, clipScore)
 		}
 	}
+}
+
+// mergeLegacyVectorCandidates 对齐 _merge_legacy_vector_candidates：旧只读向量视图只做补充
+func (r *DualPathRetriever) mergeLegacyVectorCandidates(ctx context.Context, queryEmbedding []float32, candidates map[string]*RetrievalResult, order *[]string, topK int, temporal *TemporalQueryOptions, scope *RetrievalScope) error {
+	_ = ctx
+	data, err := r.fetchLegacyVectorCandidates(queryEmbedding, topK, scope)
+	if err != nil {
+		return err
+	}
+	r.applyLegacyVectorCandidates(data, candidates, order, temporal, scope)
 	return nil
 }
 
@@ -367,16 +418,89 @@ func (r *DualPathRetriever) retrieveDualVectorPools(ctx context.Context, query s
 
 	candidates := map[string]*RetrievalResult{}
 	order := []string{}
+
+	var (
+		paragraphIDs    []string
+		paragraphScores []float64
+		paragraphMap    map[string]map[string]any
+		paragraphErr    error
+		graphEvidence   []dualGraphEvidencePayload
+		graphErr        error
+		legacyData      *legacyVectorData
+		legacyErr       error
+		sparseResults   []RetrievalResult
+		sparseErr       error
+		sparseRan       bool
+	)
+
+	unconditionalSparse := r.config.Sparse.Enabled && r.sparseIndex != nil &&
+		(r.config.Sparse.Mode == "hybrid" || r.config.Sparse.Mode == "fallback_only" || !embeddingOK)
+
+	var wg sync.WaitGroup
 	if embeddingOK && queryEmbedding != nil {
 		paragraphTopK := r.expandTemporalCandidateK(max(topK, r.config.VectorPools.ParagraphTopK), temporal)
-		paragraphIDs, paragraphScores, err := searchVectorStore(r.paragraphVectorStore, queryEmbedding, paragraphTopK, scopeParagraphIDs(scope))
-		if err != nil {
-			return nil, err
+		graphCandidateK := r.expandTemporalCandidateK(graphTopK, temporal)
+		legacyTopK := max(paragraphTopK, graphTopK)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ids, scores, err := searchVectorStore(r.paragraphVectorStore, queryEmbedding, paragraphTopK, scopeParagraphIDs(scope))
+			if err != nil {
+				paragraphErr = err
+				return
+			}
+			rows, err := r.metadataStore.GetParagraphsByHashes(ids)
+			if err != nil {
+				paragraphErr = err
+				return
+			}
+			paragraphIDs, paragraphScores, paragraphMap = ids, scores, rows
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			graphEvidence, graphErr = r.collectDualGraphEvidence(queryEmbedding, graphCandidateK, temporal, scope)
+		}()
+
+		if r.legacyVectorStore != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				legacyData, legacyErr = r.fetchLegacyVectorCandidates(queryEmbedding, legacyTopK, scope)
+			}()
 		}
-		paragraphMap, err := r.metadataStore.GetParagraphsByHashes(paragraphIDs)
-		if err != nil {
-			return nil, err
-		}
+	} else {
+		zap.L().Warn("embedding 不可用，跳过双向量池向量召回")
+	}
+
+	if unconditionalSparse {
+		sparseRan = true
+		sparseCandidateK := max(topK*2, r.config.Sparse.CandidateK)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sparseResults, sparseErr = r.searchParagraphsSparse(query, sparseCandidateK, temporal, scope)
+		}()
+	}
+
+	wg.Wait()
+
+	if paragraphErr != nil {
+		return nil, paragraphErr
+	}
+	if graphErr != nil {
+		return nil, graphErr
+	}
+	if legacyErr != nil {
+		return nil, legacyErr
+	}
+	if sparseErr != nil {
+		return nil, sparseErr
+	}
+
+	if embeddingOK && queryEmbedding != nil {
 		limit := len(paragraphIDs)
 		if len(paragraphScores) < limit {
 			limit = len(paragraphScores)
@@ -392,10 +516,6 @@ func (r *DualPathRetriever) retrieveDualVectorPools(ctx context.Context, query s
 			r.addCandidateScore(candidates, &order, paragraph, "semantic", paragraphScores[index], "paragraph_vector_pool", temporal)
 		}
 
-		graphEvidence, err := r.collectDualGraphEvidence(queryEmbedding, r.expandTemporalCandidateK(graphTopK, temporal), temporal, scope)
-		if err != nil {
-			return nil, err
-		}
 		for _, payload := range graphEvidence {
 			if payload.Paragraph == nil {
 				continue
@@ -409,15 +529,10 @@ func (r *DualPathRetriever) retrieveDualVectorPools(ctx context.Context, query s
 			scoreMeta["graph_evidence"] = aggregateGraphEvidenceScore(candidate)
 		}
 
-		if err := r.mergeLegacyVectorCandidates(ctx, queryEmbedding, candidates, &order, max(paragraphTopK, graphTopK), temporal, scope); err != nil {
-			return nil, err
-		}
-	} else {
-		zap.L().Warn("embedding 不可用，跳过双向量池向量召回")
+		r.applyLegacyVectorCandidates(legacyData, candidates, &order, temporal, scope)
 	}
 
-	sparseResults := []RetrievalResult{}
-	if r.shouldUseSparse(embeddingOK, resultValues(candidateValues(candidates, order))) {
+	if !sparseRan && r.shouldUseSparse(embeddingOK, resultValues(candidateValues(candidates, order))) {
 		results, err := r.searchParagraphsSparse(query, max(topK*2, r.config.Sparse.CandidateK), temporal, scope)
 		if err != nil {
 			return nil, err

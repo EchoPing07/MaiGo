@@ -305,43 +305,37 @@ func (r *DualPathRetriever) computeLocalPPRScores(entities map[string]float64) m
 		return map[string]float64{}
 	}
 	nodeCount := len(nodes)
-	nodeSet := make(map[string]struct{}, nodeCount)
 	nodeToLocalIndex := make(map[string]int, nodeCount)
 	for index, node := range nodes {
-		nodeSet[node] = struct{}{}
 		nodeToLocalIndex[node] = index
 	}
 
-	transition := make([][]float64, nodeCount)
-	dangling := make([]bool, nodeCount)
+	indptr := make([]int32, nodeCount+1)
+	targets := make([]int32, 0, nodeCount*4)
+	weights := make([]float64, 0, nodeCount*4)
 	for sourceIndex, node := range nodes {
-		row := make([]float64, nodeCount)
+		indptr[sourceIndex] = int32(len(targets))
+		edgeStart := len(targets)
 		totalEdgeWeight := 0.0
-		type weightedEdge struct {
-			Target int
-			Weight float64
-		}
-		edges := []weightedEdge{}
 		for _, neighbor := range r.graphStore.GetWeightedNeighbors(node) {
-			if _, exists := nodeSet[neighbor.Node]; !exists {
+			targetIndex, exists := nodeToLocalIndex[neighbor.Node]
+			if !exists || neighbor.Weight <= 0.0 {
 				continue
 			}
-			if neighbor.Weight <= 0.0 {
-				continue
-			}
-			edges = append(edges, weightedEdge{Target: nodeToLocalIndex[neighbor.Node], Weight: neighbor.Weight})
+			targets = append(targets, int32(targetIndex))
+			weights = append(weights, neighbor.Weight)
 			totalEdgeWeight += neighbor.Weight
 		}
 		if totalEdgeWeight <= 0.0 {
-			dangling[sourceIndex] = true
-			transition[sourceIndex] = row
+			targets = targets[:edgeStart]
+			weights = weights[:edgeStart]
 			continue
 		}
-		for _, edge := range edges {
-			row[edge.Target] += edge.Weight / totalEdgeWeight
+		for edgeIdx := edgeStart; edgeIdx < len(weights); edgeIdx++ {
+			weights[edgeIdx] /= totalEdgeWeight
 		}
-		transition[sourceIndex] = row
 	}
+	indptr[nodeCount] = int32(len(targets))
 
 	totalSeedWeight := 0.0
 	for _, node := range nodes {
@@ -355,39 +349,45 @@ func (r *DualPathRetriever) computeLocalPPRScores(entities map[string]float64) m
 		personalization[index] = seeds[node] / totalSeedWeight
 	}
 	scores := make([]float64, nodeCount)
+	nextScores := make([]float64, nodeCount)
 	copy(scores, personalization)
 	alpha := r.config.PPRAlpha
+	teleportWeight := 1.0 - alpha
 	tolerance := r.ppr.config.Tol
 	maxIterations := r.ppr.config.MaxIter
 	minIterations := r.ppr.config.MinIterations
 
 	for iteration := 0; iteration < maxIterations; iteration++ {
-		nextScores := make([]float64, nodeCount)
-		for target := 0; target < nodeCount; target++ {
-			sum := 0.0
-			for source := 0; source < nodeCount; source++ {
-				if transition[source][target] != 0.0 {
-					sum += transition[source][target] * scores[source]
-				}
-			}
-			nextScores[target] = alpha*sum + (1.0-alpha)*personalization[target]
+		for index := range nextScores {
+			nextScores[index] = 0.0
 		}
 		danglingMass := 0.0
-		for index, isDangling := range dangling {
-			if isDangling {
-				danglingMass += scores[index]
+		for source := 0; source < nodeCount; source++ {
+			start := indptr[source]
+			end := indptr[source+1]
+			sourceScore := scores[source]
+			if start == end {
+				danglingMass += sourceScore
+				continue
+			}
+			if sourceScore == 0.0 {
+				continue
+			}
+			for edgeIdx := start; edgeIdx < end; edgeIdx++ {
+				nextScores[targets[edgeIdx]] += weights[edgeIdx] * sourceScore
 			}
 		}
-		if danglingMass > 0.0 {
-			for index := range nextScores {
-				nextScores[index] += alpha * danglingMass * personalization[index]
-			}
-		}
+		danglingFactor := alpha * danglingMass
 		diff := 0.0
-		for index := range nextScores {
-			diff += math.Abs(nextScores[index] - scores[index])
+		for target := 0; target < nodeCount; target++ {
+			value := alpha*nextScores[target] + teleportWeight*personalization[target]
+			if danglingMass > 0.0 {
+				value += danglingFactor * personalization[target]
+			}
+			nextScores[target] = value
+			diff += math.Abs(value - scores[target])
 		}
-		scores = nextScores
+		scores, nextScores = nextScores, scores
 		if iteration+1 >= minIterations && diff < tolerance {
 			break
 		}

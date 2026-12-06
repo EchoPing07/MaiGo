@@ -87,6 +87,9 @@ func (s *Store) EnsureFTSSchema(conn *Conn) bool {
 		zap.L().Warn("FTS5 schema 创建失败", zap.Error(err))
 		return false
 	}
+	if idxErr := s.ensureExtraPerformanceIndexes(c); idxErr != nil {
+		zap.L().Warn("补充性能索引创建失败", zap.Error(idxErr))
+	}
 	statements := []string{
 		`CREATE VIRTUAL TABLE IF NOT EXISTS paragraphs_fts
 			USING fts5(
@@ -140,23 +143,19 @@ func (s *Store) EnsureFTSBackfilled(conn *Conn) bool {
 	paraCount, err := countRows(c, "SELECT COUNT(1) FROM paragraphs")
 	if err != nil {
 		zap.L().Warn("FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
 		return false
 	}
 	ftsCount, err := countRows(c, "SELECT COUNT(1) FROM paragraphs_fts")
 	if err != nil {
 		zap.L().Warn("FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
 		return false
 	}
 	if paraCount > 0 && ftsCount != paraCount {
-		if _, err := c.Exec("INSERT INTO paragraphs_fts(paragraphs_fts) VALUES ('rebuild')"); err != nil {
+		if err := TransactionOn(c, true, func(tx *Tx) error {
+			_, execErr := tx.Exec("INSERT INTO paragraphs_fts(paragraphs_fts) VALUES ('rebuild')")
+			return execErr
+		}); err != nil {
 			zap.L().Warn("FTS 回填失败", zap.Error(err))
-			_ = c.Rollback()
-			return false
-		}
-		if err := c.Commit(); err != nil {
-			zap.L().Warn("FTS 回填提交失败", zap.Error(err))
 			return false
 		}
 		zap.L().Info("FTS 回填完成", zap.Int("paragraphs", paraCount))
@@ -171,39 +170,78 @@ func (s *Store) EnsureRelationsFTSSchema(conn *Conn) bool {
 		zap.L().Warn("relations FTS5 schema 创建失败", zap.Error(err))
 		return false
 	}
-	statements := []string{
-		`CREATE VIRTUAL TABLE IF NOT EXISTS relations_fts
+	createTableStmt := `CREATE VIRTUAL TABLE IF NOT EXISTS relations_fts
 			USING fts5(
 				relation_hash UNINDEXED,
 				content,
 				tokenize='unicode61'
-			)`,
-		`CREATE TRIGGER IF NOT EXISTS relations_ai
-			AFTER INSERT ON relations
-			BEGIN
-				INSERT INTO relations_fts(relation_hash, content)
-				VALUES (
-					new.hash,
-					COALESCE(new.subject, '') || ' ' || COALESCE(new.predicate, '') || ' ' || COALESCE(new.object, '')
-				);
-			END`,
-		`CREATE TRIGGER IF NOT EXISTS relations_ad
-			AFTER DELETE ON relations
-			BEGIN
-				DELETE FROM relations_fts WHERE relation_hash = old.hash;
-			END`,
-		`CREATE TRIGGER IF NOT EXISTS relations_au
-			AFTER UPDATE OF subject, predicate, object ON relations
-			BEGIN
-				DELETE FROM relations_fts WHERE relation_hash = new.hash;
-				INSERT INTO relations_fts(relation_hash, content)
-				VALUES (
-					new.hash,
-					COALESCE(new.subject, '') || ' ' || COALESCE(new.predicate, '') || ' ' || COALESCE(new.object, '')
-				);
-			END`,
+			)`
+	if _, err := c.Exec(createTableStmt); err != nil {
+		zap.L().Warn("relations FTS5 schema 创建失败（可能不支持 FTS5）", zap.Error(err))
+		_ = c.Rollback()
+		return false
 	}
-	for _, stmt := range statements {
+	var probe int
+	isEmpty := isNoRows(c.QueryRow("SELECT 1 FROM relations_fts LIMIT 1").Scan(&probe))
+	var triggerStmts []string
+	if isEmpty {
+		triggerStmts = []string{
+			`CREATE TRIGGER IF NOT EXISTS relations_ai
+				AFTER INSERT ON relations
+				BEGIN
+					INSERT INTO relations_fts(rowid, relation_hash, content)
+					VALUES (
+						new.rowid,
+						new.hash,
+						COALESCE(new.subject, '') || ' ' || COALESCE(new.predicate, '') || ' ' || COALESCE(new.object, '')
+					);
+				END`,
+			`CREATE TRIGGER IF NOT EXISTS relations_ad
+				AFTER DELETE ON relations
+				BEGIN
+					DELETE FROM relations_fts WHERE rowid = old.rowid AND relation_hash = old.hash;
+				END`,
+			`CREATE TRIGGER IF NOT EXISTS relations_au
+				AFTER UPDATE OF subject, predicate, object ON relations
+				BEGIN
+					DELETE FROM relations_fts WHERE rowid = old.rowid AND relation_hash = old.hash;
+					INSERT INTO relations_fts(rowid, relation_hash, content)
+					VALUES (
+						new.rowid,
+						new.hash,
+						COALESCE(new.subject, '') || ' ' || COALESCE(new.predicate, '') || ' ' || COALESCE(new.object, '')
+					);
+				END`,
+		}
+	} else {
+		triggerStmts = []string{
+			`CREATE TRIGGER IF NOT EXISTS relations_ai
+				AFTER INSERT ON relations
+				BEGIN
+					INSERT INTO relations_fts(relation_hash, content)
+					VALUES (
+						new.hash,
+						COALESCE(new.subject, '') || ' ' || COALESCE(new.predicate, '') || ' ' || COALESCE(new.object, '')
+					);
+				END`,
+			`CREATE TRIGGER IF NOT EXISTS relations_ad
+				AFTER DELETE ON relations
+				BEGIN
+					DELETE FROM relations_fts WHERE relation_hash = old.hash;
+				END`,
+			`CREATE TRIGGER IF NOT EXISTS relations_au
+				AFTER UPDATE OF subject, predicate, object ON relations
+				BEGIN
+					DELETE FROM relations_fts WHERE relation_hash = new.hash;
+					INSERT INTO relations_fts(relation_hash, content)
+					VALUES (
+						new.hash,
+						COALESCE(new.subject, '') || ' ' || COALESCE(new.predicate, '') || ' ' || COALESCE(new.object, '')
+					);
+				END`,
+		}
+	}
+	for _, stmt := range triggerStmts {
 		if _, err := c.Exec(stmt); err != nil {
 			zap.L().Warn("relations FTS5 schema 创建失败（可能不支持 FTS5）", zap.Error(err))
 			_ = c.Rollback()
@@ -227,33 +265,28 @@ func (s *Store) EnsureRelationsFTSBackfilled(conn *Conn) bool {
 	relCount, err := countRows(c, "SELECT COUNT(1) FROM relations")
 	if err != nil {
 		zap.L().Warn("relations FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
 		return false
 	}
 	ftsCount, err := countRows(c, "SELECT COUNT(1) FROM relations_fts")
 	if err != nil {
 		zap.L().Warn("relations FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
 		return false
 	}
 	if relCount != ftsCount {
-		if _, err := c.Exec("DELETE FROM relations_fts"); err != nil {
-			zap.L().Warn("relations FTS 回填失败", zap.Error(err))
-			_ = c.Rollback()
-			return false
-		}
-		rebuildSQL := `INSERT INTO relations_fts(relation_hash, content)
+		rebuildSQL := `INSERT INTO relations_fts(rowid, relation_hash, content)
 			SELECT
+				r.rowid,
 				r.hash,
 				COALESCE(r.subject, '') || ' ' || COALESCE(r.predicate, '') || ' ' || COALESCE(r.object, '')
 			FROM relations r`
-		if _, err := c.Exec(rebuildSQL); err != nil {
+		if err := TransactionOn(c, true, func(tx *Tx) error {
+			if _, execErr := tx.Exec("DELETE FROM relations_fts"); execErr != nil {
+				return execErr
+			}
+			_, execErr := tx.Exec(rebuildSQL)
+			return execErr
+		}); err != nil {
 			zap.L().Warn("relations FTS 回填失败", zap.Error(err))
-			_ = c.Rollback()
-			return false
-		}
-		if err := c.Commit(); err != nil {
-			zap.L().Warn("relations FTS 回填提交失败", zap.Error(err))
 			return false
 		}
 		zap.L().Info("relations FTS 回填完成", zap.Int("relations", relCount))
@@ -335,6 +368,97 @@ func (s *Store) tokenizeParagraphForFTS(text string) string {
 	return strings.Join(unique, " ")
 }
 
+// tokenizedParagraphRow 表示待写入预分词索引的段落行（携带 paragraphs.rowid 以支持 O(log N) 定位）
+type tokenizedParagraphRow struct {
+	rowid     int64
+	hash      string
+	tokenized string
+}
+
+// insertTokenizedBatchWithRowID 批量写入带显式 rowid 的预分词段落索引
+func insertTokenizedBatchWithRowID(c *Conn, items []tokenizedParagraphRow) error {
+	const batchSize = 300
+	for start := 0; start < len(items); start += batchSize {
+		end := start + batchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		batch := items[start:end]
+		placeholders := make([]string, 0, len(batch))
+		args := make([]any, 0, len(batch)*3)
+		for _, item := range batch {
+			placeholders = append(placeholders, "(?, ?, ?)")
+			args = append(args, item.rowid, item.hash, item.tokenized)
+		}
+		query := fmt.Sprintf(
+			"INSERT INTO paragraphs_tokenized_fts(rowid, paragraph_hash, tokenized) VALUES %s",
+			strings.Join(placeholders, ", "),
+		)
+		if _, err := c.Exec(query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) isParagraphTokenizedFTSRowIDAligned(c *Conn) bool {
+	var value sql.NullString
+	if err := c.QueryRow("SELECT value FROM paragraph_tokenized_fts_meta WHERE key='rowid_aligned'").Scan(&value); err != nil {
+		return false
+	}
+	return value.Valid && value.String == "1"
+}
+
+func (s *Store) setParagraphTokenizedFTSRowIDAligned(c *Conn, aligned bool) error {
+	exists, err := s.tableExists(c, "paragraph_tokenized_fts_meta")
+	if err != nil || !exists {
+		return err
+	}
+	flag := "0"
+	if aligned {
+		flag = "1"
+	}
+	_, err = c.Exec(`INSERT INTO paragraph_tokenized_fts_meta(key, value) VALUES('rowid_aligned', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, flag)
+	return err
+}
+
+func (s *Store) isParagraphTokenizedFTSEmpty(c *Conn) bool {
+	var probe int
+	return isNoRows(c.QueryRow("SELECT 1 FROM paragraphs_tokenized_fts LIMIT 1").Scan(&probe))
+}
+
+// adjustParagraphTokenizedFTSMeta 增量维护预分词索引元数据，未初始化时回退到全量计数
+func (s *Store) adjustParagraphTokenizedFTSMeta(c *Conn, delta int) error {
+	exists, err := s.tableExists(c, "paragraph_tokenized_fts_meta")
+	if err != nil || !exists {
+		return err
+	}
+	var value sql.NullString
+	if err := c.QueryRow("SELECT value FROM paragraph_tokenized_fts_meta WHERE key='paragraph_count'").Scan(&value); err != nil || !value.Valid {
+		return s.refreshParagraphTokenizedFTSMeta(c)
+	}
+	current, convErr := strconv.Atoi(value.String)
+	if convErr != nil {
+		return s.refreshParagraphTokenizedFTSMeta(c)
+	}
+	if delta != 0 {
+		next := current + delta
+		if next < 0 {
+			next = 0
+		}
+		if _, err := c.Exec(`INSERT INTO paragraph_tokenized_fts_meta(key, value) VALUES('paragraph_count', ?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, strconv.Itoa(next)); err != nil {
+			return err
+		}
+	}
+	if _, err := c.Exec(`INSERT INTO paragraph_tokenized_fts_meta(key, value) VALUES('updated_at', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, formatFloat(nowTimestamp())); err != nil {
+		return err
+	}
+	return nil
+}
+
 // refreshParagraphTokenizedFTSMeta 刷新预分词索引元数据
 func (s *Store) refreshParagraphTokenizedFTSMeta(c *Conn) error {
 	exists, err := s.tableExists(c, "paragraph_tokenized_fts_meta")
@@ -373,7 +497,6 @@ func (s *Store) EnsureParagraphTokenizedFTSBackfilled(conn *Conn) bool {
 	paraCount, err := countRows(c, "SELECT COUNT(1) FROM paragraphs WHERE is_deleted IS NULL OR is_deleted = 0")
 	if err != nil {
 		zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
 		return false
 	}
 	indexed := -1
@@ -382,7 +505,6 @@ func (s *Store) EnsureParagraphTokenizedFTSBackfilled(conn *Conn) bool {
 		parsed, convErr := strconv.Atoi(metaValue.String)
 		if convErr != nil {
 			zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(convErr))
-			_ = c.Rollback()
 			return false
 		}
 		indexed = parsed
@@ -391,49 +513,61 @@ func (s *Store) EnsureParagraphTokenizedFTSBackfilled(conn *Conn) bool {
 		return true
 	}
 
-	if _, err := c.Exec("DELETE FROM paragraphs_tokenized_fts"); err != nil {
-		zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	rows, err := c.Query(`SELECT hash, content
-		FROM paragraphs
-		WHERE is_deleted IS NULL OR is_deleted = 0`)
-	if err != nil {
-		zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	pairs := make([][2]string, 0, paraCount)
-	for rows.Next() {
-		var hash string
-		var content sql.NullString
-		if err := rows.Scan(&hash, &content); err != nil {
-			rows.Close()
-			zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-			_ = c.Rollback()
-			return false
+	const pageSize = 300
+	if err := TransactionOn(c, true, func(tx *Tx) error {
+		txConn := tx.Conn()
+		if _, err := txConn.Exec("DELETE FROM paragraphs_tokenized_fts"); err != nil {
+			return err
 		}
-		pairs = append(pairs, [2]string{hash, s.tokenizeParagraphForFTS(content.String)})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		var lastRowID int64
+		batch := make([]tokenizedParagraphRow, 0, pageSize)
+		for {
+			rows, err := txConn.Query(`SELECT rowid, hash, content
+				FROM paragraphs
+				WHERE (is_deleted IS NULL OR is_deleted = 0)
+				  AND rowid > ?
+				ORDER BY rowid ASC
+				LIMIT ?`, lastRowID, pageSize)
+			if err != nil {
+				return err
+			}
+			batch = batch[:0]
+			for rows.Next() {
+				var rowid int64
+				var hash string
+				var content sql.NullString
+				if err := rows.Scan(&rowid, &hash, &content); err != nil {
+					rows.Close()
+					return err
+				}
+				lastRowID = rowid
+				batch = append(batch, tokenizedParagraphRow{
+					rowid:     rowid,
+					hash:      hash,
+					tokenized: s.tokenizeParagraphForFTS(content.String),
+				})
+			}
+			rowsErr := rows.Err()
+			rows.Close()
+			if rowsErr != nil {
+				return rowsErr
+			}
+			if len(batch) == 0 {
+				break
+			}
+			if err := insertTokenizedBatchWithRowID(txConn, batch); err != nil {
+				return err
+			}
+			if len(batch) < pageSize {
+				break
+			}
+		}
+		if err := s.refreshParagraphTokenizedFTSMeta(txConn); err != nil {
+			return err
+		}
+		return s.setParagraphTokenizedFTSRowIDAligned(txConn, true)
+	}); err != nil {
 		zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := insertTokenizedBatch(c, pairs); err != nil {
-		zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := s.refreshParagraphTokenizedFTSMeta(c); err != nil {
-		zap.L().Warn("paragraph tokenized FTS 回填失败", zap.Error(err))
-		_ = c.Rollback()
-		return false
-	}
-	if err := c.Commit(); err != nil {
-		zap.L().Warn("paragraph tokenized FTS 回填提交失败", zap.Error(err))
 		return false
 	}
 	zap.L().Info("paragraph tokenized FTS 回填完成",

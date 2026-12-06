@@ -12,6 +12,7 @@ import (
 // RetrievalScope 对齐 RetrievalScope，保存聊天可见范围下的候选集合
 type RetrievalScope struct {
 	Key          string
+	Identity     string
 	ParagraphIDs map[string]struct{}
 	RelationIDs  map[string]struct{}
 	EntityIDs    map[string]struct{}

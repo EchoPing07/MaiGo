@@ -54,6 +54,7 @@ func (r RetrievalResult) Clone() RetrievalResult {
 // RetrievalScope 一次检索已解析出的可见资源集合
 type RetrievalScope struct {
 	Key          string
+	Identity     string
 	ParagraphIDs map[string]struct{}
 	RelationIDs  map[string]struct{}
 	EntityIDs    map[string]struct{}

@@ -4,12 +4,18 @@ package services
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/bytedance/sonic"
 
 	"MaiGo/internal/A_memorix/core/storage"
 	"MaiGo/internal/A_memorix/core/utils"
@@ -196,6 +202,7 @@ func (s *SearchHitService) FilterEpisodeHits(ctx context.Context, payload map[st
 		return hits, nil
 	}
 	filtered := make([]map[string]any, 0, len(hits))
+	blockedBySource := make(map[string]bool)
 	for _, item := range hits {
 		if strings.TrimSpace(asString(item["type"])) != "episode" {
 			filtered = append(filtered, item)
@@ -217,9 +224,14 @@ func (s *SearchHitService) FilterEpisodeHits(ctx context.Context, payload map[st
 		}
 		source := strings.TrimSpace(sourceRaw)
 		if source != "" {
-			blocked, err := store.IsEpisodeSourceQueryBlocked(source, nil)
-			if err != nil {
-				return nil, err
+			blocked, cached := blockedBySource[source]
+			if !cached {
+				var err error
+				blocked, err = store.IsEpisodeSourceQueryBlocked(source, nil)
+				if err != nil {
+					return nil, err
+				}
+				blockedBySource[source] = blocked
 			}
 			if blocked {
 				continue
@@ -680,10 +692,112 @@ const inboundMessageParagraph = `(
 	AND COALESCE(json_extract(p.metadata_json, '$.external_id'), '') GLOB 'onebot:*'
 )`
 
+const maxRetrievalScopeCacheEntries = 16
+
+type retrievalScopeCacheBucket struct {
+	mu      sync.Mutex
+	version uint64
+	entries map[string]*RetrievalScope
+	order   []string
+}
+
+var retrievalScopeCaches sync.Map
+
+func scopeCacheForStore(store *storage.Store) *retrievalScopeCacheBucket {
+	if existing, ok := retrievalScopeCaches.Load(store); ok {
+		return existing.(*retrievalScopeCacheBucket)
+	}
+	bucket := &retrievalScopeCacheBucket{entries: make(map[string]*RetrievalScope, 4)}
+	actual, _ := retrievalScopeCaches.LoadOrStore(store, bucket)
+	return actual.(*retrievalScopeCacheBucket)
+}
+
+func (b *retrievalScopeCacheBucket) get(version uint64, cacheKey string) (*RetrievalScope, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.version != version {
+		if len(b.entries) > 0 {
+			b.entries = make(map[string]*RetrievalScope, 4)
+			b.order = b.order[:0]
+		}
+		b.version = version
+		return nil, false
+	}
+	scope, ok := b.entries[cacheKey]
+	return scope, ok
+}
+
+func (b *retrievalScopeCacheBucket) put(version uint64, cacheKey string, scope *RetrievalScope) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.version != version {
+		b.entries = make(map[string]*RetrievalScope, 4)
+		b.order = b.order[:0]
+		b.version = version
+	}
+	if _, exists := b.entries[cacheKey]; !exists {
+		if len(b.order) >= maxRetrievalScopeCacheEntries {
+			evict := b.order[0]
+			copy(b.order, b.order[1:])
+			b.order = b.order[:len(b.order)-1]
+			delete(b.entries, evict)
+		}
+		b.order = append(b.order, cacheKey)
+	}
+	b.entries[cacheKey] = scope
+}
+
+func computeRetrievalScopeIdentity(scope *RetrievalScope) string {
+	if scope == nil {
+		return ""
+	}
+	digest := sha1.New()
+	groups := []struct {
+		label  string
+		values map[string]struct{}
+	}{
+		{"paragraph", scope.ParagraphIDs},
+		{"relation", scope.RelationIDs},
+		{"entity", scope.EntityIDs},
+		{"episode", scope.EpisodeIDs},
+	}
+	for _, group := range groups {
+		digest.Write([]byte(group.label))
+		digest.Write([]byte{0})
+		keys := sortedScopeIDs(group.values)
+		for _, key := range keys {
+			var length [8]byte
+			binary.BigEndian.PutUint64(length[:], uint64(len(key)))
+			digest.Write(length[:])
+			digest.Write([]byte(key))
+		}
+	}
+	return scope.Key + ":" + hex.EncodeToString(digest.Sum(nil))
+}
+
 // ResolveRetrievalScopeForStore 按聊天可见范围和段落来源计算候选集合。
 func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared []string) (*RetrievalScope, error) {
 	allowed := (&SearchHitService{}).resolveAllowedChatIDs(chatID, shared)
 	unscoped := len(allowed) == 0
+	scopeKey := "chat:" + strings.Join(allowed, ",")
+	if store != nil {
+		version := store.WriteVersion()
+		if cached, ok := scopeCacheForStore(store).get(version, scopeKey); ok {
+			return cached, nil
+		}
+		scope, err := resolveRetrievalScopeUncached(store, allowed, unscoped, scopeKey)
+		if err != nil {
+			return nil, err
+		}
+		if store.WriteVersion() == version {
+			scopeCacheForStore(store).put(version, scopeKey, scope)
+		}
+		return scope, nil
+	}
+	return resolveRetrievalScopeUncached(store, allowed, unscoped, scopeKey)
+}
+
+func resolveRetrievalScopeUncached(store *storage.Store, allowed []string, unscoped bool, scopeKey string) (*RetrievalScope, error) {
 	if unscoped {
 		if store == nil {
 			return nil, nil
@@ -702,13 +816,14 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		}
 	}
 	scope := &RetrievalScope{
-		Key:          "chat:" + strings.Join(allowed, ","),
+		Key:          scopeKey,
 		ParagraphIDs: map[string]struct{}{},
 		RelationIDs:  map[string]struct{}{},
 		EntityIDs:    map[string]struct{}{},
 		EpisodeIDs:   map[string]struct{}{},
 	}
 	if store == nil {
+		scope.Identity = computeRetrievalScopeIdentity(scope)
 		return scope, nil
 	}
 	allowedJSON, err := json.Marshal(allowed)
@@ -751,7 +866,7 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 	if err != nil {
 		return nil, err
 	}
-	allowedSet := map[string]struct{}{}
+	allowedSet := make(map[string]struct{}, len(allowed))
 	for _, item := range allowed {
 		allowedSet[item] = struct{}{}
 	}
@@ -777,6 +892,7 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		}
 	}
 	if len(scope.ParagraphIDs) == 0 {
+		scope.Identity = computeRetrievalScopeIdentity(scope)
 		return scope, nil
 	}
 	paragraphIDs := sortedScopeIDs(scope.ParagraphIDs)
@@ -788,29 +904,25 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 			WITH allowed_paragraphs(value) AS (
 				SELECT CAST(value AS TEXT) FROM json_each(?)
 			)
-			SELECT r.hash, r.source_paragraph, pr.paragraph_hash
+			SELECT r.hash
 			FROM relations r
-			LEFT JOIN paragraph_relations pr ON pr.relation_hash = r.hash
 			WHERE (r.is_inactive IS NULL OR r.is_inactive = 0)
-			  AND (
-				   r.source_paragraph IN (SELECT value FROM allowed_paragraphs)
-				OR pr.paragraph_hash IN (SELECT value FROM allowed_paragraphs)
-			  )
+			  AND r.source_paragraph IN (SELECT value FROM allowed_paragraphs)
+			UNION
+			SELECT r.hash
+			FROM paragraph_relations pr
+			JOIN relations r ON r.hash = pr.relation_hash
+			WHERE (r.is_inactive IS NULL OR r.is_inactive = 0)
+			  AND pr.paragraph_hash IN (SELECT value FROM allowed_paragraphs)
 		`, string(paragraphJSON))
 	if err != nil {
 		return nil, err
 	}
 	for _, row := range relationRows {
-		source := strings.TrimSpace(asString(row["source_paragraph"]))
-		attached := strings.TrimSpace(asString(row["paragraph_hash"]))
-		if _, ok := scope.ParagraphIDs[source]; ok {
-			appendScopeHash(scope.RelationIDs, asString(row["hash"]))
-		} else if _, ok := scope.ParagraphIDs[attached]; ok {
-			appendScopeHash(scope.RelationIDs, asString(row["hash"]))
-		}
+		appendScopeHash(scope.RelationIDs, asString(row["hash"]))
 	}
 	entityRows, err := store.Query(`
-			SELECT pe.entity_hash, pe.paragraph_hash
+			SELECT DISTINCT pe.entity_hash
 			FROM paragraph_entities pe
 			JOIN entities e ON e.hash = pe.entity_hash
 			WHERE (e.is_deleted IS NULL OR e.is_deleted = 0)
@@ -820,12 +932,10 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		return nil, err
 	}
 	for _, row := range entityRows {
-		if _, ok := scope.ParagraphIDs[strings.TrimSpace(asString(row["paragraph_hash"]))]; ok {
-			appendScopeHash(scope.EntityIDs, asString(row["entity_hash"]))
-		}
+		appendScopeHash(scope.EntityIDs, asString(row["entity_hash"]))
 	}
 	episodeRows, err := store.Query(`
-			SELECT episode_id, paragraph_hash
+			SELECT DISTINCT episode_id
 			FROM episode_paragraphs
 			WHERE paragraph_hash IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 		`, string(paragraphJSON))
@@ -833,10 +943,9 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		return nil, err
 	}
 	for _, row := range episodeRows {
-		if _, ok := scope.ParagraphIDs[strings.TrimSpace(asString(row["paragraph_hash"]))]; ok {
-			appendScopeHash(scope.EpisodeIDs, asString(row["episode_id"]))
-		}
+		appendScopeHash(scope.EpisodeIDs, asString(row["episode_id"]))
 	}
+	scope.Identity = computeRetrievalScopeIdentity(scope)
 	return scope, nil
 }
 
@@ -851,12 +960,12 @@ func decodeParagraphMetadataRow(row map[string]any) {
 	switch raw := row["metadata"].(type) {
 	case string:
 		var parsed map[string]any
-		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
+		if raw != "" && sonic.UnmarshalString(raw, &parsed) == nil {
 			row["metadata"] = parsed
 		}
 	case []byte:
 		var parsed map[string]any
-		if len(raw) > 0 && json.Unmarshal(raw, &parsed) == nil {
+		if len(raw) > 0 && sonic.Unmarshal(raw, &parsed) == nil {
 			row["metadata"] = parsed
 		}
 	}
@@ -1412,6 +1521,7 @@ func (s *SearchHitService) FilterActiveRelationHits(ctx context.Context, hits []
 	paragraphHashes := make([]string, 0)
 	paragraphRelationCache := map[string][]string{}
 	seenRelations := map[string]struct{}{}
+	seenParagraphs := map[string]struct{}{}
 	for _, item := range hits {
 		itemType := strings.TrimSpace(asString(item["type"]))
 		itemHash := strings.TrimSpace(asString(item["hash"]))
@@ -1425,25 +1535,63 @@ func (s *SearchHitService) FilterActiveRelationHits(ctx context.Context, hits []
 		if itemType != "paragraph" || itemHash == "" {
 			continue
 		}
-		paragraphHashes = append(paragraphHashes, itemHash)
-		linked, err := store.GetParagraphRelations(itemHash)
-		if err != nil {
-			return nil, err
+		if _, ok := seenParagraphs[itemHash]; !ok {
+			seenParagraphs[itemHash] = struct{}{}
+			paragraphHashes = append(paragraphHashes, itemHash)
 		}
-		linkedHashes := make([]string, 0)
-		for _, relation := range linked {
-			linkedHash := strings.TrimSpace(asString(relation["hash"]))
-			if linkedHash == "" {
-				continue
-			}
-			linkedHashes = append(linkedHashes, linkedHash)
-			if _, ok := seenRelations[linkedHash]; !ok {
-				seenRelations[linkedHash] = struct{}{}
-				relationHashes = append(relationHashes, linkedHash)
-			}
+	}
+	if len(paragraphHashes) > 0 {
+		type batchParagraphRelations interface {
+			GetParagraphRelationsByHashes(paragraphHashes []string) (map[string][]map[string]any, error)
 		}
-		if len(linkedHashes) > 0 {
-			paragraphRelationCache[itemHash] = linkedHashes
+		if batcher, ok := any(store).(batchParagraphRelations); ok {
+			byParagraph, err := batcher.GetParagraphRelationsByHashes(paragraphHashes)
+			if err != nil {
+				return nil, err
+			}
+			for _, itemHash := range paragraphHashes {
+				linked := byParagraph[itemHash]
+				if len(linked) == 0 {
+					continue
+				}
+				linkedHashes := make([]string, 0, len(linked))
+				for _, relation := range linked {
+					linkedHash := strings.TrimSpace(asString(relation["hash"]))
+					if linkedHash == "" {
+						continue
+					}
+					linkedHashes = append(linkedHashes, linkedHash)
+					if _, ok := seenRelations[linkedHash]; !ok {
+						seenRelations[linkedHash] = struct{}{}
+						relationHashes = append(relationHashes, linkedHash)
+					}
+				}
+				if len(linkedHashes) > 0 {
+					paragraphRelationCache[itemHash] = linkedHashes
+				}
+			}
+		} else {
+			for _, itemHash := range paragraphHashes {
+				linked, err := store.GetParagraphRelations(itemHash)
+				if err != nil {
+					return nil, err
+				}
+				linkedHashes := make([]string, 0, len(linked))
+				for _, relation := range linked {
+					linkedHash := strings.TrimSpace(asString(relation["hash"]))
+					if linkedHash == "" {
+						continue
+					}
+					linkedHashes = append(linkedHashes, linkedHash)
+					if _, ok := seenRelations[linkedHash]; !ok {
+						seenRelations[linkedHash] = struct{}{}
+						relationHashes = append(relationHashes, linkedHash)
+					}
+				}
+				if len(linkedHashes) > 0 {
+					paragraphRelationCache[itemHash] = linkedHashes
+				}
+			}
 		}
 	}
 	marksByParagraph := map[string][]map[string]any{}
@@ -1474,19 +1622,28 @@ func (s *SearchHitService) FilterActiveRelationHits(ctx context.Context, hits []
 	if err != nil {
 		return nil, err
 	}
+	hardFilterEnabled := s.deps.ParagraphHardFilterEnabled == nil || s.deps.ParagraphHardFilterEnabled()
 	filtered := make([]map[string]any, 0, len(hits))
 	for _, item := range hits {
 		itemType := strings.TrimSpace(asString(item["type"]))
 		if itemType == "paragraph" {
 			paragraphHash := strings.TrimSpace(asString(item["hash"]))
-			hiddenValue, err := s.ParagraphHiddenByStaleMarks(ctx, map[string]any{
-				"paragraph_hash": paragraphHash, "marks_by_paragraph": marksByParagraph, "relation_status_map": statusMap,
-			})
-			if err != nil {
-				continue
-			}
-			if pyTruthy(hiddenValue) {
-				continue
+			if hardFilterEnabled && paragraphHash != "" {
+				hidden := false
+				for _, mark := range marksByParagraph[paragraphHash] {
+					relationHash := strings.TrimSpace(asString(mark["relation_hash"]))
+					if relationHash == "" {
+						continue
+					}
+					status := statusMap[relationHash]
+					if status == nil || pyTruthy(status["is_inactive"]) {
+						hidden = true
+						break
+					}
+				}
+				if hidden {
+					continue
+				}
 			}
 			linked := paragraphRelationCache[paragraphHash]
 			if len(linked) == 0 {

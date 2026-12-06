@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"MaiGo/internal/A_memorix/core/storage"
 	"MaiGo/internal/A_memorix/core/utils"
 )
 
@@ -18,6 +19,16 @@ type EpisodeRetrievalStoreDeps struct {
 	GetEpisodeRowsByParagraphHashes func(paragraphHashes []string, source string) ([]map[string]any, error)
 	GetEpisodeRowsByRelationHashes  func(relationHashes []string, source string) ([]map[string]any, error)
 	GetEpisodeParagraphs            func(episodeID string, limit int) ([]map[string]any, error)
+	GetEpisodeParagraphsByIDs       func(episodeIDs []string, limit int) (map[string][]map[string]any, error)
+	Store                           any
+}
+
+type episodeParagraphsBatchLoader interface {
+	GetEpisodeParagraphsByIDs(episodeIDs []string, limitPerEpisode int) (map[string][]map[string]any, error)
+}
+
+type episodeParagraphsBatchConnLoader interface {
+	GetEpisodeParagraphsByIDs(episodeIDs []string, limitPerEpisode int, conn *storage.Conn) (map[string][]map[string]any, error)
 }
 
 // EpisodeEvidenceRetriever 双路检索器的最小接口
@@ -148,21 +159,94 @@ func (s *EpisodeRetrievalService) Query(
 	}
 
 	fused := fuseEpisodeBranches(branches, safeTopK)
-	if includeParagraphs && s.Deps.GetEpisodeParagraphs != nil {
-		for _, item := range fused {
-			// 对齐 Python str(item.get("episode_id") or "")：不做 strip
-			episodeID := utils.PyStr(item["episode_id"])
-			paragraphs, err := s.Deps.GetEpisodeParagraphs(episodeID, 50)
+	if includeParagraphs && len(fused) > 0 {
+		if err := s.attachEpisodeParagraphs(fused, 50); err != nil {
+			return nil, err
+		}
+	}
+	return fused, nil
+}
+
+// attachEpisodeParagraphs 优先批量加载 episode 关联段落，缺失批量能力时回退逐条查询
+func (s *EpisodeRetrievalService) attachEpisodeParagraphs(fused []map[string]any, limit int) error {
+	episodeIDs := make([]string, 0, len(fused))
+	for _, item := range fused {
+		// 对齐 Python str(item.get("episode_id") or "")：不做 strip
+		episodeIDs = append(episodeIDs, utils.PyStr(item["episode_id"]))
+	}
+
+	var batchMap map[string][]map[string]any
+	var batchUsed bool
+	if s.Deps.GetEpisodeParagraphsByIDs != nil {
+		loaded, err := s.Deps.GetEpisodeParagraphsByIDs(episodeIDs, limit)
+		if err != nil {
+			return err
+		}
+		batchMap = loaded
+		batchUsed = true
+	} else if s.Deps.Store != nil {
+		loaded, ok, err := loadEpisodeParagraphsBatchFromStore(s.Deps.Store, episodeIDs, limit)
+		if err != nil {
+			return err
+		}
+		if ok {
+			batchMap = loaded
+			batchUsed = true
+		}
+	} else if s.Deps.GetEpisodeParagraphs != nil {
+		if dr, ok := s.Retriever.(*DualPathRetriever); ok && dr != nil && dr.metadataStore != nil {
+			loaded, matched, err := loadEpisodeParagraphsBatchFromStore(dr.metadataStore, episodeIDs, limit)
 			if err != nil {
-				return nil, err
+				return err
+			}
+			if matched {
+				batchMap = loaded
+				batchUsed = true
+			}
+		}
+	}
+
+	if batchUsed {
+		for idx, item := range fused {
+			episodeID := episodeIDs[idx]
+			paragraphs, ok := batchMap[episodeID]
+			if !ok {
+				paragraphs = batchMap[strings.TrimSpace(episodeID)]
 			}
 			if paragraphs == nil {
 				paragraphs = []map[string]any{}
 			}
 			item["paragraphs"] = paragraphs
 		}
+		return nil
 	}
-	return fused, nil
+
+	if s.Deps.GetEpisodeParagraphs == nil {
+		return nil
+	}
+	for idx, item := range fused {
+		paragraphs, err := s.Deps.GetEpisodeParagraphs(episodeIDs[idx], limit)
+		if err != nil {
+			return err
+		}
+		if paragraphs == nil {
+			paragraphs = []map[string]any{}
+		}
+		item["paragraphs"] = paragraphs
+	}
+	return nil
+}
+
+func loadEpisodeParagraphsBatchFromStore(store any, episodeIDs []string, limit int) (map[string][]map[string]any, bool, error) {
+	if loader, ok := store.(episodeParagraphsBatchLoader); ok {
+		loaded, err := loader.GetEpisodeParagraphsByIDs(episodeIDs, limit)
+		return loaded, true, err
+	}
+	if loader, ok := store.(episodeParagraphsBatchConnLoader); ok {
+		loaded, err := loader.GetEpisodeParagraphsByIDs(episodeIDs, limit, nil)
+		return loaded, true, err
+	}
+	return nil, false, nil
 }
 
 func episodeSortedKeys(ranks map[string]int) []string {

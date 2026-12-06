@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 	"golang.org/x/text/cases"
@@ -13,6 +14,9 @@ import (
 
 	"MaiGo/internal/A_memorix/core/utils"
 )
+
+// dualPathACMu 保护 DualPathRetriever 的实体自动机缓存字段
+var dualPathACMu sync.RWMutex
 
 // dualPathCaseFolder 对齐 Python 的 casefold 语义
 var dualPathCaseFolder = cases.Fold()
@@ -119,24 +123,9 @@ func (r *DualPathRetriever) buildTimeMetaFromParagraph(paragraph map[string]any,
 	}
 }
 
-// matchesPersonFilter 对齐 _matches_person_filter，按实体名包含关系判断人物命中
-func (r *DualPathRetriever) matchesPersonFilter(paragraphHash string, person string) bool {
-	if strings.TrimSpace(person) == "" {
-		return true
-	}
-	target := strings.ToLower(strings.TrimSpace(person))
-	if target == "" {
-		return true
-	}
-	if r.metadataStore == nil {
-		return false
-	}
-	entitiesByParagraph, err := r.metadataStore.GetParagraphEntitiesByHashes([]string{paragraphHash})
-	if err != nil {
-		zap.L().Warn("查询段落实体失败", zap.String("hash", paragraphHash), zap.Error(err))
-		return false
-	}
-	for _, entity := range entitiesByParagraph[paragraphHash] {
+// matchesPersonEntities 判断段落实体列表中是否包含目标人物名
+func matchesPersonEntities(entities []map[string]any, target string) bool {
+	for _, entity := range entities {
 		name := strings.ToLower(strings.TrimSpace(stringFromMap(entity, "name")))
 		if strings.Contains(name, target) {
 			return true
@@ -145,17 +134,8 @@ func (r *DualPathRetriever) matchesPersonFilter(paragraphHash string, person str
 	return false
 }
 
-// isTemporalMatch 对齐 _is_temporal_match
-func (r *DualPathRetriever) isTemporalMatch(paragraph map[string]any, temporal *TemporalQueryOptions) bool {
-	if temporal == nil {
-		return true
-	}
-	if temporal.Source != "" && stringFromMap(paragraph, "source") != temporal.Source {
-		return false
-	}
-	if !r.matchesPersonFilter(stringFromMap(paragraph, "hash"), temporal.Person) {
-		return false
-	}
+// matchesEffectiveTime 校验段落有效时间是否落入时序窗口
+func (r *DualPathRetriever) matchesEffectiveTime(paragraph map[string]any, temporal *TemporalQueryOptions) bool {
 	effectiveStart, effectiveEnd, _ := r.extractEffectiveTime(paragraph, temporal)
 	if effectiveStart == nil || effectiveEnd == nil {
 		return false
@@ -172,22 +152,158 @@ func (r *DualPathRetriever) isTemporalMatch(paragraph map[string]any, temporal *
 	return true
 }
 
+// loadParagraphEntitiesForPerson 批量加载需要人物过滤校验的段落实体
+func (r *DualPathRetriever) loadParagraphEntitiesForPerson(paragraphs []map[string]any, temporal *TemporalQueryOptions) (string, map[string][]map[string]any) {
+	if temporal == nil {
+		return "", nil
+	}
+	target := strings.ToLower(strings.TrimSpace(temporal.Person))
+	if target == "" {
+		return "", nil
+	}
+	if r.metadataStore == nil || len(paragraphs) == 0 {
+		return target, nil
+	}
+	hashes := make([]string, 0, len(paragraphs))
+	seen := make(map[string]struct{}, len(paragraphs))
+	for _, paragraph := range paragraphs {
+		if paragraph == nil {
+			continue
+		}
+		if temporal.Source != "" && stringFromMap(paragraph, "source") != temporal.Source {
+			continue
+		}
+		if !r.matchesEffectiveTime(paragraph, temporal) {
+			continue
+		}
+		hashValue := stringFromMap(paragraph, "hash")
+		if _, exists := seen[hashValue]; exists {
+			continue
+		}
+		seen[hashValue] = struct{}{}
+		hashes = append(hashes, hashValue)
+	}
+	if len(hashes) == 0 {
+		return target, nil
+	}
+	entitiesByParagraph, err := r.metadataStore.GetParagraphEntitiesByHashes(hashes)
+	if err != nil {
+		zap.L().Warn("批量查询段落实体失败", zap.Error(err))
+		return target, nil
+	}
+	return target, entitiesByParagraph
+}
+
+// isTemporalMatchWithEntities 使用预加载的段落实体映射执行时序与人物匹配
+func (r *DualPathRetriever) isTemporalMatchWithEntities(paragraph map[string]any, temporal *TemporalQueryOptions, personTarget string, entitiesByParagraph map[string][]map[string]any) bool {
+	if temporal == nil {
+		return true
+	}
+	if temporal.Source != "" && stringFromMap(paragraph, "source") != temporal.Source {
+		return false
+	}
+	if !r.matchesEffectiveTime(paragraph, temporal) {
+		return false
+	}
+	if personTarget != "" {
+		if entitiesByParagraph == nil {
+			return false
+		}
+		hashValue := stringFromMap(paragraph, "hash")
+		entities, exists := entitiesByParagraph[hashValue]
+		if !exists {
+			if trimmed := strings.TrimSpace(hashValue); trimmed != hashValue {
+				entities = entitiesByParagraph[trimmed]
+			}
+		}
+		if !matchesPersonEntities(entities, personTarget) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesPersonFilter 对齐 _matches_person_filter，按实体名包含关系判断人物命中
+func (r *DualPathRetriever) matchesPersonFilter(paragraphHash string, person string) bool {
+	target := strings.ToLower(strings.TrimSpace(person))
+	if target == "" {
+		return true
+	}
+	if r.metadataStore == nil {
+		return false
+	}
+	entitiesByParagraph, err := r.metadataStore.GetParagraphEntitiesByHashes([]string{paragraphHash})
+	if err != nil {
+		zap.L().Warn("查询段落实体失败", zap.String("hash", paragraphHash), zap.Error(err))
+		return false
+	}
+	entities, exists := entitiesByParagraph[paragraphHash]
+	if !exists {
+		if trimmed := strings.TrimSpace(paragraphHash); trimmed != paragraphHash {
+			entities = entitiesByParagraph[trimmed]
+		}
+	}
+	return matchesPersonEntities(entities, target)
+}
+
+// isTemporalMatch 对齐 _is_temporal_match
+func (r *DualPathRetriever) isTemporalMatch(paragraph map[string]any, temporal *TemporalQueryOptions) bool {
+	if temporal == nil {
+		return true
+	}
+	if temporal.Source != "" && stringFromMap(paragraph, "source") != temporal.Source {
+		return false
+	}
+	if !r.matchesEffectiveTime(paragraph, temporal) {
+		return false
+	}
+	return r.matchesPersonFilter(stringFromMap(paragraph, "hash"), temporal.Person)
+}
+
 // applyTemporalFilterToParagraphs 对齐 _apply_temporal_filter_to_paragraphs
 func (r *DualPathRetriever) applyTemporalFilterToParagraphs(results []RetrievalResult, temporal *TemporalQueryOptions) []RetrievalResult {
 	if temporal == nil {
 		return results
 	}
+	if len(results) == 0 || r.metadataStore == nil {
+		return r.sortResultsWithTemporal([]RetrievalResult{}, temporal)
+	}
+	hashes := make([]string, 0, len(results))
+	for _, item := range results {
+		hashes = append(hashes, item.HashValue)
+	}
+	paragraphMap, err := r.metadataStore.GetParagraphsByHashes(hashes)
+	if err != nil {
+		zap.L().Warn("批量查询段落失败", zap.Error(err))
+		return r.sortResultsWithTemporal([]RetrievalResult{}, temporal)
+	}
+
+	paragraphs := make([]map[string]any, 0, len(results))
+	for _, item := range results {
+		paragraph := paragraphMap[item.HashValue]
+		if paragraph == nil {
+			if trimmed := strings.TrimSpace(item.HashValue); trimmed != item.HashValue {
+				paragraph = paragraphMap[trimmed]
+			}
+		}
+		if paragraph != nil {
+			paragraphs = append(paragraphs, paragraph)
+		}
+	}
+	personTarget, entitiesByParagraph := r.loadParagraphEntitiesForPerson(paragraphs, temporal)
+
 	filtered := make([]RetrievalResult, 0, len(results))
 	for _, item := range results {
-		paragraph, err := r.metadataStore.GetParagraph(item.HashValue)
-		if err != nil {
-			zap.L().Warn("查询段落失败", zap.String("hash", item.HashValue), zap.Error(err))
-			continue
+		paragraph := paragraphMap[item.HashValue]
+		if paragraph == nil {
+			if trimmed := strings.TrimSpace(item.HashValue); trimmed != item.HashValue {
+				paragraph = paragraphMap[trimmed]
+			}
 		}
 		if paragraph == nil {
 			continue
 		}
-		if !r.isTemporalMatch(paragraph, temporal) {
+		if !r.isTemporalMatchWithEntities(paragraph, temporal, personTarget, entitiesByParagraph) {
 			continue
 		}
 		if item.Metadata == nil {
@@ -209,10 +325,11 @@ func (r *DualPathRetriever) bestSupportingTimeMeta(relationHash string, temporal
 	if len(supports) == 0 {
 		return nil
 	}
+	personTarget, entitiesByParagraph := r.loadParagraphEntitiesForPerson(supports, temporal)
 	var bestMeta map[string]any
 	bestTime := math.Inf(-1)
 	for _, paragraph := range supports {
-		if !r.isTemporalMatch(paragraph, temporal) {
+		if !r.isTemporalMatchWithEntities(paragraph, temporal, personTarget, entitiesByParagraph) {
 			continue
 		}
 		meta := r.buildTimeMetaFromParagraph(paragraph, temporal)
@@ -242,11 +359,23 @@ func (r *DualPathRetriever) bestSupportingTimeMetaBatch(relationHashes []string,
 		zap.L().Warn("批量查询关系支撑段落失败", zap.Error(err))
 		return out
 	}
+	var allSupports []map[string]any
+	if strings.TrimSpace(temporal.Person) != "" {
+		total := 0
+		for _, supports := range grouped {
+			total += len(supports)
+		}
+		allSupports = make([]map[string]any, 0, total)
+		for _, supports := range grouped {
+			allSupports = append(allSupports, supports...)
+		}
+	}
+	personTarget, entitiesByParagraph := r.loadParagraphEntitiesForPerson(allSupports, temporal)
 	for relationHash, supports := range grouped {
 		var bestMeta map[string]any
 		bestTime := math.Inf(-1)
 		for _, paragraph := range supports {
-			if !r.isTemporalMatch(paragraph, temporal) {
+			if !r.isTemporalMatchWithEntities(paragraph, temporal, personTarget, entitiesByParagraph) {
 				continue
 			}
 			meta := r.buildTimeMetaFromParagraph(paragraph, temporal)
@@ -375,31 +504,47 @@ func (r *DualPathRetriever) retrieveTemporalOnly(temporal *TemporalQueryOptions,
 // extractEntities 对齐 _extract_entities，按图节点构建 Aho-Corasick 匹配器
 func (r *DualPathRetriever) extractEntities(text string) map[string]float64 {
 	entities := map[string]float64{}
-	if r.graphStore == nil {
+	if r.graphStore == nil || r.graphStore.NumNodes() == 0 {
 		return entities
 	}
-	allEntities := r.graphStore.GetNodes()
-	if len(allEntities) == 0 {
-		return entities
-	}
-	nodeRevision := r.graphStore.NodeRevision()
-	if r.acMatcher == nil || r.acNodeRevision != int64(nodeRevision) {
-		matcher := utils.NewAhoCorasick(nil)
-		nodeMap := make(map[string]string, len(allEntities))
-		for _, entity := range allEntities {
-			lowerName := strings.ToLower(entity)
-			matcher.AddPattern(lowerName)
-			nodeMap[lowerName] = entity
+	nodeRevision := int64(r.graphStore.NodeRevision())
+
+	dualPathACMu.RLock()
+	matcher := r.acMatcher
+	nodeMap := r.acNodeMap
+	cachedRevision := r.acNodeRevision
+	dualPathACMu.RUnlock()
+
+	if matcher == nil || cachedRevision != nodeRevision {
+		dualPathACMu.Lock()
+		nodeRevision = int64(r.graphStore.NodeRevision())
+		if r.acMatcher == nil || r.acNodeRevision != nodeRevision {
+			allEntities := r.graphStore.GetNodes()
+			if len(allEntities) == 0 {
+				dualPathACMu.Unlock()
+				return entities
+			}
+			newMatcher := utils.NewAhoCorasick(nil)
+			newNodeMap := make(map[string]string, len(allEntities))
+			for _, entity := range allEntities {
+				lowerName := strings.ToLower(entity)
+				newMatcher.AddPattern(lowerName)
+				newNodeMap[lowerName] = entity
+			}
+			newMatcher.Build()
+			r.acMatcher = newMatcher
+			r.acNodesCount = len(allEntities)
+			r.acNodeRevision = nodeRevision
+			r.acNodeMap = newNodeMap
 		}
-		matcher.Build()
-		r.acMatcher = matcher
-		r.acNodesCount = len(allEntities)
-		r.acNodeRevision = int64(nodeRevision)
-		r.acNodeMap = nodeMap
+		matcher = r.acMatcher
+		nodeMap = r.acNodeMap
+		dualPathACMu.Unlock()
 	}
-	stats := r.acMatcher.FindAll(strings.ToLower(text))
+
+	stats := matcher.FindAll(strings.ToLower(text))
 	for lowerName, count := range stats {
-		original, exists := r.acNodeMap[lowerName]
+		original, exists := nodeMap[lowerName]
 		if !exists {
 			continue
 		}

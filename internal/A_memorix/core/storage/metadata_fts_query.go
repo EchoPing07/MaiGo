@@ -10,60 +10,162 @@ import (
 	"go.uber.org/zap"
 )
 
+func runTokenizedFTSWrite(c *Conn, fn func(txConn *Conn) error) error {
+	if c.InTransaction() {
+		return fn(c)
+	}
+	return TransactionOn(c, true, func(tx *Tx) error {
+		return fn(tx.Conn())
+	})
+}
+
+func (s *Store) deleteTokenizedParagraphRow(c *Conn, rowid int64, hasRowID bool, paragraphHash string, aligned bool) (int, error) {
+	if hasRowID {
+		res, err := c.Exec("DELETE FROM paragraphs_tokenized_fts WHERE rowid = ? AND paragraph_hash = ?", rowid, paragraphHash)
+		if err != nil {
+			return 0, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if affected > 0 {
+			return int(affected), nil
+		}
+		if aligned {
+			return 0, nil
+		}
+	}
+	res, err := c.Exec("DELETE FROM paragraphs_tokenized_fts WHERE paragraph_hash = ?", paragraphHash)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(affected), nil
+}
+
+func (s *Store) insertTokenizedParagraphRow(c *Conn, rowid int64, hasRowID bool, paragraphHash string, tokenized string, aligned bool) error {
+	if hasRowID {
+		if aligned {
+			_, err := c.Exec(
+				"INSERT INTO paragraphs_tokenized_fts(rowid, paragraph_hash, tokenized) VALUES (?, ?, ?)",
+				rowid, paragraphHash, tokenized,
+			)
+			if err == nil {
+				return nil
+			}
+			if !isIntegrityError(err) {
+				return err
+			}
+			_ = s.setParagraphTokenizedFTSRowIDAligned(c, false)
+			_, err = c.Exec(
+				"INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
+				paragraphHash, tokenized,
+			)
+			return err
+		}
+		if s.isParagraphTokenizedFTSEmpty(c) {
+			if _, err := c.Exec(
+				"INSERT INTO paragraphs_tokenized_fts(rowid, paragraph_hash, tokenized) VALUES (?, ?, ?)",
+				rowid, paragraphHash, tokenized,
+			); err != nil {
+				return err
+			}
+			return s.setParagraphTokenizedFTSRowIDAligned(c, true)
+		}
+		var probe int
+		if isNoRows(c.QueryRow("SELECT 1 FROM paragraphs_tokenized_fts WHERE rowid = ?", rowid).Scan(&probe)) {
+			_, err := c.Exec(
+				"INSERT INTO paragraphs_tokenized_fts(rowid, paragraph_hash, tokenized) VALUES (?, ?, ?)",
+				rowid, paragraphHash, tokenized,
+			)
+			if err == nil || !isIntegrityError(err) {
+				return err
+			}
+		}
+	}
+	_, err := c.Exec(
+		"INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
+		paragraphHash, tokenized,
+	)
+	return err
+}
+
+func (s *Store) ftsInsertNewTokenizedParagraph(rowid int64, hasRowID bool, paragraphHash string, content string, conn *Conn) bool {
+	c, err := s.ResolveConn(conn)
+	if err != nil {
+		return false
+	}
+	exists, err := s.tableExists(c, "paragraphs_tokenized_fts")
+	if err != nil || !exists {
+		return false
+	}
+	if err := runTokenizedFTSWrite(c, func(txConn *Conn) error {
+		aligned := s.isParagraphTokenizedFTSRowIDAligned(txConn)
+		deleted := 0
+		if hasRowID {
+			res, err := txConn.Exec("DELETE FROM paragraphs_tokenized_fts WHERE rowid = ? AND paragraph_hash = ?", rowid, paragraphHash)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			deleted = int(affected)
+		}
+		if err := s.insertTokenizedParagraphRow(txConn, rowid, hasRowID, paragraphHash, s.tokenizeParagraphForFTS(content), aligned); err != nil {
+			return err
+		}
+		return s.adjustParagraphTokenizedFTSMeta(txConn, 1-deleted)
+	}); err != nil {
+		zap.L().Warn("paragraph tokenized FTS upsert 失败", zap.Error(err))
+		return false
+	}
+	return true
+}
+
 // FtsUpsertTokenizedParagraph 增量维护预分词段落 FTS shadow index
 func (s *Store) FtsUpsertTokenizedParagraph(paragraphHash string, conn *Conn) bool {
 	c, err := s.ResolveConn(conn)
 	if err != nil {
 		return false
 	}
-	ownsTransaction := !c.InTransaction()
 	exists, err := s.tableExists(c, "paragraphs_tokenized_fts")
 	if err != nil || !exists {
 		return false
 	}
-	var content sql.NullString
-	err = c.QueryRow(`SELECT hash, content
-		FROM paragraphs
-		WHERE hash = ?
-		  AND (is_deleted IS NULL OR is_deleted = 0)`, paragraphHash).Scan(new(string), &content)
-	if err != nil && err != sql.ErrNoRows {
-		zap.L().Warn("paragraph tokenized FTS upsert 失败", zap.Error(err))
-		if ownsTransaction && c.InTransaction() {
-			_ = c.Rollback()
+	if err := runTokenizedFTSWrite(c, func(txConn *Conn) error {
+		var rowid int64
+		var content sql.NullString
+		var isDeleted int
+		rowErr := txConn.QueryRow(`SELECT rowid, content, COALESCE(is_deleted, 0)
+			FROM paragraphs
+			WHERE hash = ?`, paragraphHash).Scan(&rowid, &content, &isDeleted)
+		if rowErr != nil && rowErr != sql.ErrNoRows {
+			return rowErr
 		}
-		return false
-	}
-	if _, err := c.Exec("DELETE FROM paragraphs_tokenized_fts WHERE paragraph_hash = ?", paragraphHash); err != nil {
-		zap.L().Warn("paragraph tokenized FTS upsert 失败", zap.Error(err))
-		if ownsTransaction && c.InTransaction() {
-			_ = c.Rollback()
+		hasRowID := rowErr == nil
+		active := hasRowID && isDeleted == 0
+		aligned := s.isParagraphTokenizedFTSRowIDAligned(txConn)
+		deleted, err := s.deleteTokenizedParagraphRow(txConn, rowid, hasRowID, paragraphHash, aligned)
+		if err != nil {
+			return err
 		}
-		return false
-	}
-	if err == nil {
-		if _, execErr := c.Exec(
-			"INSERT INTO paragraphs_tokenized_fts(paragraph_hash, tokenized) VALUES (?, ?)",
-			paragraphHash, s.tokenizeParagraphForFTS(content.String),
-		); execErr != nil {
-			zap.L().Warn("paragraph tokenized FTS upsert 失败", zap.Error(execErr))
-			if ownsTransaction && c.InTransaction() {
-				_ = c.Rollback()
+		inserted := 0
+		if active {
+			if err := s.insertTokenizedParagraphRow(txConn, rowid, hasRowID, paragraphHash, s.tokenizeParagraphForFTS(content.String), aligned); err != nil {
+				return err
 			}
-			return false
+			inserted = 1
 		}
-	}
-	if err := s.refreshParagraphTokenizedFTSMeta(c); err != nil {
+		return s.adjustParagraphTokenizedFTSMeta(txConn, inserted-deleted)
+	}); err != nil {
 		zap.L().Warn("paragraph tokenized FTS upsert 失败", zap.Error(err))
-		if ownsTransaction && c.InTransaction() {
-			_ = c.Rollback()
-		}
 		return false
-	}
-	if ownsTransaction {
-		if err := c.Commit(); err != nil {
-			zap.L().Warn("paragraph tokenized FTS upsert 提交失败", zap.Error(err))
-			return false
-		}
 	}
 	return true
 }
@@ -74,30 +176,26 @@ func (s *Store) FtsDeleteTokenizedParagraph(paragraphHash string, conn *Conn) bo
 	if err != nil {
 		return false
 	}
-	ownsTransaction := !c.InTransaction()
 	exists, err := s.tableExists(c, "paragraphs_tokenized_fts")
 	if err != nil || !exists {
 		return false
 	}
-	if _, err := c.Exec("DELETE FROM paragraphs_tokenized_fts WHERE paragraph_hash = ?", paragraphHash); err != nil {
+	if err := runTokenizedFTSWrite(c, func(txConn *Conn) error {
+		var rowid int64
+		rowErr := txConn.QueryRow("SELECT rowid FROM paragraphs WHERE hash = ?", paragraphHash).Scan(&rowid)
+		if rowErr != nil && rowErr != sql.ErrNoRows {
+			return rowErr
+		}
+		hasRowID := rowErr == nil
+		aligned := s.isParagraphTokenizedFTSRowIDAligned(txConn)
+		deleted, err := s.deleteTokenizedParagraphRow(txConn, rowid, hasRowID, paragraphHash, aligned)
+		if err != nil {
+			return err
+		}
+		return s.adjustParagraphTokenizedFTSMeta(txConn, -deleted)
+	}); err != nil {
 		zap.L().Warn("paragraph tokenized FTS delete 失败", zap.Error(err))
-		if ownsTransaction && c.InTransaction() {
-			_ = c.Rollback()
-		}
 		return false
-	}
-	if err := s.refreshParagraphTokenizedFTSMeta(c); err != nil {
-		zap.L().Warn("paragraph tokenized FTS delete 失败", zap.Error(err))
-		if ownsTransaction && c.InTransaction() {
-			_ = c.Rollback()
-		}
-		return false
-	}
-	if ownsTransaction {
-		if err := c.Commit(); err != nil {
-			zap.L().Warn("paragraph tokenized FTS delete 提交失败", zap.Error(err))
-			return false
-		}
 	}
 	return true
 }

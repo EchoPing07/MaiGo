@@ -237,22 +237,13 @@ func toRetrievalScope(scope *services.RetrievalScope) *retrieval.RetrievalScope 
 	if scope == nil {
 		return nil
 	}
-	convert := func(source map[string]struct{}) map[string]struct{} {
-		if source == nil {
-			return nil
-		}
-		out := make(map[string]struct{}, len(source))
-		for key := range source {
-			out[key] = struct{}{}
-		}
-		return out
-	}
 	return &retrieval.RetrievalScope{
 		Key:          scope.Key,
-		ParagraphIDs: convert(scope.ParagraphIDs),
-		RelationIDs:  convert(scope.RelationIDs),
-		EntityIDs:    convert(scope.EntityIDs),
-		EpisodeIDs:   convert(scope.EpisodeIDs),
+		Identity:     scope.Identity,
+		ParagraphIDs: scope.ParagraphIDs,
+		RelationIDs:  scope.RelationIDs,
+		EntityIDs:    scope.EntityIDs,
+		EpisodeIDs:   scope.EpisodeIDs,
 	}
 }
 

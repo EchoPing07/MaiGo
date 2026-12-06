@@ -8,11 +8,56 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"MaiGo/internal/common/database/sqlite"
 )
+
+var dbWriteVersions sync.Map
+
+func writeVersionCounterForPath(path string) *atomic.Uint64 {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(strings.ToLower(trimmed), "file::memory:") {
+		return &atomic.Uint64{}
+	}
+	key := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	if existing, ok := dbWriteVersions.Load(key); ok {
+		return existing.(*atomic.Uint64)
+	}
+	counter := &atomic.Uint64{}
+	actual, _ := dbWriteVersions.LoadOrStore(key, counter)
+	return actual.(*atomic.Uint64)
+}
+
+func isReadOnlyExecStatement(query string) bool {
+	trimmed := strings.TrimSpace(query)
+	if len(trimmed) < 5 {
+		return false
+	}
+	var prefix [10]byte
+	n := len(trimmed)
+	if n > len(prefix) {
+		n = len(prefix)
+	}
+	for i := 0; i < n; i++ {
+		c := trimmed[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		prefix[i] = c
+	}
+	head := string(prefix[:n])
+	return strings.HasPrefix(head, "BEGIN") ||
+		strings.HasPrefix(head, "SAVEPOINT") ||
+		strings.HasPrefix(head, "PRAGMA")
+}
 
 // 与 Python 逐字一致的错误文案
 var (
@@ -53,16 +98,38 @@ func newManagedState() *managedState {
 // Conn 对应 Python ManagedSQLiteConnection 的受管语义。
 // session 非空时是事务视图：所有语句固定走同一条物理连接，BEGIN/SAVEPOINT 状态不会被其他调用者打断
 type Conn struct {
-	mu      sync.Mutex
-	db      *sql.DB
-	session *sql.Conn
-	state   *managedState
-	closed  bool
+	mu           sync.Mutex
+	db           *sql.DB
+	session      *sql.Conn
+	state        *managedState
+	writeVersion *atomic.Uint64
+	closed       bool
+}
+
+func (c *Conn) WriteVersion() uint64 {
+	if c == nil || c.writeVersion == nil {
+		return 0
+	}
+	return c.writeVersion.Load()
+}
+
+func (c *Conn) bumpWriteVersion(query string) {
+	if c == nil || c.writeVersion == nil || isReadOnlyExecStatement(query) {
+		return
+	}
+	c.writeVersion.Add(1)
 }
 
 func newConn(path string, timeout time.Duration) (*Conn, error) {
+	return newConnWithVersion(path, timeout, nil)
+}
+
+func newConnWithVersion(path string, timeout time.Duration, writeVersion *atomic.Uint64) (*Conn, error) {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
+	}
+	if writeVersion == nil {
+		writeVersion = writeVersionCounterForPath(path)
 	}
 	db, err := sqlite.Open(path,
 		fmt.Sprintf("busy_timeout(%d)", timeout.Milliseconds()),
@@ -78,7 +145,7 @@ func newConn(path string, timeout time.Duration) (*Conn, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Conn{db: db}, nil
+	return &Conn{db: db, writeVersion: writeVersion}, nil
 }
 
 // Commit 受管事务中为空操作，对齐 Python 延迟提交
@@ -210,18 +277,36 @@ func (c *Conn) Exec(query string, args ...any) (sql.Result, error) {
 }
 
 func (c *Conn) exec(query string, args ...any) (sql.Result, error) {
+	var (
+		res sql.Result
+		err error
+	)
 	if c.session != nil {
-		return c.session.ExecContext(context.Background(), query, args...)
+		res, err = c.session.ExecContext(context.Background(), query, args...)
+	} else {
+		res, err = c.db.Exec(query, args...)
 	}
-	return c.db.Exec(query, args...)
+	if err == nil {
+		c.bumpWriteVersion(query)
+	}
+	return res, err
 }
 
 // ExecContext 带上下文执行
 func (c *Conn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	var (
+		res sql.Result
+		err error
+	)
 	if c.session != nil {
-		return c.session.ExecContext(ctx, query, args...)
+		res, err = c.session.ExecContext(ctx, query, args...)
+	} else {
+		res, err = c.db.ExecContext(ctx, query, args...)
 	}
-	return c.db.ExecContext(ctx, query, args...)
+	if err == nil {
+		c.bumpWriteVersion(query)
+	}
+	return res, err
 }
 
 // Query 查询多行
@@ -286,8 +371,9 @@ func (c *Conn) Closed() bool {
 // Manager 对应 Python SQLiteConnectionManager
 // Python 按线程持连接；Go 侧基础连接从池中取用物理连接，事务独占一条直到提交或回滚
 type Manager struct {
-	path    string
-	timeout time.Duration
+	path         string
+	timeout      time.Duration
+	writeVersion *atomic.Uint64
 
 	mu      sync.Mutex
 	conns   map[*Conn]struct{}
@@ -300,7 +386,20 @@ func NewManager(path string, timeout time.Duration) *Manager {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	return &Manager{path: path, timeout: timeout, conns: make(map[*Conn]struct{})}
+	return &Manager{
+		path:         path,
+		timeout:      timeout,
+		writeVersion: writeVersionCounterForPath(path),
+		conns:        make(map[*Conn]struct{}),
+	}
+}
+
+// WriteVersion 返回数据库当前写版本号
+func (m *Manager) WriteVersion() uint64 {
+	if m == nil || m.writeVersion == nil {
+		return 0
+	}
+	return m.writeVersion.Load()
 }
 
 // Path 返回数据库路径
@@ -316,7 +415,7 @@ func (m *Manager) Conn() (*Conn, error) {
 	if m.primary != nil && !m.primary.Closed() {
 		return m.primary, nil
 	}
-	c, err := newConn(m.path, m.timeout)
+	c, err := newConnWithVersion(m.path, m.timeout, m.writeVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +431,7 @@ func (m *Manager) NewConn() (*Conn, error) {
 	if m.closed {
 		return nil, ErrManagerClosed
 	}
-	c, err := newConn(m.path, m.timeout)
+	c, err := newConnWithVersion(m.path, m.timeout, m.writeVersion)
 	if err != nil {
 		return nil, err
 	}

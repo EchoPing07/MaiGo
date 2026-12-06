@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -27,8 +28,8 @@ type npyDtype struct {
 	size int
 }
 
-// writeAdjacencyNPZ 以 scipy 兼容格式写出邻接矩阵 npz，format 决定 CSR/CSC 布局
-func writeAdjacencyNPZ(path string, matrix *sparseMatrix, format SparseMatrixFormat) error {
+// encodeAdjacencyNPZ 以 scipy 兼容格式编码邻接矩阵 npz 字节，format 决定 CSR/CSC 布局
+func encodeAdjacencyNPZ(matrix *sparseMatrix, format SparseMatrixFormat) ([]byte, error) {
 	view := matrix.csrView()
 	if normalizeMatrixFormat(format) == SparseMatrixFormatCSC {
 		view = matrix.cscView()
@@ -54,17 +55,26 @@ func writeAdjacencyNPZ(path string, matrix *sparseMatrix, format SparseMatrixFor
 		entry, err := writer.CreateHeader(header)
 		if err != nil {
 			_ = writer.Close()
-			return fmt.Errorf("写入图邻接快照失败: %w", err)
+			return nil, fmt.Errorf("写入图邻接快照失败: %w", err)
 		}
 		if _, err := entry.Write(encodeNPY(part.descr, part.shape, part.data)); err != nil {
 			_ = writer.Close()
-			return fmt.Errorf("写入图邻接快照失败: %w", err)
+			return nil, fmt.Errorf("写入图邻接快照失败: %w", err)
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return fmt.Errorf("写入图邻接快照失败: %w", err)
+		return nil, fmt.Errorf("写入图邻接快照失败: %w", err)
 	}
-	return atomicWriteFile(path, buffer.Bytes())
+	return buffer.Bytes(), nil
+}
+
+// writeAdjacencyNPZ 以 scipy 兼容格式写出邻接矩阵 npz，format 决定 CSR/CSC 布局
+func writeAdjacencyNPZ(path string, matrix *sparseMatrix, format SparseMatrixFormat) error {
+	raw, err := encodeAdjacencyNPZ(matrix, format)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(path, raw)
 }
 
 // readAdjacencyNPZ 读取 scipy 兼容的邻接矩阵 npz，格式不支持时显式报错
@@ -140,6 +150,26 @@ func readAdjacencyNPZ(path string) (*sparseMatrix, error) {
 	}
 }
 
+// sortAndMergeRowEntries 对未按列升序排列的行内元素稳定排序并累加重复列权重
+func sortAndMergeRowEntries(entries []matrixEntry) []matrixEntry {
+	if len(entries) <= 1 {
+		return entries
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].col < entries[j].col
+	})
+	writeIdx := 0
+	for i := 1; i < len(entries); i++ {
+		if entries[i].col == entries[writeIdx].col {
+			entries[writeIdx].weight += entries[i].weight
+			continue
+		}
+		writeIdx++
+		entries[writeIdx] = entries[i]
+	}
+	return entries[:writeIdx+1]
+}
+
 // buildCSRFromNPZ 由 CSR 数组构建邻接矩阵
 func buildCSRFromNPZ(arrays map[string]*graphNpyArray, data []float32, size int) (*sparseMatrix, error) {
 	indices, indptr, nnz, err := readIndicesAndIndptr(arrays, data, size)
@@ -153,13 +183,36 @@ func buildCSRFromNPZ(arrays map[string]*graphNpyArray, data []float32, size int)
 		if start < 0 || end < start || end > nnz {
 			return nil, fmt.Errorf("图邻接矩阵 CSR indptr 非法: 行 %d [%d, %d)", row, start, end)
 		}
+		count := end - start
+		if count == 0 {
+			continue
+		}
+		rowEntries := make([]matrixEntry, 0, count)
+		sorted := true
+		prevCol := int32(-1)
 		for pos := start; pos < end; pos++ {
 			col := int(indices[pos])
 			if col < 0 || col >= size {
 				return nil, fmt.Errorf("图邻接矩阵 CSR 列索引越界: %d", col)
 			}
-			matrix.setRaw(row, col, matrix.get(row, col)+data[pos])
+			col32 := int32(col)
+			if len(rowEntries) > 0 {
+				if col32 == prevCol {
+					rowEntries[len(rowEntries)-1].weight += data[pos]
+					continue
+				}
+				if col32 < prevCol {
+					sorted = false
+				}
+			}
+			rowEntries = append(rowEntries, matrixEntry{col: col32, weight: data[pos]})
+			prevCol = col32
 		}
+		if !sorted {
+			rowEntries = sortAndMergeRowEntries(rowEntries)
+		}
+		matrix.rows[row] = rowEntries
+		matrix.entryCount += len(rowEntries)
 	}
 	return matrix, nil
 }
@@ -170,7 +223,7 @@ func buildCSCFromNPZ(arrays map[string]*graphNpyArray, data []float32, size int)
 	if err != nil {
 		return nil, err
 	}
-	matrix := newSparseMatrix(size)
+	rowCounts := make([]int, size)
 	for col := 0; col < size; col++ {
 		start := int(indptr[col])
 		end := int(indptr[col+1])
@@ -182,7 +235,28 @@ func buildCSCFromNPZ(arrays map[string]*graphNpyArray, data []float32, size int)
 			if row < 0 || row >= size {
 				return nil, fmt.Errorf("图邻接矩阵 CSC 行索引越界: %d", row)
 			}
-			matrix.setRaw(row, col, matrix.get(row, col)+data[pos])
+			rowCounts[row]++
+		}
+	}
+	matrix := newSparseMatrix(size)
+	for row := 0; row < size; row++ {
+		if rowCounts[row] > 0 {
+			matrix.rows[row] = make([]matrixEntry, 0, rowCounts[row])
+		}
+	}
+	for col := 0; col < size; col++ {
+		start := int(indptr[col])
+		end := int(indptr[col+1])
+		col32 := int32(col)
+		for pos := start; pos < end; pos++ {
+			row := int(indices[pos])
+			entries := matrix.rows[row]
+			if len(entries) > 0 && entries[len(entries)-1].col == col32 {
+				entries[len(entries)-1].weight += data[pos]
+				continue
+			}
+			matrix.rows[row] = append(entries, matrixEntry{col: col32, weight: data[pos]})
+			matrix.entryCount++
 		}
 	}
 	return matrix, nil
@@ -209,14 +283,48 @@ func buildCOOFromNPZ(arrays map[string]*graphNpyArray, data []float32, size int)
 	if len(rows) != len(cols) || len(rows) != len(data) {
 		return nil, fmt.Errorf("图邻接矩阵 COO 数组长度不一致: %d, %d, %d", len(rows), len(cols), len(data))
 	}
-	matrix := newSparseMatrix(size)
+	rowCounts := make([]int, size)
 	for idx := range data {
 		row := int(rows[idx])
 		col := int(cols[idx])
 		if row < 0 || row >= size || col < 0 || col >= size {
 			return nil, fmt.Errorf("图邻接矩阵 COO 索引越界: %d, %d", row, col)
 		}
-		matrix.setRaw(row, col, matrix.get(row, col)+data[idx])
+		rowCounts[row]++
+	}
+	matrix := newSparseMatrix(size)
+	rowUnsorted := make([]bool, size)
+	for row := 0; row < size; row++ {
+		if rowCounts[row] > 0 {
+			matrix.rows[row] = make([]matrixEntry, 0, rowCounts[row])
+		}
+	}
+	for idx := range data {
+		row := int(rows[idx])
+		col32 := int32(cols[idx])
+		entries := matrix.rows[row]
+		if len(entries) > 0 {
+			last := &entries[len(entries)-1]
+			if last.col == col32 {
+				last.weight += data[idx]
+				continue
+			}
+			if col32 < last.col {
+				rowUnsorted[row] = true
+			}
+		}
+		matrix.rows[row] = append(entries, matrixEntry{col: col32, weight: data[idx]})
+	}
+	for row := 0; row < size; row++ {
+		entries := matrix.rows[row]
+		if len(entries) == 0 {
+			continue
+		}
+		if rowUnsorted[row] {
+			entries = sortAndMergeRowEntries(entries)
+			matrix.rows[row] = entries
+		}
+		matrix.entryCount += len(entries)
 	}
 	return matrix, nil
 }

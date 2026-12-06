@@ -9,6 +9,7 @@ package storage
 // 压缩完成后直接从成对文件重建内存索引（内容等价）
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 
@@ -160,16 +161,24 @@ func (s *VectorStore) writeCompactionTmpPairLocked(tmpBinPath string, tmpIDsPath
 	}
 	defer func() { _ = outputIDs.Close() }()
 
-	const chunkRows = 10000
-	vectorBuffer := make([]byte, chunkRows*int(itemSize))
-	idBuffer := make([]byte, chunkRows*8)
+	vecWriter := bufio.NewWriterSize(outputVectors, 256<<10)
+	idWriter := bufio.NewWriterSize(outputIDs, 64<<10)
+
+	rowSize := int(itemSize)
+	maxChunkRows := max(1, (4<<20)/rowSize)
+	if maxChunkRows > 10000 {
+		maxChunkRows = 10000
+	}
+	allocRows := int(min(totalRows, int64(maxChunkRows)))
+	vectorBuffer := make([]byte, allocRows*rowSize)
+	idBuffer := make([]byte, allocRows*8)
 	var written int64
 	for processed := int64(0); processed < totalRows; {
-		batch := int64(chunkRows)
+		batch := int64(allocRows)
 		if totalRows-processed < batch {
 			batch = totalRows - processed
 		}
-		vectorChunk := vectorBuffer[:int(batch)*int(itemSize)]
+		vectorChunk := vectorBuffer[:int(batch)*rowSize]
 		idChunk := idBuffer[:int(batch)*8]
 		if _, err := readFullAt(inputVectors, vectorChunk, processed*itemSize); err != nil {
 			return 0, err
@@ -177,20 +186,35 @@ func (s *VectorStore) writeCompactionTmpPairLocked(tmpBinPath string, tmpIDsPath
 		if _, err := readFullAt(inputIDs, idChunk, processed*8); err != nil {
 			return 0, err
 		}
+		kept := 0
 		for index := 0; index < int(batch); index++ {
-			intID := decodeBigEndianInt64(idChunk[index*8:])
+			idOff := index * 8
+			intID := decodeBigEndianInt64(idChunk[idOff:])
 			if _, deleted := s.deletedIDs[intID]; deleted {
 				continue
 			}
-			if _, err := outputVectors.Write(vectorChunk[index*int(itemSize) : (index+1)*int(itemSize)]); err != nil {
+			if kept != index {
+				copy(vectorChunk[kept*rowSize:(kept+1)*rowSize], vectorChunk[index*rowSize:(index+1)*rowSize])
+				copy(idChunk[kept*8:(kept+1)*8], idChunk[idOff:idOff+8])
+			}
+			kept++
+		}
+		if kept > 0 {
+			if _, err := vecWriter.Write(vectorChunk[:kept*rowSize]); err != nil {
 				return 0, err
 			}
-			if _, err := outputIDs.Write(idChunk[index*8 : (index+1)*8]); err != nil {
+			if _, err := idWriter.Write(idChunk[:kept*8]); err != nil {
 				return 0, err
 			}
-			written++
+			written += int64(kept)
 		}
 		processed += batch
+	}
+	if err := vecWriter.Flush(); err != nil {
+		return 0, err
+	}
+	if err := idWriter.Flush(); err != nil {
+		return 0, err
 	}
 	if err := outputVectors.Sync(); err != nil {
 		return 0, err

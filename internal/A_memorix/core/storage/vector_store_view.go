@@ -22,8 +22,10 @@ type ReadOnlyVectorStoreView struct {
 
 	knownHashes map[int64]string
 	rowOffsets  map[int64]int64
-	entries     map[int64][]float32
-	entryOrder  []int64
+	vectors     []float32
+	rowInvNorms []float32
+	rowHashes   []string
+	idToRow     map[int64]int
 	vectorBytes int64
 	lock        sync.RWMutex
 }
@@ -239,7 +241,6 @@ func NewReadOnlyVectorStoreView(dataDir string, dimension int, knownHashes map[i
 		Report:      report,
 		knownHashes: hashes,
 		rowOffsets:  offsets,
-		entries:     map[int64][]float32{},
 		vectorBytes: int64(max(1, dimension)) * 2,
 	}
 	if err := view.loadIndex(); err != nil {
@@ -248,7 +249,7 @@ func NewReadOnlyVectorStoreView(dataDir string, dimension int, knownHashes map[i
 	return view, nil
 }
 
-// loadIndex 按行号读取可信向量并归一化，对齐 _load_index
+// loadIndex 按磁盘行号顺序读取可信向量并预计算归一化倒数，对齐 _load_index
 func (v *ReadOnlyVectorStoreView) loadIndex() error {
 	if len(v.rowOffsets) == 0 {
 		return nil
@@ -259,11 +260,33 @@ func (v *ReadOnlyVectorStoreView) loadIndex() error {
 	}
 	defer func() { _ = file.Close() }()
 
-	raw := make([]byte, v.vectorBytes)
+	type offsetPair struct {
+		intID  int64
+		offset int64
+	}
+	pairs := make([]offsetPair, 0, len(v.rowOffsets))
 	for intID, offset := range v.rowOffsets {
-		if _, err := file.ReadAt(raw, offset*v.vectorBytes); err != nil {
+		pairs = append(pairs, offsetPair{intID: intID, offset: offset})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].offset != pairs[j].offset {
+			return pairs[i].offset < pairs[j].offset
+		}
+		return pairs[i].intID < pairs[j].intID
+	})
+
+	dim := v.Dimension
+	vectors := make([]float32, 0, len(pairs)*dim)
+	invNorms := make([]float32, 0, len(pairs))
+	rowHashes := make([]string, 0, len(pairs))
+	idToRow := make(map[int64]int, len(pairs))
+
+	raw := make([]byte, v.vectorBytes)
+	scratch := make([]float32, dim)
+	for _, pair := range pairs {
+		if _, err := file.ReadAt(raw, pair.offset*v.vectorBytes); err != nil {
 			return NewVectorStoreIntegrityError(
-				fmt.Sprintf("读取可信旧向量时记录不完整: int_id=%d", intID),
+				fmt.Sprintf("读取可信旧向量时记录不完整: int_id=%d", pair.intID),
 				VectorStoreIntegrityOptions{
 					ErrorCode:         "legacy_view_record_truncated",
 					PairAligned:       boolPointer(false),
@@ -272,37 +295,54 @@ func (v *ReadOnlyVectorStoreView) loadIndex() error {
 				},
 			)
 		}
-		vector := decodeFloat16Row(raw, v.Dimension)
-		normalizeVector(vector)
-		v.entries[intID] = vector
-		v.entryOrder = append(v.entryOrder, intID)
+		hashValue, ok := v.knownHashes[pair.intID]
+		if !ok {
+			continue
+		}
+		decodeFloat16Into(scratch, raw)
+		norm := vectorNormValue(scratch)
+		var invNorm float32
+		if math.IsNaN(norm) || math.IsInf(norm, 0) {
+			normalizeVector(scratch)
+			invNorm = 1
+		} else {
+			if norm < 1e-12 {
+				norm = 1e-12
+			}
+			if math.Abs(norm-1.0) <= 1e-6 {
+				invNorm = 1
+			} else {
+				invNorm = float32(1.0 / norm)
+			}
+		}
+		rowIdx := len(rowHashes)
+		vectors = append(vectors, scratch...)
+		invNorms = append(invNorms, invNorm)
+		rowHashes = append(rowHashes, hashValue)
+		idToRow[pair.intID] = rowIdx
 	}
+	v.vectors = vectors
+	v.rowInvNorms = invNorms
+	v.rowHashes = rowHashes
+	v.idToRow = idToRow
 	return nil
 }
 
 // Search 在可信交集上检索，对齐 ReadOnlyVectorStoreView.search
 func (v *ReadOnlyVectorStoreView) Search(query []float32, k int, filterDeleted bool, allowedIDs []string) ([]string, []float32, error) {
 	_ = filterDeleted
-	var allowed map[string]struct{}
-	if allowedIDs != nil {
-		allowed = make(map[string]struct{}, len(allowedIDs))
-		for _, value := range allowedIDs {
-			allowed[value] = struct{}{}
-		}
-		if len(allowed) == 0 {
-			return []string{}, []float32{}, nil
-		}
+	if allowedIDs != nil && len(allowedIDs) == 0 {
+		return []string{}, []float32{}, nil
 	}
 
-	queryLocal := append([]float32(nil), query...)
-	if len(queryLocal) != v.Dimension {
+	if len(query) != v.Dimension {
 		return nil, nil, fmt.Errorf(
 			"query embedding dimension mismatch: expected=%d got=%d",
 			v.Dimension,
-			len(queryLocal),
+			len(query),
 		)
 	}
-	for _, value := range queryLocal {
+	for _, value := range query {
 		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
 			return nil, nil, fmt.Errorf("query embedding contains non-finite values")
 		}
@@ -310,41 +350,83 @@ func (v *ReadOnlyVectorStoreView) Search(query []float32, k int, filterDeleted b
 
 	v.lock.RLock()
 	defer v.lock.RUnlock()
-	if len(v.entries) == 0 {
+	numRows := len(v.rowHashes)
+	if numRows == 0 {
 		return []string{}, []float32{}, nil
 	}
+
+	queryLocal := append([]float32(nil), query...)
 	normalizeVector(queryLocal)
 	requestedK := max(1, k)
-	type scored struct {
-		id    int64
-		score float32
-	}
-	candidates := make([]scored, 0, len(v.entryOrder))
-	for _, intID := range v.entryOrder {
-		vector, ok := v.entries[intID]
-		if !ok {
-			continue
-		}
-		hashValue, ok := v.knownHashes[intID]
-		if !ok {
-			continue
-		}
-		if allowed != nil {
-			if _, ok := allowed[hashValue]; !ok {
+	heap := newTopKMinHeap(requestedK)
+	dim := v.Dimension
+
+	if allowedIDs != nil && len(allowedIDs) <= indexedSearchMaxAllowed && len(allowedIDs)*8 < numRows {
+		rowIndices := make([]int, 0, len(allowedIDs))
+		for _, hashValue := range allowedIDs {
+			intID := GenerateVectorID(hashValue)
+			rowIdx, ok := v.idToRow[intID]
+			if !ok || v.rowHashes[rowIdx] != hashValue {
 				continue
 			}
+			rowIndices = append(rowIndices, rowIdx)
 		}
-		candidates = append(candidates, scored{id: intID, score: dotProduct(queryLocal, vector)})
+		if len(rowIndices) == 0 {
+			return []string{}, []float32{}, nil
+		}
+		if len(rowIndices) > 1 {
+			sort.Ints(rowIndices)
+			uniqueCount := 1
+			for i := 1; i < len(rowIndices); i++ {
+				if rowIndices[i] != rowIndices[uniqueCount-1] {
+					rowIndices[uniqueCount] = rowIndices[i]
+					uniqueCount++
+				}
+			}
+			rowIndices = rowIndices[:uniqueCount]
+		}
+		for _, idx := range rowIndices {
+			base := idx * dim
+			score := DotFloat32(queryLocal, v.vectors[base:base+dim])
+			if inv := v.rowInvNorms[idx]; inv != 1 {
+				score *= inv
+			}
+			heap.push(int32(idx), v.rowHashes[idx], float64(score))
+		}
+	} else {
+		var allowed map[string]struct{}
+		if allowedIDs != nil {
+			allowed = make(map[string]struct{}, len(allowedIDs))
+			for _, value := range allowedIDs {
+				allowed[value] = struct{}{}
+			}
+		}
+		for idx, hashValue := range v.rowHashes {
+			if allowed != nil {
+				if _, ok := allowed[hashValue]; !ok {
+					continue
+				}
+			}
+			base := idx * dim
+			score := DotFloat32(queryLocal, v.vectors[base:base+dim])
+			if inv := v.rowInvNorms[idx]; inv != 1 {
+				score *= inv
+			}
+			heap.push(int32(idx), hashValue, float64(score))
+		}
 	}
-	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
-	if len(candidates) > requestedK {
-		candidates = candidates[:requestedK]
+
+	if len(heap.items) == 0 {
+		return []string{}, []float32{}, nil
 	}
-	ids := make([]string, 0, len(candidates))
-	scores := make([]float32, 0, len(candidates))
-	for _, item := range candidates {
-		ids = append(ids, v.knownHashes[item.id])
-		scores = append(scores, item.score)
+	sort.Slice(heap.items, func(i, j int) bool {
+		return candidateBetter(heap.items[i], heap.items[j])
+	})
+	ids := make([]string, len(heap.items))
+	scores := make([]float32, len(heap.items))
+	for i, item := range heap.items {
+		ids[i] = item.hash
+		scores[i] = float32(item.score)
 	}
 	return ids, scores, nil
 }

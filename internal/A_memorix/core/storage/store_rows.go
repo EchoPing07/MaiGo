@@ -36,11 +36,34 @@ func scanRowToMap(rows *sql.Rows) (map[string]any, error) {
 // scanRowsToMaps 读取全部结果行
 func scanRowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	defer rows.Close()
-	out := make([]map[string]any, 0, 16)
+	var (
+		columns  []string
+		values   []any
+		pointers []any
+		out      = []map[string]any{}
+	)
 	for rows.Next() {
-		row, err := scanRowToMap(rows)
-		if err != nil {
+		if columns == nil {
+			var err error
+			columns, err = rows.Columns()
+			if err != nil {
+				return nil, err
+			}
+			values = make([]any, len(columns))
+			pointers = make([]any, len(columns))
+			for i := range values {
+				pointers[i] = &values[i]
+			}
+			out = make([]map[string]any, 0, 16)
+		} else {
+			clear(values)
+		}
+		if err := rows.Scan(pointers...); err != nil {
 			return nil, err
+		}
+		row := make(map[string]any, len(columns))
+		for i, column := range columns {
+			row[column] = normalizeSQLiteValue(values[i])
 		}
 		out = append(out, row)
 	}

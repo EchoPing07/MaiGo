@@ -9,6 +9,21 @@ import (
 	"strings"
 )
 
+// graphNodeFinder 图存储的 O(1) 节点查找能力
+type graphNodeFinder interface {
+	FindNode(node string, ignoreCase bool) (string, bool)
+}
+
+// paragraphEntitiesBatchMeta 批量查询段落实体的可选元数据能力
+type paragraphEntitiesBatchMeta interface {
+	GetParagraphEntitiesByHashes(paragraphHashes []string) (map[string][]map[string]any, error)
+}
+
+// paragraphRelationsBatchMeta 批量查询段落关系的可选元数据能力
+type paragraphRelationsBatchMeta interface {
+	GetParagraphRelationsByHashes(paragraphHashes []string) (map[string][]map[string]any, error)
+}
+
 // serializeGraph 对齐 _serialize_graph
 func (s *GraphAdminService) serializeGraph(limit int) map[string]any {
 	graphStore := s.Graph()
@@ -30,8 +45,15 @@ func (s *GraphAdminService) serializeGraph(limit int) map[string]any {
 		nodePayload = append(nodePayload, map[string]any{"id": name, "name": name, "attributes": attributes})
 	}
 
+	type preparedEdge struct {
+		source         string
+		target         string
+		relationHashes []string
+	}
 	entries := graphStore.IterEdgeHashEntries()
-	edgePayload := make([]any, 0, len(entries))
+	prepared := make([]preparedEdge, 0, len(entries))
+	allRelationHashes := make([]string, 0, len(entries))
+	seenRelationHashes := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		if _, ok := nodeSet[entry.Source]; !ok {
 			continue
@@ -43,24 +65,62 @@ func (s *GraphAdminService) serializeGraph(limit int) map[string]any {
 		for hashValue := range entry.Hashes {
 			if strings.TrimSpace(hashValue) != "" {
 				relationHashes = append(relationHashes, hashValue)
+				if _, exists := seenRelationHashes[hashValue]; !exists {
+					seenRelationHashes[hashValue] = struct{}{}
+					allRelationHashes = append(allRelationHashes, hashValue)
+				}
 			}
 		}
 		sort.Strings(relationHashes)
-		rows := s.queryRelationRowsByHashes(relationHashes, false)
-		predicates := make([]string, 0, len(rows))
-		for _, row := range rows {
-			predicates = append(predicates, rowString(row, "predicate"))
+		prepared = append(prepared, preparedEdge{
+			source:         entry.Source,
+			target:         entry.Target,
+			relationHashes: relationHashes,
+		})
+	}
+
+	var relationsByHash map[string]map[string]any
+	var paragraphHashesByRelation map[string][]string
+	if s.Meta() != nil && len(allRelationHashes) > 0 {
+		if loaded, err := s.Meta().GetRelationsByHashes(allRelationHashes, false); err == nil {
+			relationsByHash = loaded
+		}
+		if loaded, err := s.Meta().GetParagraphHashesByRelationHashes(allRelationHashes); err == nil {
+			paragraphHashesByRelation = loaded
+		}
+	}
+
+	edgePayload := make([]any, 0, len(prepared))
+	for _, edge := range prepared {
+		predicates := make([]string, 0, len(edge.relationHashes))
+		seenEvidence := make(map[string]struct{})
+		for _, hashValue := range edge.relationHashes {
+			row := relationsByHash[hashValue]
+			if row == nil {
+				row = relationsByHash[strings.TrimSpace(hashValue)]
+			}
+			if row != nil {
+				predicates = append(predicates, rowString(row, "predicate"))
+			}
+			paraHashes, ok := paragraphHashesByRelation[hashValue]
+			if !ok {
+				paraHashes = paragraphHashesByRelation[strings.TrimSpace(hashValue)]
+			}
+			for _, paraHash := range paraHashes {
+				if paraHash != "" {
+					seenEvidence[paraHash] = struct{}{}
+				}
+			}
 		}
 		predicates = dedupeStrings(predicates)
-		evidenceHashes := s.queryDistinctParagraphHashesForRelations(relationHashes, 0)
 		edgePayload = append(edgePayload, map[string]any{
-			"source":          entry.Source,
-			"target":          entry.Target,
-			"weight":          graphStore.GetEdgeWeight(entry.Source, entry.Target),
-			"relation_hashes": relationHashes,
+			"source":          edge.source,
+			"target":          edge.target,
+			"weight":          graphStore.GetEdgeWeight(edge.source, edge.target),
+			"relation_hashes": edge.relationHashes,
 			"predicates":      predicates,
-			"relation_count":  len(relationHashes),
-			"evidence_count":  len(evidenceHashes),
+			"relation_count":  len(edge.relationHashes),
+			"evidence_count":  len(seenEvidence),
 			"label":           buildGraphEdgeLabel(predicates),
 		})
 	}
@@ -343,13 +403,26 @@ func (s *GraphAdminService) loadParagraphRows(hashes []string) []map[string]any 
 	if s.Meta() == nil {
 		return nil
 	}
-	out := make([]map[string]any, 0, len(hashes))
-	for _, hashValue := range dedupeStrings(hashes) {
-		row, err := s.Meta().GetParagraph(hashValue)
-		if err != nil || row == nil {
-			continue
+	unique := dedupeStrings(hashes)
+	if len(unique) == 0 {
+		return []map[string]any{}
+	}
+	byHash, err := s.Meta().GetParagraphsByHashes(unique)
+	if err != nil {
+		out := make([]map[string]any, 0, len(unique))
+		for _, hashValue := range unique {
+			row, getErr := s.Meta().GetParagraph(hashValue)
+			if getErr != nil || row == nil || rowBool(row, "is_deleted") {
+				continue
+			}
+			out = append(out, row)
 		}
-		if rowBool(row, "is_deleted") {
+		return out
+	}
+	out := make([]map[string]any, 0, len(byHash))
+	for _, hashValue := range unique {
+		row := byHash[hashValue]
+		if row == nil || rowBool(row, "is_deleted") {
 			continue
 		}
 		out = append(out, row)
@@ -364,9 +437,22 @@ func (s *GraphAdminService) resolveGraphNodeName(nodeID string) string {
 		return ""
 	}
 	if graphStore := s.Graph(); graphStore != nil {
-		for _, name := range graphStore.GetNodes() {
-			if strings.EqualFold(name, token) {
-				return name
+		if finder, ok := graphStore.(graphNodeFinder); ok {
+			if found, exists := finder.FindNode(token, true); exists {
+				if strings.EqualFold(found, token) {
+					return found
+				}
+				for _, name := range graphStore.GetNodes() {
+					if strings.EqualFold(name, token) {
+						return name
+					}
+				}
+			}
+		} else {
+			for _, name := range graphStore.GetNodes() {
+				if strings.EqualFold(name, token) {
+					return name
+				}
 			}
 		}
 	}
@@ -445,6 +531,39 @@ func (s *GraphAdminService) paragraphHashesForRelation(hashValue string) []strin
 		out = append(out, rowString(row, "paragraph_hash"))
 	}
 	return out
+}
+
+// paragraphHashesForRelationsBatch 批量查询多条关系关联的段落哈希，保持按段落哈希升序
+func (s *GraphAdminService) paragraphHashesForRelationsBatch(hashes []string) map[string][]string {
+	unique := dedupeStrings(hashes)
+	grouped := make(map[string][]string, len(unique))
+	if s.Meta() == nil || len(unique) == 0 {
+		return grouped
+	}
+	const batchSize = 900
+	for start := 0; start < len(unique); start += batchSize {
+		end := start + batchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		batch := unique[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		params := make([]any, 0, len(batch))
+		for _, token := range batch {
+			params = append(params, token)
+		}
+		rows, err := s.Meta().Query(
+			"SELECT relation_hash, paragraph_hash FROM paragraph_relations WHERE relation_hash IN ("+placeholders+") ORDER BY relation_hash ASC, paragraph_hash ASC",
+			params...)
+		if err != nil {
+			continue
+		}
+		for _, row := range rows {
+			relHash := rowString(row, "relation_hash")
+			grouped[relHash] = append(grouped[relHash], rowString(row, "paragraph_hash"))
+		}
+	}
+	return grouped
 }
 
 // buildParagraphSummary 对齐 _build_paragraph_summary
@@ -532,17 +651,27 @@ func (s *GraphAdminService) buildEvidenceGraph(focusEntities []string, relationR
 	for _, name := range focus {
 		addEntityNode(name)
 	}
-	relationHashSet := map[string]struct{}{}
+	relationHashList := make([]string, 0, len(relationRows))
+	relationHashSet := make(map[string]struct{}, len(relationRows))
 	for _, row := range relationRows {
 		hashValue := rowString(row, "hash")
 		if hashValue != "" {
 			relationHashSet[hashValue] = struct{}{}
+			relationHashList = append(relationHashList, hashValue)
 		}
+	}
+	relationParagraphMap := s.paragraphHashesForRelationsBatch(relationHashList)
+
+	for _, row := range relationRows {
+		hashValue := rowString(row, "hash")
 		id := evidenceRelationNodeID(hashValue)
 		subject := rowString(row, "subject")
 		predicate := rowString(row, "predicate")
 		object := rowString(row, "object")
-		paragraphHashes := s.paragraphHashesForRelation(hashValue)
+		paragraphHashes := relationParagraphMap[hashValue]
+		if paragraphHashes == nil {
+			paragraphHashes = []string{}
+		}
 		nodes[id] = map[string]any{
 			"id":    id,
 			"type":  "relation",
@@ -563,11 +692,39 @@ func (s *GraphAdminService) buildEvidenceGraph(focusEntities []string, relationR
 		addEdge(evidenceEntityNodeID(subject), id, "subject", "主语", 1, nil)
 		addEdge(evidenceEntityNodeID(object), id, "object", "宾语", 1, nil)
 	}
+
+	paragraphHashList := make([]string, 0, len(paragraphRows))
+	for _, row := range paragraphRows {
+		if hashValue := rowString(row, "hash"); hashValue != "" {
+			paragraphHashList = append(paragraphHashList, hashValue)
+		}
+	}
+	var entitiesByParagraph map[string][]map[string]any
+	var relationsByParagraph map[string][]map[string]any
+	if s.Meta() != nil && len(paragraphHashList) > 0 {
+		if loader, ok := s.Meta().(paragraphEntitiesBatchMeta); ok {
+			if loaded, err := loader.GetParagraphEntitiesByHashes(paragraphHashList); err == nil {
+				entitiesByParagraph = loaded
+			}
+		}
+		if loader, ok := s.Meta().(paragraphRelationsBatchMeta); ok {
+			if loaded, err := loader.GetParagraphRelationsByHashes(paragraphHashList); err == nil {
+				relationsByParagraph = loaded
+			}
+		}
+	}
+
 	for _, row := range paragraphRows {
 		hashValue := rowString(row, "hash")
 		id := evidenceParagraphNodeID(hashValue)
 		entityRows := []map[string]any{}
-		if s.Meta() != nil {
+		if entitiesByParagraph != nil {
+			if loaded, ok := entitiesByParagraph[hashValue]; ok {
+				entityRows = loaded
+			} else if loaded, ok := entitiesByParagraph[strings.TrimSpace(hashValue)]; ok {
+				entityRows = loaded
+			}
+		} else if s.Meta() != nil {
 			if loaded, err := s.Meta().GetParagraphEntities(hashValue); err == nil {
 				entityRows = loaded
 			}
@@ -598,16 +755,24 @@ func (s *GraphAdminService) buildEvidenceGraph(focusEntities []string, relationR
 			}
 			addEdge(id, evidenceEntityNodeID(name), "mentions", label, float64(mentionCount), nil)
 		}
-		if s.Meta() != nil {
-			if relationRowsForParagraph, err := s.Meta().GetParagraphRelations(hashValue); err == nil {
-				for _, relationRow := range relationRowsForParagraph {
-					relationHash := rowString(relationRow, "relation_hash")
-					if _, ok := relationHashSet[relationHash]; !ok {
-						continue
-					}
-					addEdge(id, evidenceRelationNodeID(relationHash), "supports", "支撑", 1, nil)
-				}
+		var relationRowsForParagraph []map[string]any
+		if relationsByParagraph != nil {
+			if loaded, ok := relationsByParagraph[hashValue]; ok {
+				relationRowsForParagraph = loaded
+			} else if loaded, ok := relationsByParagraph[strings.TrimSpace(hashValue)]; ok {
+				relationRowsForParagraph = loaded
 			}
+		} else if s.Meta() != nil {
+			if loaded, err := s.Meta().GetParagraphRelations(hashValue); err == nil {
+				relationRowsForParagraph = loaded
+			}
+		}
+		for _, relationRow := range relationRowsForParagraph {
+			relationHash := rowString(relationRow, "relation_hash")
+			if _, ok := relationHashSet[relationHash]; !ok {
+				continue
+			}
+			addEdge(id, evidenceRelationNodeID(relationHash), "supports", "支撑", 1, nil)
 		}
 	}
 

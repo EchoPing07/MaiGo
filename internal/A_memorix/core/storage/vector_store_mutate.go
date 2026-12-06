@@ -52,17 +52,6 @@ func (s *VectorStore) Delete(ids []string) (int, error) {
 	return count, nil
 }
 
-// removeEntryLocked 从内存索引移除单个 ID，保持插入顺序
-func (s *VectorStore) removeEntryLocked(intID int64) {
-	delete(s.entries, intID)
-	for index, value := range s.entryOrder {
-		if value == intID {
-			s.entryOrder = append(s.entryOrder[:index], s.entryOrder[index+1:]...)
-			return
-		}
-	}
-}
-
 // checkRebuildNeededLocked 判断是否需要触发压缩，对齐 _check_rebuild_needed
 func (s *VectorStore) checkRebuildNeededLocked() error {
 	if s.binCount == 0 {
@@ -141,7 +130,6 @@ func (s *VectorStore) Restore(ids []string) (int, error) {
 	for intID := range persisted {
 		restoredIDs = append(restoredIDs, intID)
 	}
-	added := make([]int64, 0, len(restoredIDs))
 	for _, intID := range restoredIDs {
 		vector := persisted[intID]
 		if len(vector) != s.dimension {
@@ -152,17 +140,24 @@ func (s *VectorStore) Restore(ids []string) (int, error) {
 				return 0, fmt.Errorf("向量数据包含非有限值: int_id=%d", intID)
 			}
 		}
-		s.removeEntryLocked(intID)
-		s.entries[intID] = vectorIndexEntry{offset: s.idOffsets[intID] * s.vectorItemSizeLocked(), normalize: true}
+	}
+	kept := s.entryOrder[:0]
+	for _, value := range s.entryOrder {
+		if _, drop := persisted[value]; !drop {
+			kept = append(kept, value)
+		}
+	}
+	s.entryOrder = kept
+
+	itemSize := s.vectorItemSizeLocked()
+	for _, intID := range restoredIDs {
+		s.entries[intID] = vectorIndexEntry{offset: s.idOffsets[intID] * itemSize, normalize: true}
 		s.entryOrder = append(s.entryOrder, intID)
-		added = append(added, intID)
-	}
-	for _, intID := range added {
 		delete(s.deletedIDs, intID)
-		s.savedMetadata = nil
 	}
-	if len(added) > 0 {
+	if len(restoredIDs) > 0 {
+		s.savedMetadata = nil
 		s.invalidateScanSnapshotLocked()
 	}
-	return len(added), nil
+	return len(restoredIDs), nil
 }
