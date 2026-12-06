@@ -1,15 +1,19 @@
 package filesvc
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -23,6 +27,53 @@ var ErrNotCache = errors.New("本地上传和生成的原件不能作为缓存�
 
 // transferChunkSize 是流式读写磁盘的缓冲区大小，对齐 MaiBot 的 256 KiB 分块
 const transferChunkSize = 256 * 1024
+
+const transferBufSize = 64 * 1024
+
+type activeTransfer struct {
+	mu            sync.Mutex
+	store         *Store
+	fileRef       string
+	reservedBytes int64
+	file          *os.File
+	writer        *bufio.Writer
+	hash          hash.Hash
+	written       int64
+	closed        bool
+}
+
+var (
+	activeTransfersMu sync.RWMutex
+	activeTransfers   = make(map[string]*activeTransfer)
+)
+
+func takeActiveTransfer(transferID string) *activeTransfer {
+	if transferID == "" {
+		return nil
+	}
+	activeTransfersMu.Lock()
+	tr := activeTransfers[transferID]
+	delete(activeTransfers, transferID)
+	activeTransfersMu.Unlock()
+	return tr
+}
+
+func discardActiveTransfer(transferID string) {
+	tr := takeActiveTransfer(transferID)
+	if tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	if !tr.closed {
+		tr.closed = true
+		if tr.file != nil {
+			_ = tr.file.Close()
+			tr.file = nil
+		}
+		tr.writer = nil
+	}
+	tr.mu.Unlock()
+}
 
 func (s *Store) maxFileBytes() int64 {
 	if s.cfg.MaxFileBytes > 0 {
@@ -203,43 +254,124 @@ func (s *Store) assetForTransfer(fileRef, transferID string) (Asset, error) {
 	return asset, nil
 }
 
+func (s *Store) openActiveTransfer(fileRef, transferID string) (*activeTransfer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	activeTransfersMu.RLock()
+	existing := activeTransfers[transferID]
+	activeTransfersMu.RUnlock()
+	if existing != nil {
+		return existing, nil
+	}
+
+	asset, err := s.assetForTransfer(fileRef, transferID)
+	if err != nil {
+		return nil, err
+	}
+	if asset.State != "uploading" && asset.State != "downloading" {
+		return nil, ErrBusy
+	}
+	path, err := s.partialPath(fileRef)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("文件临时文件不存在")
+		}
+		return nil, err
+	}
+	h := sha256.New()
+	if info.Size() > 0 {
+		reader, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		_, copyErr := io.Copy(h, reader)
+		closeErr := reader.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	handle, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	tr := &activeTransfer{
+		store:         s,
+		fileRef:       fileRef,
+		reservedBytes: asset.ReservedBytes,
+		file:          handle,
+		writer:        bufio.NewWriterSize(handle, transferBufSize),
+		hash:          h,
+		written:       info.Size(),
+	}
+	activeTransfersMu.Lock()
+	activeTransfers[transferID] = tr
+	activeTransfersMu.Unlock()
+	return tr, nil
+}
+
 // Append 将一个分块追加到临时文件，调用方负责最终 Finish 或 Fail
 func (s *Store) Append(fileRef, transferID string, chunk []byte) error {
 	if len(chunk) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	asset, err := s.assetForTransfer(fileRef, transferID)
-	if err != nil {
-		return err
-	}
-	if asset.State != "uploading" && asset.State != "downloading" {
-		return ErrBusy
-	}
-	path, err := s.partialPath(fileRef)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("文件临时文件不存在")
+	if transferID == "" {
+		if !fileRefPattern.MatchString(fileRef) {
+			return ErrInvalidRef
 		}
-		return err
+		return fmt.Errorf("文件传输凭证无效或已取消")
 	}
-	if info.Size()+int64(len(chunk)) > asset.ReservedBytes {
+
+	activeTransfersMu.RLock()
+	tr := activeTransfers[transferID]
+	activeTransfersMu.RUnlock()
+
+	if tr == nil {
+		var err error
+		tr, err = s.openActiveTransfer(fileRef, transferID)
+		if err != nil {
+			return err
+		}
+	}
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.store != s || tr.fileRef != fileRef {
+		if !fileRefPattern.MatchString(fileRef) {
+			return ErrInvalidRef
+		}
+		return fmt.Errorf("文件传输凭证无效或已取消")
+	}
+	if tr.closed {
+		return fmt.Errorf("文件传输凭证无效或已取消")
+	}
+	if tr.written+int64(len(chunk)) > tr.reservedBytes {
 		return fmt.Errorf("%w: 实际文件大小超过单文件上限", ErrLimit)
 	}
-	handle, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+	if _, err := tr.writer.Write(chunk); err != nil {
+		tr.closed = true
+		if tr.file != nil {
+			_ = tr.file.Close()
+			tr.file = nil
+		}
+		tr.writer = nil
+		activeTransfersMu.Lock()
+		if activeTransfers[transferID] == tr {
+			delete(activeTransfers, transferID)
+		}
+		activeTransfersMu.Unlock()
 		return err
 	}
-	if _, err := handle.Write(chunk); err != nil {
-		_ = handle.Close()
-		return err
-	}
-	return handle.Close()
+	_, _ = tr.hash.Write(chunk)
+	tr.written += int64(len(chunk))
+	return nil
 }
 
 // Finish 校验临时文件、计算哈希并按 file_ref 固化为正式文件
@@ -254,9 +386,41 @@ func (s *Store) Finish(fileRef, transferID string) (Asset, error) {
 	if err != nil {
 		return Asset{}, err
 	}
-	sha256Hex, size, err := hashFile(partial)
-	if err != nil {
-		return Asset{}, err
+	var (
+		sha256Hex string
+		size      int64
+	)
+	if tr := takeActiveTransfer(transferID); tr != nil {
+		tr.mu.Lock()
+		var flushErr, closeErr error
+		if !tr.closed {
+			tr.closed = true
+			if tr.writer != nil {
+				flushErr = tr.writer.Flush()
+				tr.writer = nil
+			}
+			if tr.file != nil {
+				closeErr = tr.file.Close()
+				tr.file = nil
+			}
+		}
+		if tr.store == s && tr.fileRef == fileRef && flushErr == nil && closeErr == nil {
+			sha256Hex = hex.EncodeToString(tr.hash.Sum(nil))
+			size = tr.written
+		}
+		tr.mu.Unlock()
+		if flushErr != nil {
+			return Asset{}, flushErr
+		}
+		if closeErr != nil {
+			return Asset{}, closeErr
+		}
+	}
+	if sha256Hex == "" {
+		sha256Hex, size, err = hashFile(partial)
+		if err != nil {
+			return Asset{}, err
+		}
 	}
 	if size > s.maxFileBytes() {
 		return Asset{}, ErrLimit
@@ -293,6 +457,7 @@ func (s *Store) Fail(fileRef, transferID, reason string) error {
 	if _, err := s.assetForTransfer(fileRef, transferID); err != nil {
 		return nil
 	}
+	discardActiveTransfer(transferID)
 	if path, pathErr := s.partialPath(fileRef); pathErr == nil {
 		_ = os.Remove(path)
 	}
@@ -441,6 +606,7 @@ func (s *Store) Cleanup(startup bool) (map[string]int, error) {
 			asset.LeasedUntil = 0
 		}
 		if asset.TransferID != "" && (startup || now-asset.TransferStarted > timeout+60) {
+			discardActiveTransfer(asset.TransferID)
 			if path, pathErr := s.partialPath(asset.FileRef); pathErr == nil {
 				_ = os.Remove(path)
 			}

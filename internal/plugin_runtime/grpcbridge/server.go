@@ -32,11 +32,12 @@ type Server struct {
 	cfg         Config
 	token       string
 
-	mu       sync.RWMutex
-	listener net.Listener
-	addr     string
-	started  bool
-	sessions map[*bridgeSession]struct{}
+	mu             sync.RWMutex
+	listener       net.Listener
+	addr           string
+	started        bool
+	sessions       map[*bridgeSession]struct{}
+	pluginSessions map[string]*bridgeSession
 
 	available atomic.Bool
 	stopOnce  sync.Once
@@ -60,10 +61,11 @@ func New(runtimeHost *host.Host, cfg Config) (*Server, error) {
 		}
 	}
 	server := &Server{
-		runtimeHost: runtimeHost,
-		cfg:         normalized,
-		token:       token,
-		sessions:    make(map[*bridgeSession]struct{}),
+		runtimeHost:    runtimeHost,
+		cfg:            normalized,
+		token:          token,
+		sessions:       make(map[*bridgeSession]struct{}),
+		pluginSessions: make(map[string]*bridgeSession),
 	}
 	if normalized.Enabled() {
 		runtimeHost.RegisterPluginBackend(server)
@@ -233,13 +235,32 @@ func (s *Server) sessionFor(pluginID string) *bridgeSession {
 		return nil
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for session := range s.sessions {
-		if session.ownsPlugin(pluginID) {
-			return session
-		}
+	session := s.pluginSessions[pluginID]
+	s.mu.RUnlock()
+	return session
+}
+
+func (s *Server) bindPluginSession(pluginID string, session *bridgeSession) {
+	if s == nil || session == nil || pluginID == "" {
+		return
 	}
-	return nil
+	s.mu.Lock()
+	if s.pluginSessions == nil {
+		s.pluginSessions = make(map[string]*bridgeSession)
+	}
+	s.pluginSessions[pluginID] = session
+	s.mu.Unlock()
+}
+
+func (s *Server) unbindPluginSession(pluginID string, session *bridgeSession) {
+	if s == nil || pluginID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.pluginSessions[pluginID] == session {
+		delete(s.pluginSessions, pluginID)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) addSession(session *bridgeSession) {
@@ -251,6 +272,11 @@ func (s *Server) addSession(session *bridgeSession) {
 func (s *Server) removeSession(session *bridgeSession) {
 	s.mu.Lock()
 	delete(s.sessions, session)
+	for pluginID, owner := range s.pluginSessions {
+		if owner == session {
+			delete(s.pluginSessions, pluginID)
+		}
+	}
 	s.mu.Unlock()
 }
 

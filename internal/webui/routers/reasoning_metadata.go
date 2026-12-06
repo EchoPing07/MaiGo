@@ -1,13 +1,19 @@
 package webuiapi
 
 import (
+	"container/list"
 	"encoding/json"
 	"html"
+	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/bytedance/sonic"
 
 	"MaiGo/internal/common/llmjson"
 )
@@ -17,6 +23,9 @@ import (
 const (
 	reasoningPromptMetadataMarker = "[请求信息]"
 	reasoningPromptSeparator      = "=================================================================================="
+	reasoningMetaCacheMaxEntries  = 2048
+	reasoningHeadReadBytes        = 8192
+	reasoningCachedOutputMaxLen   = 4096
 )
 
 var (
@@ -213,7 +222,7 @@ func extractReasoningMetadataFromText(content string) map[string]any {
 func extractReasoningMetadataFromHTML(content string) map[string]any {
 	if match := reasoningPromptMetadataScriptPattern.FindStringSubmatch(content); match != nil {
 		var raw map[string]any
-		if err := json.Unmarshal([]byte(strings.TrimSpace(html.UnescapeString(match[1]))), &raw); err == nil {
+		if err := sonic.UnmarshalString(strings.TrimSpace(html.UnescapeString(match[1])), &raw); err == nil {
 			if metadata := normalizeReasoningMetadata(raw); len(metadata) > 0 {
 				return metadata
 			}
@@ -282,7 +291,7 @@ func extractReasoningMetadataFromJSONHead(content string) map[string]any {
 	raw := map[string]any{}
 	if match := reasoningModelNamePattern.FindStringSubmatch(content); match != nil {
 		var decoded string
-		if err := json.Unmarshal([]byte("\""+match[1]+"\""), &decoded); err == nil {
+		if err := sonic.UnmarshalString("\""+match[1]+"\"", &decoded); err == nil {
 			raw["model_name"] = decoded
 		} else {
 			raw["model_name"] = match[1]
@@ -684,8 +693,328 @@ func readJSONMap(path string) (map[string]any, bool) {
 		return nil, false
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(content, &payload); err != nil {
+	if err := sonic.Unmarshal(content, &payload); err != nil {
 		return nil, false
 	}
 	return payload, true
+}
+
+func readFileHead(path string, maxBytes int64) (string, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes))
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}
+
+type reasoningFileCacheKey struct {
+	path            string
+	size            int64
+	modTimeUnixNano int64
+}
+
+type reasoningCachedMeta struct {
+	headParsed     bool
+	fullParsed     bool
+	legacyChecked  bool
+	isLegacyJargon bool
+
+	modelName       string
+	hasDuration     bool
+	durationMS      float64
+	hasPromptTokens bool
+	promptTokens    int64
+	hasCompTokens   bool
+	compTokens      int64
+	hasTotalTokens  bool
+	totalTokens     int64
+
+	llmErrorTitle       string
+	hasSelectedExprs    bool
+	selectedExprs       []reasoningSelectedExpression
+	outputPreview       string
+	outputText          string
+	outputTextTruncated bool
+	actionPreview       string
+	isJargonPreview     bool
+	jargonName          string
+	jargonStage         string
+}
+
+type reasoningMetaCacheEntry struct {
+	key  reasoningFileCacheKey
+	meta reasoningCachedMeta
+}
+
+type reasoningMetaLRU struct {
+	mu         sync.Mutex
+	maxEntries int
+	ll         *list.List
+	byKey      map[reasoningFileCacheKey]*list.Element
+}
+
+var reasoningMetaCache = &reasoningMetaLRU{
+	maxEntries: reasoningMetaCacheMaxEntries,
+	ll:         list.New(),
+	byKey:      make(map[reasoningFileCacheKey]*list.Element, 256),
+}
+
+func makeReasoningFileCacheKey(path string, info os.FileInfo) (reasoningFileCacheKey, bool) {
+	if info == nil {
+		var err error
+		info, err = os.Stat(path)
+		if err != nil {
+			return reasoningFileCacheKey{}, false
+		}
+	}
+	return reasoningFileCacheKey{
+		path:            path,
+		size:            info.Size(),
+		modTimeUnixNano: info.ModTime().UnixNano(),
+	}, true
+}
+
+func (c *reasoningMetaLRU) get(key reasoningFileCacheKey) (reasoningCachedMeta, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.byKey[key]
+	if !ok {
+		return reasoningCachedMeta{}, false
+	}
+	c.ll.MoveToFront(elem)
+	return elem.Value.(*reasoningMetaCacheEntry).meta, true
+}
+
+func (c *reasoningMetaLRU) update(key reasoningFileCacheKey, fn func(*reasoningCachedMeta)) reasoningCachedMeta {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.byKey[key]; ok {
+		entry := elem.Value.(*reasoningMetaCacheEntry)
+		fn(&entry.meta)
+		c.ll.MoveToFront(elem)
+		return entry.meta
+	}
+	entry := &reasoningMetaCacheEntry{key: key}
+	fn(&entry.meta)
+	elem := c.ll.PushFront(entry)
+	c.byKey[key] = elem
+	for c.ll.Len() > c.maxEntries {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		evicted := back.Value.(*reasoningMetaCacheEntry)
+		delete(c.byKey, evicted.key)
+		c.ll.Remove(back)
+	}
+	return entry.meta
+}
+
+func (c *reasoningMetaLRU) evictPrefix(dir string) {
+	prefix := filepath.Clean(dir) + string(os.PathSeparator)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for elem := c.ll.Front(); elem != nil; {
+		next := elem.Next()
+		entry := elem.Value.(*reasoningMetaCacheEntry)
+		if strings.HasPrefix(entry.key.path, prefix) || entry.key.path == filepath.Clean(dir) {
+			delete(c.byKey, entry.key)
+			c.ll.Remove(elem)
+		}
+		elem = next
+	}
+}
+
+func fillReasoningCachedMetaFromMap(dst *reasoningCachedMeta, metadata map[string]any) {
+	if value, ok := metadata["model_name"].(string); ok && strings.TrimSpace(value) != "" {
+		dst.modelName = strings.TrimSpace(value)
+	}
+	if value, ok := metadata["duration_ms"].(float64); ok {
+		dst.hasDuration = true
+		dst.durationMS = value
+	}
+	if value, ok := metadata["prompt_tokens"].(int64); ok {
+		dst.hasPromptTokens = true
+		dst.promptTokens = value
+	}
+	if value, ok := metadata["completion_tokens"].(int64); ok {
+		dst.hasCompTokens = true
+		dst.compTokens = value
+	}
+	if value, ok := metadata["total_tokens"].(int64); ok {
+		dst.hasTotalTokens = true
+		dst.totalTokens = value
+	}
+}
+
+func applyReasoningCachedMetadata(record *reasoningPromptFile, meta reasoningCachedMeta) {
+	if record.ModelName == nil && meta.modelName != "" {
+		record.ModelName = stringPointer(meta.modelName)
+	}
+	if record.DurationMS == nil && meta.hasDuration {
+		v := meta.durationMS
+		record.DurationMS = &v
+	}
+	if record.PromptTokens == nil && meta.hasPromptTokens {
+		v := meta.promptTokens
+		record.PromptTokens = &v
+	}
+	if record.CompletionTokens == nil && meta.hasCompTokens {
+		v := meta.compTokens
+		record.CompletionTokens = &v
+	}
+	if record.TotalTokens == nil && meta.hasTotalTokens {
+		v := meta.totalTokens
+		record.TotalTokens = &v
+	}
+}
+
+func loadReasoningJSONCachedMeta(path string, info os.FileInfo, stage string, needFull bool) (reasoningCachedMeta, string, bool) {
+	key, hasKey := makeReasoningFileCacheKey(path, info)
+	if hasKey {
+		if cached, ok := reasoningMetaCache.get(key); ok {
+			if (needFull && cached.fullParsed) || (!needFull && (cached.headParsed || cached.fullParsed)) {
+				return cached, cached.outputText, true
+			}
+		}
+	}
+	var meta reasoningCachedMeta
+	var fullOutput string
+	if !needFull {
+		head, ok := readFileHead(path, reasoningHeadReadBytes)
+		if !ok {
+			return reasoningCachedMeta{}, "", false
+		}
+		meta.headParsed = true
+		fillReasoningCachedMetaFromMap(&meta, extractReasoningMetadataFromJSONHead(head))
+		if hasKey {
+			meta = reasoningMetaCache.update(key, func(dst *reasoningCachedMeta) {
+				if dst.fullParsed {
+					return
+				}
+				dst.headParsed = true
+				dst.modelName = meta.modelName
+				dst.hasDuration = meta.hasDuration
+				dst.durationMS = meta.durationMS
+				dst.hasPromptTokens = meta.hasPromptTokens
+				dst.promptTokens = meta.promptTokens
+				dst.hasCompTokens = meta.hasCompTokens
+				dst.compTokens = meta.compTokens
+				dst.hasTotalTokens = meta.hasTotalTokens
+				dst.totalTokens = meta.totalTokens
+			})
+		}
+		return meta, "", true
+	}
+	payload, _ := readJSONMap(path)
+	meta.headParsed = true
+	meta.fullParsed = true
+	if payload != nil {
+		fillReasoningCachedMetaFromMap(&meta, extractReasoningMetadataFromJSONPayload(payload))
+		switch {
+		case stage == "llm_error":
+			meta.llmErrorTitle = extractLLMErrorDisplayTitle(payload)
+		case stage == "expression_selector":
+			pairs, ok := extractSelectedExpressionPairs(payload)
+			meta.hasSelectedExprs = ok
+			meta.selectedExprs = pairs
+		case isReplyOutputStage(stage):
+			fullOutput = extractOutputTextFromJSONPayload(payload)
+			meta.outputPreview = truncateReasoningPreview(fullOutput, 160)
+			if len(fullOutput) <= reasoningCachedOutputMaxLen {
+				meta.outputText = fullOutput
+			} else {
+				meta.outputTextTruncated = true
+			}
+		case stage == "jargon_learning_update":
+			meta.jargonName, meta.jargonStage = extractJargonLearningUpdateInfo(payload)
+			meta.isJargonPreview = isJargonLearningUpdatePreviewPayload(payload)
+			if meta.isJargonPreview {
+				meta.actionPreview = extractActionPreviewFromJSONPayload(payload, 4)
+			}
+		case stage == "planner":
+			meta.actionPreview = extractActionPreviewFromJSONPayload(payload, 4)
+		default:
+			meta.isJargonPreview = isJargonLearningUpdatePreviewPayload(payload)
+			if meta.isJargonPreview {
+				meta.actionPreview = extractActionPreviewFromJSONPayload(payload, 4)
+			}
+		}
+	}
+	if hasKey {
+		meta = reasoningMetaCache.update(key, func(dst *reasoningCachedMeta) {
+			legacyChecked := dst.legacyChecked
+			isLegacy := dst.isLegacyJargon
+			*dst = meta
+			dst.legacyChecked = legacyChecked
+			dst.isLegacyJargon = isLegacy
+		})
+	}
+	return meta, fullOutput, true
+}
+
+func loadReasoningTextCachedMeta(path string, info os.FileInfo, isReplyStage bool) (reasoningCachedMeta, string, bool) {
+	key, hasKey := makeReasoningFileCacheKey(path, info)
+	if hasKey {
+		if cached, ok := reasoningMetaCache.get(key); ok {
+			if cached.fullParsed || (!isReplyStage && cached.headParsed) {
+				return cached, cached.outputText, true
+			}
+		}
+	}
+	contentBytes, err := os.ReadFile(path)
+	if err != nil {
+		return reasoningCachedMeta{}, "", false
+	}
+	content := string(contentBytes)
+	meta := reasoningCachedMeta{
+		headParsed: true,
+		fullParsed: isReplyStage,
+	}
+	fillReasoningCachedMetaFromMap(&meta, extractReasoningMetadataFromText(content))
+	fullOutput := ""
+	if isReplyStage {
+		fullOutput = extractOutputTextFromContent(content)
+		meta.outputPreview = truncateReasoningPreview(fullOutput, 160)
+		if len(fullOutput) <= reasoningCachedOutputMaxLen {
+			meta.outputText = fullOutput
+		} else {
+			meta.outputTextTruncated = true
+		}
+	}
+	if hasKey {
+		meta = reasoningMetaCache.update(key, func(dst *reasoningCachedMeta) {
+			*dst = meta
+		})
+	}
+	return meta, fullOutput, true
+}
+
+func loadReasoningHTMLCachedMeta(path string, info os.FileInfo) (reasoningCachedMeta, bool) {
+	key, hasKey := makeReasoningFileCacheKey(path, info)
+	if hasKey {
+		if cached, ok := reasoningMetaCache.get(key); ok && cached.headParsed {
+			return cached, true
+		}
+	}
+	contentBytes, err := os.ReadFile(path)
+	if err != nil {
+		return reasoningCachedMeta{}, false
+	}
+	meta := reasoningCachedMeta{
+		headParsed: true,
+		fullParsed: true,
+	}
+	fillReasoningCachedMetaFromMap(&meta, extractReasoningMetadataFromHTML(string(contentBytes)))
+	if hasKey {
+		meta = reasoningMetaCache.update(key, func(dst *reasoningCachedMeta) {
+			*dst = meta
+		})
+	}
+	return meta, true
 }

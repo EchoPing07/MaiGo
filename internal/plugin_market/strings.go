@@ -5,10 +5,43 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"golang.org/x/text/cases"
 )
 
 func trimFold(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func foldSearchText(s string) string {
+	if s == "" {
+		return ""
+	}
+	if isASCIIString(s) {
+		return strings.ToLower(s)
+	}
+	return cases.Fold().String(s)
+}
+
+func foldSearchTerms(query string) []string {
+	fields := strings.Fields(strings.TrimSpace(query))
+	if len(fields) == 0 {
+		return nil
+	}
+	terms := make([]string, len(fields))
+	for i, field := range fields {
+		terms[i] = foldSearchText(field)
+	}
+	return terms
 }
 
 func containsFold(haystack, needle string) bool {

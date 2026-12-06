@@ -3,8 +3,11 @@ package host
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"weak"
 
 	"go.uber.org/zap"
 
@@ -12,6 +15,12 @@ import (
 	"MaiGo/internal/plugin_runtime/circuitbreaker"
 	"MaiGo/internal/plugin_runtime/protocol"
 )
+
+type eventHostIndex struct {
+	byType map[string][]*EventHandlerComponent
+}
+
+var eventTypeIndexes sync.Map
 
 const (
 	// EventOnStart 进程启动完成事件，对齐 core.types.EventType.ON_START
@@ -64,6 +73,27 @@ func (h *Host) EventHandlersForSession(eventType, sessionID string) []EventHandl
 func (h *Host) eventHandlersMatching(eventType, sessionID string) []EventHandlerComponent {
 	h.eventMu.RLock()
 	defer h.eventMu.RUnlock()
+	if len(h.eventHandlers) == 0 {
+		return nil
+	}
+	if byType := h.eventTypeIndexLocked(); byType != nil {
+		candidates := byType[eventType]
+		if len(candidates) == 0 {
+			return nil
+		}
+		var handlers []EventHandlerComponent
+		for _, entryPtr := range candidates {
+			entry := *entryPtr
+			if !h.eventHandlerEnabledLocked(entry, sessionID) {
+				continue
+			}
+			if sessionID != "" && h.eventHandlerLocalDisabledLocked(entry.FullName, sessionID) {
+				continue
+			}
+			handlers = append(handlers, entry)
+		}
+		return handlers
+	}
 	var handlers []EventHandlerComponent
 	for _, pluginID := range h.eventPluginOrder {
 		for _, entry := range h.eventHandlers[pluginID] {
@@ -80,6 +110,73 @@ func (h *Host) eventHandlersMatching(eventType, sessionID string) []EventHandler
 		return handlers[i].Weight > handlers[j].Weight
 	})
 	return handlers
+}
+
+func (h *Host) hasEventHandlers(eventType string) bool {
+	if h == nil {
+		return false
+	}
+	h.eventMu.RLock()
+	defer h.eventMu.RUnlock()
+	if len(h.eventHandlers) == 0 {
+		return false
+	}
+	if byType := h.eventTypeIndexLocked(); byType != nil {
+		return len(byType[eventType]) > 0
+	}
+	for _, group := range h.eventHandlers {
+		for _, entry := range group {
+			if entry.EventType == eventType {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *Host) eventTypeIndexLocked() map[string][]*EventHandlerComponent {
+	raw, ok := eventTypeIndexes.Load(weak.Make(h))
+	if !ok {
+		return nil
+	}
+	return raw.(*eventHostIndex).byType
+}
+
+func (h *Host) rebuildEventHandlerIndexLocked() {
+	wp := weak.Make(h)
+	if len(h.eventHandlers) == 0 {
+		if raw, ok := eventTypeIndexes.Load(wp); ok {
+			raw.(*eventHostIndex).byType = nil
+		}
+		return
+	}
+	byType := make(map[string][]*EventHandlerComponent)
+	for _, pluginID := range h.eventPluginOrder {
+		group := h.eventHandlers[pluginID]
+		for i := range group {
+			entry := &group[i]
+			byType[entry.EventType] = append(byType[entry.EventType], entry)
+		}
+	}
+	for _, list := range byType {
+		if len(list) > 1 {
+			sort.SliceStable(list, func(i, j int) bool {
+				return list[i].Weight > list[j].Weight
+			})
+		}
+	}
+	if raw, ok := eventTypeIndexes.Load(wp); ok {
+		raw.(*eventHostIndex).byType = byType
+		return
+	}
+	idx := &eventHostIndex{byType: byType}
+	if existing, loaded := eventTypeIndexes.LoadOrStore(wp, idx); loaded {
+		existing.(*eventHostIndex).byType = byType
+		return
+	}
+	runtime.AddCleanup(h, func(k weak.Pointer[Host]) {
+		eventTypeIndexes.Delete(k)
+	}, wp)
 }
 
 // SetEventHandlerLocalEnabled 设置聊天级 EventHandler 启停，返回是否找到处理器
@@ -219,6 +316,7 @@ func (h *Host) replaceEventHandlers(pluginID string, handlers []EventHandlerComp
 		h.eventHandlers[pluginID] = handlers
 		h.eventPluginOrder = append(h.eventPluginOrder, pluginID)
 	}
+	h.rebuildEventHandlerIndexLocked()
 }
 
 // removeEventHandlers 移除某插件的全部事件处理器，返回移除数量
@@ -228,6 +326,7 @@ func (h *Host) removeEventHandlers(pluginID string) int {
 	removed := len(h.eventHandlers[pluginID])
 	delete(h.eventHandlers, pluginID)
 	h.removeEventPluginOrderLocked(pluginID)
+	h.rebuildEventHandlerIndexLocked()
 	return removed
 }
 
@@ -260,6 +359,13 @@ func (h *Host) DispatchEvent(ctx context.Context, eventType string, message map[
 	}
 	if h.eventBus == nil {
 		return h.dispatchEventDirect(ctx, eventType, message, extraArgs)
+	}
+	if !h.hasEventHandlers(eventType) {
+		bridged := h.isEventBusBridged(eventType)
+		busHandlers := h.eventBus.HandlerCount(eventbus.EventType(eventType))
+		if (!bridged && busHandlers == 0) || (bridged && busHandlers <= 1) {
+			return true, message
+		}
 	}
 	h.ensureEventBusBridge(eventType)
 	wrapped := cloneEventMessage(message)

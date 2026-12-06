@@ -3,6 +3,7 @@ package webuiapi
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -266,27 +267,35 @@ func (d Deps) cacheImageRoot(paths systemCachePaths, target string) (string, str
 
 func buildCacheImageItems(root string) []cacheImageItem {
 	items := []cacheImageItem{}
-	for _, file := range listFiles(root) {
-		if !isCacheImageFile(file) {
-			continue
+	_ = filepath.WalkDir(root, func(current string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() || !entry.Type().IsRegular() {
+			return nil
 		}
-		info, err := os.Stat(file)
+		if !isCacheImageFile(current) {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		relative, err := filepath.Rel(root, current)
 		if err != nil {
-			continue
+			return nil
 		}
-		relative, err := filepath.Rel(root, file)
-		if err != nil {
-			continue
-		}
-		format := strings.TrimPrefix(strings.ToLower(filepath.Ext(file)), ".")
+		format := strings.TrimPrefix(strings.ToLower(filepath.Ext(current)), ".")
 		if format == "" {
 			format = "unknown"
 		}
 		items = append(items, cacheImageItem{
-			RelativePath: filepath.ToSlash(relative), FileName: filepath.Base(file), FullPath: file,
-			Size: info.Size(), ModifiedTime: float64(info.ModTime().UnixNano()) / 1e9, Format: format,
+			RelativePath: filepath.ToSlash(relative),
+			FileName:     entry.Name(),
+			FullPath:     current,
+			Size:         info.Size(),
+			ModifiedTime: float64(info.ModTime().UnixNano()) / 1e9,
+			Format:       format,
 		})
-	}
+		return nil
+	})
 	sort.SliceStable(items, func(i, j int) bool { return items[i].ModifiedTime > items[j].ModifiedTime })
 	return items
 }
@@ -314,14 +323,33 @@ func filterCacheImageItems(items []cacheImageItem, startDate, endDate string) ([
 	if start != nil && end != nil && start.After(*end) {
 		return nil, errors.New("开始日期不能晚于结束日期")
 	}
-	filtered := []cacheImageItem{}
+	if start == nil && end == nil {
+		if len(items) == 0 {
+			return []cacheImageItem{}, nil
+		}
+		return items, nil
+	}
+	var (
+		hasStart         bool
+		startUnix        int64
+		hasEnd           bool
+		endExclusiveUnix int64
+	)
+	if start != nil {
+		hasStart = true
+		startUnix = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.Local).Unix()
+	}
+	if end != nil {
+		hasEnd = true
+		endExclusiveUnix = time.Date(end.Year(), end.Month(), end.Day()+1, 0, 0, 0, 0, time.Local).Unix()
+	}
+	filtered := make([]cacheImageItem, 0, len(items))
 	for _, item := range items {
-		itemDate := time.Unix(int64(item.ModifiedTime), 0).In(time.Local)
-		itemDay := time.Date(itemDate.Year(), itemDate.Month(), itemDate.Day(), 0, 0, 0, 0, time.Local)
-		if start != nil && itemDay.Before(time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.Local)) {
+		sec := int64(item.ModifiedTime)
+		if hasStart && sec < startUnix {
 			continue
 		}
-		if end != nil && itemDay.After(time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, time.Local)) {
+		if hasEnd && sec >= endExclusiveUnix {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -366,8 +394,7 @@ func (d Deps) handleSystemCacheImages(w http.ResponseWriter, r *http.Request) {
 	}
 	page := queryInt(r, "page", 1, 1, 1<<20)
 	pageSize := queryInt(r, "page_size", 40, 1, 200)
-	allItems := buildCacheImageItems(root)
-	dateGroups := buildCacheImageDateGroups(allItems)
+	allItems, dateGroups := getCachedCacheImageIndex(root)
 	items, err := filterCacheImageItems(allItems, query.Get("start_date"), query.Get("end_date"))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
@@ -385,7 +412,8 @@ func (d Deps) handleSystemCacheImages(w http.ResponseWriter, r *http.Request) {
 	if end > len(items) {
 		end = len(items)
 	}
-	pageItems := items[start:end]
+	pageItems := make([]cacheImageItem, end-start)
+	copy(pageItems, items[start:end])
 	d.fillCacheImageRecords(r.Context(), paths.Root, target, pageItems)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true, "target": target, "total": len(items), "page": page, "page_size": pageSize,

@@ -28,24 +28,23 @@ func hydrateReasoningRecord(root string, record *reasoningPromptFile, includePre
 	extractAction := includeActionPreview && (stage == "jargon_learning_update" || stage == "planner")
 	extractOutput := includeOutputPreview && (isReplyOutputStage(stage) || stage == "expression_selector")
 	extractError := stage == "llm_error"
-	var payload map[string]any
-	jsonPath, hasJSON := resolveReasoningRecordPath(root, record.JSONPath, ".json")
+	needFull := includePreviews || extractAction || extractOutput || extractError
+	jsonPath, jsonInfo, hasJSON := resolveReasoningRecordPathInfo(root, record.JSONPath, ".json")
 	if hasJSON {
-		if includePreviews || extractAction || extractOutput || extractError {
-			payload, _ = readJSONMap(jsonPath)
-			mergeReasoningMetadata(record, extractReasoningMetadataFromJSONPayload(payload))
+		if needFull {
+			meta, fullOutput, _ := loadReasoningJSONCachedMeta(jsonPath, jsonInfo, stage, true)
+			applyReasoningCachedMetadata(record, meta)
 			switch {
 			case extractError:
-				if title := extractLLMErrorDisplayTitle(payload); title != "" {
-					record.DisplayTitle = stringPointer(title)
+				if meta.llmErrorTitle != "" {
+					record.DisplayTitle = stringPointer(meta.llmErrorTitle)
 				}
 			case stage == "expression_selector":
-				pairs, ok := extractSelectedExpressionPairs(payload)
-				if ok {
-					record.SelectedExpressions = pairs
-					if len(pairs) > 0 {
-						labels := make([]string, 0, len(pairs))
-						for _, pair := range pairs {
+				if meta.hasSelectedExprs {
+					record.SelectedExpressions = meta.selectedExprs
+					if len(meta.selectedExprs) > 0 {
+						labels := make([]string, 0, len(meta.selectedExprs))
+						for _, pair := range meta.selectedExprs {
 							labels = append(labels, pair.Situation+" → "+pair.Style)
 						}
 						record.OutputPreview = stringPointer(strings.Join(labels, "；"))
@@ -56,36 +55,44 @@ func hydrateReasoningRecord(root string, record *reasoningPromptFile, includePre
 					record.OutputPreview = stringPointer("无法从记录还原已选表达")
 				}
 			case isReplyOutputStage(stage) && (includePreviews || extractOutput):
-				if preview := truncateReasoningPreview(extractOutputTextFromJSONPayload(payload), 160); preview != "" {
-					record.OutputPreview = stringPointer(preview)
+				if meta.outputPreview != "" {
+					record.OutputPreview = stringPointer(meta.outputPreview)
 				}
-			case stage == "planner" || isJargonLearningUpdatePreviewPayload(payload):
-				if record.DisplayTitle == nil {
-					if preview := extractActionPreviewFromJSONPayload(payload, 4); preview != "" {
-						record.ActionPreview = stringPointer(preview)
-					}
+				if !meta.outputTextTruncated || fullOutput != "" {
+					record.hydratedOutput = fullOutput
+					record.hasHydratedOutput = true
+				}
+			case stage == "planner" || meta.isJargonPreview:
+				if record.DisplayTitle == nil && meta.actionPreview != "" {
+					record.ActionPreview = stringPointer(meta.actionPreview)
 				}
 			}
 		} else {
-			content, _ := os.ReadFile(jsonPath)
-			mergeReasoningMetadata(record, extractReasoningMetadataFromJSONHead(string(content)))
+			if meta, _, ok := loadReasoningJSONCachedMeta(jsonPath, jsonInfo, stage, false); ok {
+				applyReasoningCachedMetadata(record, meta)
+			}
 		}
 	}
 	metadataMissing := record.ModelName == nil || record.DurationMS == nil
 	previewMissing := (includePreviews || extractOutput) && isReplyOutputStage(stage) && record.OutputPreview == nil
-	if textPath, ok := resolveReasoningRecordPath(root, record.TextPath, ".txt"); ok && (metadataMissing || previewMissing) {
-		content, _ := os.ReadFile(textPath)
-		mergeReasoningMetadata(record, extractReasoningMetadataFromText(string(content)))
-		if isReplyOutputStage(stage) && record.OutputPreview == nil {
-			if preview := truncateReasoningPreview(extractOutputTextFromContent(string(content)), 160); preview != "" {
-				record.OutputPreview = stringPointer(preview)
+	if textPath, textInfo, ok := resolveReasoningRecordPathInfo(root, record.TextPath, ".txt"); ok && (metadataMissing || previewMissing) {
+		isReply := isReplyOutputStage(stage)
+		if meta, fullOutput, loaded := loadReasoningTextCachedMeta(textPath, textInfo, isReply); loaded {
+			applyReasoningCachedMetadata(record, meta)
+			if isReply && record.OutputPreview == nil && meta.outputPreview != "" {
+				record.OutputPreview = stringPointer(meta.outputPreview)
+			}
+			if isReply && !hasJSON && !record.hasHydratedOutput && (!meta.outputTextTruncated || fullOutput != "") {
+				record.hydratedOutput = fullOutput
+				record.hasHydratedOutput = true
 			}
 		}
 		metadataMissing = record.ModelName == nil || record.DurationMS == nil
 	}
-	if htmlPath, ok := resolveReasoningRecordPath(root, record.HTMLPath, ".html"); ok && metadataMissing {
-		content, _ := os.ReadFile(htmlPath)
-		mergeReasoningMetadata(record, extractReasoningMetadataFromHTML(string(content)))
+	if htmlPath, htmlInfo, ok := resolveReasoningRecordPathInfo(root, record.HTMLPath, ".html"); ok && metadataMissing {
+		if meta, loaded := loadReasoningHTMLCachedMeta(htmlPath, htmlInfo); loaded {
+			applyReasoningCachedMetadata(record, meta)
+		}
 	}
 	return record
 }
@@ -196,6 +203,9 @@ func matchesReasoningSearch(root string, item *reasoningPromptFile, search strin
 func replyerOutputMatchesSearch(root string, item *reasoningPromptFile, search string) bool {
 	if !isReplyOutputStage(item.Stage) {
 		return false
+	}
+	if item.hasHydratedOutput {
+		return item.hydratedOutput != "" && strings.Contains(strings.ToLower(item.hydratedOutput), search)
 	}
 	relative := ""
 	if item.JSONPath != nil && *item.JSONPath != "" {

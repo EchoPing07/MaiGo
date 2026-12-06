@@ -299,12 +299,113 @@ func (d Deps) handleChatResolveTargets(w http.ResponseWriter, r *http.Request) {
 		body.Targets = body.Targets[:200]
 	}
 	results := make([]map[string]any, 0, len(body.Targets))
-	for _, target := range body.Targets {
+	if len(body.Targets) == 0 || d.Memory == nil || d.Memory.GetDB() == nil {
+		for range body.Targets {
+			results = append(results, map[string]any{"found": false, "session": nil})
+		}
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "results": results})
+		return
+	}
+
+	type normalizedTarget struct {
+		platform string
+		itemID   string
+		ruleType string
+	}
+	normalized := make([]normalizedTarget, len(body.Targets))
+	groupByPlatform := map[string][]string{}
+	privateByPlatform := map[string][]string{}
+	for i, target := range body.Targets {
+		platform := strings.TrimSpace(target.Platform)
+		itemID := strings.TrimSpace(target.ItemID)
 		ruleType := target.RuleType
 		if ruleType != "private" {
 			ruleType = "group"
 		}
-		results = append(results, d.resolveChatTarget(r.Context(), target.Platform, target.ItemID, ruleType))
+		normalized[i] = normalizedTarget{platform: platform, itemID: itemID, ruleType: ruleType}
+		if platform == "" || itemID == "" {
+			continue
+		}
+		if ruleType == "group" {
+			groupByPlatform[platform] = append(groupByPlatform[platform], itemID)
+		} else {
+			privateByPlatform[platform] = append(privateByPlatform[platform], itemID)
+		}
+	}
+
+	ctx := r.Context()
+	db := d.Memory.GetDB().WithContext(ctx)
+	matched := map[string]*chatsession.Record{}
+	for platform, rawIDs := range groupByPlatform {
+		ids := uniqueNonEmptyStrings(rawIDs)
+		for start := 0; start < len(ids); start += chatSQLInChunkSize {
+			end := start + chatSQLInChunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			var rows []chatsession.Record
+			if err := db.Where("platform = ? AND group_id IN ?", platform, ids[start:end]).Find(&rows).Error; err != nil {
+				continue
+			}
+			for idx := range rows {
+				rec := rows[idx]
+				if strings.TrimSpace(rec.Platform) != platform || !rec.IsGroup() || rec.GroupID == nil {
+					continue
+				}
+				key := platform + "\x00group\x00" + strings.TrimSpace(*rec.GroupID)
+				if _, exists := matched[key]; !exists {
+					recCopy := rec
+					matched[key] = &recCopy
+				}
+			}
+		}
+	}
+	for platform, rawIDs := range privateByPlatform {
+		ids := uniqueNonEmptyStrings(rawIDs)
+		for start := 0; start < len(ids); start += chatSQLInChunkSize {
+			end := start + chatSQLInChunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			var rows []chatsession.Record
+			if err := db.Where("platform = ? AND user_id IN ? AND trim(coalesce(group_id, '')) = ''", platform, ids[start:end]).Find(&rows).Error; err != nil {
+				continue
+			}
+			for idx := range rows {
+				rec := rows[idx]
+				if strings.TrimSpace(rec.Platform) != platform || rec.IsGroup() || rec.UserID == nil {
+					continue
+				}
+				key := platform + "\x00private\x00" + strings.TrimSpace(*rec.UserID)
+				if _, exists := matched[key]; !exists {
+					recCopy := rec
+					matched[key] = &recCopy
+				}
+			}
+		}
+	}
+
+	needLatestIDs := make([]string, 0, len(matched))
+	for _, rec := range matched {
+		if chatSessionNeedsLatestMessage(rec) {
+			needLatestIDs = append(needLatestIDs, rec.SessionID)
+		}
+	}
+	latestBySession := d.latestChatMessages(ctx, needLatestIDs)
+
+	for _, target := range normalized {
+		if target.platform == "" || target.itemID == "" {
+			results = append(results, map[string]any{"found": false, "session": nil})
+			continue
+		}
+		key := target.platform + "\x00" + target.ruleType + "\x00" + target.itemID
+		rec := matched[key]
+		if rec == nil {
+			results = append(results, map[string]any{"found": false, "session": nil})
+			continue
+		}
+		row := buildChatSessionRowWithLatest(rec, latestBySession[rec.SessionID], 0, 0, 0)
+		results = append(results, map[string]any{"found": true, "session": row.response()})
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "results": results})
 }

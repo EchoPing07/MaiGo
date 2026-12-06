@@ -68,9 +68,22 @@ func NewMarketCache(maxEntries int) *MarketCache {
 
 // Get 对齐 MarketCache.get：命中返回副本，未命中由唯一 owner 执行 loader
 func (c *MarketCache) Get(key string, loader func() (any, error), ttl time.Duration, forceRefresh bool) (any, CacheInfo, error) {
+	return c.get(key, loader, ttl, forceRefresh, true)
+}
+
+// GetReadOnly 读取不可变缓存快照，命中与回填均直接返回共享值而不做递归深拷贝
+func (c *MarketCache) GetReadOnly(key string, loader func() (any, error), ttl time.Duration, forceRefresh bool) (any, CacheInfo, error) {
+	return c.get(key, loader, ttl, forceRefresh, false)
+}
+
+func (c *MarketCache) get(key string, loader func() (any, error), ttl time.Duration, forceRefresh bool, clone bool) (any, CacheInfo, error) {
 	if !forceRefresh {
 		if entry, ok := c.load(key, ttl); ok {
-			return deepCopyJSON(entry.value), c.info(ttl, entry.storedAt, true, false), nil
+			value := entry.value
+			if clone {
+				value = deepCopyJSON(value)
+			}
+			return value, c.info(ttl, entry.storedAt, true, false), nil
 		}
 	}
 
@@ -105,7 +118,11 @@ func (c *MarketCache) Get(key string, loader func() (any, error), ttl time.Durat
 	if flight.err != nil {
 		return nil, CacheInfo{}, flight.err
 	}
-	return deepCopyJSON(flight.value), c.info(ttl, flight.storedAt, false, !owner), nil
+	value := flight.value
+	if clone {
+		value = deepCopyJSON(value)
+	}
+	return value, c.info(ttl, flight.storedAt, false, !owner), nil
 }
 
 // markInflight 记录本次调用是否为该 key 的在途 owner

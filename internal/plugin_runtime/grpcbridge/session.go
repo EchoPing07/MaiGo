@@ -105,6 +105,18 @@ func (sess *bridgeSession) writeLoop() error {
 			if err := writeBridgeFrame(sess.writer, frame); err != nil {
 				return err
 			}
+			for draining := true; draining; {
+				select {
+				case <-sess.done:
+					return nil
+				case next := <-sess.writeCh:
+					if err := writeBridgeFrame(sess.writer, next); err != nil {
+						return err
+					}
+				default:
+					draining = false
+				}
+			}
 			if err := sess.writer.Flush(); err != nil {
 				return err
 			}
@@ -445,12 +457,22 @@ func (sess *bridgeSession) addPlugin(pluginID string) {
 	sess.pluginsMu.Lock()
 	sess.plugins[pluginID] = struct{}{}
 	sess.pluginsMu.Unlock()
+	if sess.server != nil {
+		sess.server.bindPluginSession(pluginID, sess)
+	}
 }
 
 func (sess *bridgeSession) removePlugin(pluginID string) {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return
+	}
 	sess.pluginsMu.Lock()
 	delete(sess.plugins, pluginID)
 	sess.pluginsMu.Unlock()
+	if sess.server != nil {
+		sess.server.unbindPluginSession(pluginID, sess)
+	}
 }
 
 // proxyInfo 返回 hello 声明的文件代理能力与是否远程模式。
@@ -516,7 +538,7 @@ func marshalDetails(details map[string]any) json.RawMessage {
 	if len(details) == 0 {
 		return nil
 	}
-	raw, err := json.Marshal(details)
+	raw, err := bridgeJSON.Marshal(details)
 	if err != nil {
 		return nil
 	}

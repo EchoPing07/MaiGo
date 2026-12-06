@@ -1,7 +1,6 @@
 package webuiapi
 
 import (
-	"encoding/json"
 	"mime"
 	"net/http"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/bytedance/sonic"
 )
 
 // 本文件对齐 ../MaiBot/src/webui/routers/reasoning_process.py 的只读日志浏览端点
@@ -93,6 +94,7 @@ func (d Deps) handleReasoningClearStage(w http.ResponseWriter, r *http.Request) 
 		writeReasoningFailure(w, http.StatusInternalServerError, "服务器错误: "+err.Error())
 		return
 	}
+	reasoningMetaCache.evictPrefix(stageDir)
 	writeJSON(w, http.StatusOK, map[string]any{"stage": stage, "deleted_files": count})
 }
 
@@ -277,18 +279,19 @@ func (d Deps) handleReasoningFile(w http.ResponseWriter, r *http.Request) {
 	messageAvatars := map[string]reasoningPromptMessageAvatar{}
 	relPath := reasoningRelativePosix(root, path)
 	if strings.ToLower(filepath.Ext(path)) == ".json" {
-		payload, _ := readJSONMap(path)
+		var payload map[string]any
+		_ = sonic.Unmarshal(bytes, &payload)
 		if payload == nil {
 			payload = map[string]any{}
 		}
 		metadata = extractReasoningMetadataFromJSONPayload(payload)
 		legacyEvents := strings.TrimSuffix(path, ".json") + ".events.jsonl"
 		if stringValue(payload["record_type"]) == "jargon_learning_update" || fileExists(legacyEvents) {
-			if pretty, err := json.MarshalIndent(payload, "", "  "); err == nil {
+			if pretty, err := sonic.ConfigStd.MarshalIndent(payload, "", "  "); err == nil {
 				content = string(pretty)
 			}
 		}
-		messageAvatars = d.loadPromptMessageAvatarMap(relPath, content)
+		messageAvatars = d.loadPromptMessageAvatarMapFromPayload(relPath, payload)
 	} else {
 		metadata = extractReasoningMetadataFromText(content)
 	}
@@ -444,20 +447,26 @@ func findReasoningToolCallStems(sessionDir string, sourceTimestamp int64, pendin
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].stem < candidates[j].stem })
 	found := map[string]string{}
+	if len(candidates) == 0 || len(pending) == 0 {
+		return found
+	}
+	patterns := make(map[string]*regexp.Regexp, len(pending))
+	for callID := range pending {
+		patterns[callID] = regexp.MustCompile("ID[:：]\\s*" + regexp.QuoteMeta(callID) + "([^A-Za-z0-9_-]|$)")
+	}
+	buffer := make([]byte, 8192)
 	for _, item := range candidates {
 		file, err := os.Open(item.path)
 		if err != nil {
 			continue
 		}
-		buffer := make([]byte, 8192)
 		n, _ := file.Read(buffer)
 		_ = file.Close()
 		head := string(buffer[:n])
-		for callID := range pending {
+		for callID, pattern := range patterns {
 			if _, exists := found[callID]; exists {
 				continue
 			}
-			pattern := regexp.MustCompile("ID[:：]\\s*" + regexp.QuoteMeta(callID) + "([^A-Za-z0-9_-]|$)")
 			if pattern.MatchString(head) {
 				found[callID] = strconv.FormatInt(item.stem, 10)
 			}

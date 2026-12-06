@@ -18,7 +18,18 @@ import (
 // 本文件对齐 ../MaiBot/src/webui/routers/system.py 中本地缓存相关的文件系统逻辑
 
 // localCacheStatsCacheTTL 对齐 Python _LOCAL_CACHE_STATS_CACHE_TTL_SECONDS
-const localCacheStatsCacheTTL = 120 * time.Second
+const (
+	localCacheStatsCacheTTL = 120 * time.Second
+	cacheImageIndexTTL      = 30 * time.Second
+	cacheImageIndexMaxRoots = 8
+	cacheImageIndexMaxItems = 20000
+)
+
+type cacheImageIndexEntry struct {
+	items      []cacheImageItem
+	dateGroups []cacheImageDateGroup
+	expiresAt  time.Time
+}
 
 var (
 	localCacheStatsMu     sync.Mutex
@@ -26,6 +37,9 @@ var (
 	localCacheStatsExpiry time.Time
 	databaseStatsCache    *databaseStorageStats
 	databaseStatsExpiry   time.Time
+
+	cacheImageIndexMu    sync.Mutex
+	cacheImageIndexCache = map[string]cacheImageIndexEntry{}
 )
 
 type localCacheStatsResponse struct {
@@ -332,11 +346,66 @@ func storeDatabaseStats(response databaseStorageStats) databaseStorageStats {
 
 func invalidateLocalCacheStatsCache() {
 	localCacheStatsMu.Lock()
-	defer localCacheStatsMu.Unlock()
 	localCacheStatsCache = nil
 	databaseStatsCache = nil
 	localCacheStatsExpiry = time.Time{}
 	databaseStatsExpiry = time.Time{}
+	localCacheStatsMu.Unlock()
+	invalidateCacheImageIndexCache()
+}
+
+func invalidateCacheImageIndexCache() {
+	cacheImageIndexMu.Lock()
+	clear(cacheImageIndexCache)
+	cacheImageIndexMu.Unlock()
+}
+
+func getCachedCacheImageIndex(root string) ([]cacheImageItem, []cacheImageDateGroup) {
+	key := filepath.Clean(root)
+	now := time.Now()
+	cacheImageIndexMu.Lock()
+	if entry, ok := cacheImageIndexCache[key]; ok {
+		if now.Before(entry.expiresAt) {
+			cacheImageIndexMu.Unlock()
+			return entry.items, entry.dateGroups
+		}
+		delete(cacheImageIndexCache, key)
+	}
+	cacheImageIndexMu.Unlock()
+
+	items := buildCacheImageItems(root)
+	dateGroups := buildCacheImageDateGroups(items)
+	if len(items) <= cacheImageIndexMaxItems {
+		cacheImageIndexMu.Lock()
+		now = time.Now()
+		for k, entry := range cacheImageIndexCache {
+			if !now.Before(entry.expiresAt) {
+				delete(cacheImageIndexCache, k)
+			}
+		}
+		if len(cacheImageIndexCache) >= cacheImageIndexMaxRoots {
+			if _, exists := cacheImageIndexCache[key]; !exists {
+				var oldestKey string
+				var oldestExpiry time.Time
+				for k, entry := range cacheImageIndexCache {
+					if oldestKey == "" || entry.expiresAt.Before(oldestExpiry) {
+						oldestKey = k
+						oldestExpiry = entry.expiresAt
+					}
+				}
+				if oldestKey != "" {
+					delete(cacheImageIndexCache, oldestKey)
+				}
+			}
+		}
+		cacheImageIndexCache[key] = cacheImageIndexEntry{
+			items:      items,
+			dateGroups: dateGroups,
+			expiresAt:  now.Add(cacheImageIndexTTL),
+		}
+		cacheImageIndexMu.Unlock()
+	}
+	return items, dateGroups
 }
 
 func quoteSQLiteIdentifier(identifier string) string {
@@ -784,22 +853,22 @@ func buildLogDirectories(logsDir string) []cacheLogDirectory {
 	items := []cacheLogDirectory{}
 	entries, err := os.ReadDir(logsDir)
 	if err == nil {
-		rootFiles := []string{}
+		summary := pathSummary{}
 		for _, entry := range entries {
-			if !entry.IsDir() {
-				rootFiles = append(rootFiles, filepath.Join(logsDir, entry.Name()))
+			if entry.IsDir() {
+				continue
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			summary.FileCount++
+			summary.TotalSize += info.Size()
+			if modified := float64(info.ModTime().UnixNano()) / 1e9; modified > summary.Modified {
+				summary.Modified = modified
 			}
 		}
-		if len(rootFiles) > 0 {
-			summary := pathSummary{}
-			for _, file := range rootFiles {
-				fileSummary := summarizePath(file)
-				summary.FileCount += fileSummary.FileCount
-				summary.TotalSize += fileSummary.TotalSize
-				if fileSummary.Modified > summary.Modified {
-					summary.Modified = fileSummary.Modified
-				}
-			}
+		if summary.FileCount > 0 {
 			items = append(items, cacheLogDirectory{
 				RelativePath: "", Name: "根目录文件", FullPath: logsDir, Depth: 0,
 				FileCount: summary.FileCount, TotalSize: summary.TotalSize,
@@ -855,22 +924,29 @@ func removeDirectoryContents(directory string) (int, int64) {
 		return 0, 0
 	}
 	removedFiles, removedBytes := 0, int64(0)
-	for _, file := range listFiles(directory) {
-		info, err := os.Stat(file)
-		if err != nil {
-			continue
+	dirs := []string{}
+	_ = filepath.WalkDir(directory, func(current string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
 		}
-		if err := os.Remove(file); err != nil {
-			continue
+		if entry.IsDir() {
+			if current != directory {
+				dirs = append(dirs, current)
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil
+		}
+		if err := os.Remove(current); err != nil {
+			return nil
 		}
 		removedFiles++
 		removedBytes += info.Size()
-	}
-	dirs := []string{}
-	_ = filepath.WalkDir(directory, func(current string, entry fs.DirEntry, walkErr error) error {
-		if walkErr == nil && entry.IsDir() && current != directory {
-			dirs = append(dirs, current)
-		}
 		return nil
 	})
 	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
@@ -909,11 +985,11 @@ func removeDirectFiles(directory string) (int, int64) {
 		if entry.IsDir() {
 			continue
 		}
-		file := filepath.Join(directory, entry.Name())
-		info, err := os.Stat(file)
+		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
+		file := filepath.Join(directory, entry.Name())
 		if err := os.Remove(file); err != nil {
 			continue
 		}

@@ -21,16 +21,28 @@ type jargonGroupScratch struct {
 }
 
 func isLegacyJargonLearningUpdateFile(path string) bool {
-	content, err := os.ReadFile(path)
-	if err != nil {
+	return isLegacyJargonLearningUpdateFileWithInfo(path, nil)
+}
+
+func isLegacyJargonLearningUpdateFileWithInfo(path string, info os.FileInfo) bool {
+	key, hasKey := makeReasoningFileCacheKey(path, info)
+	if hasKey {
+		if cached, ok := reasoningMetaCache.get(key); ok && cached.legacyChecked {
+			return cached.isLegacyJargon
+		}
+	}
+	text, ok := readFileHead(path, 2048)
+	if !ok {
 		return false
 	}
-	head := content
-	if len(head) > 2048 {
-		head = head[:2048]
+	isLegacy := strings.Contains(text, `"record_type"`) && strings.Contains(text, `"jargon_learning_update"`)
+	if hasKey {
+		reasoningMetaCache.update(key, func(dst *reasoningCachedMeta) {
+			dst.legacyChecked = true
+			dst.isLegacyJargon = isLegacy
+		})
 	}
-	text := string(head)
-	return strings.Contains(text, `"record_type"`) && strings.Contains(text, `"jargon_learning_update"`)
+	return isLegacy
 }
 
 func extractJargonLearningUpdateInfo(payload map[string]any) (string, string) {
@@ -64,27 +76,22 @@ func groupJargonLearningUpdateRecords(root string, records []*reasoningPromptFil
 			prepared = append(prepared, jargonGroupScratch{record: record})
 			continue
 		}
-		jsonPath, ok := resolveReasoningRecordPath(root, record.JSONPath, ".json")
+		jsonPath, info, ok := resolveReasoningRecordPathInfo(root, record.JSONPath, ".json")
 		if !ok {
 			prepared = append(prepared, jargonGroupScratch{record: record})
 			continue
 		}
-		payload, ok := readJSONMap(jsonPath)
-		if !ok {
-			prepared = append(prepared, jargonGroupScratch{record: record})
-			continue
-		}
-		jargonName, inferenceStage := extractJargonLearningUpdateInfo(payload)
-		if jargonName == "" {
+		meta, _, ok := loadReasoningJSONCachedMeta(jsonPath, info, "jargon_learning_update", true)
+		if !ok || meta.jargonName == "" {
 			prepared = append(prepared, jargonGroupScratch{record: record})
 			continue
 		}
 		clone := *record
-		clone.DisplayTitle = stringPointer(jargonName)
+		clone.DisplayTitle = stringPointer(meta.jargonName)
 		prepared = append(prepared, jargonGroupScratch{
 			record:         &clone,
-			jargonName:     jargonName,
-			inferenceStage: inferenceStage,
+			jargonName:     meta.jargonName,
+			inferenceStage: meta.jargonStage,
 		})
 	}
 

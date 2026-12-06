@@ -38,12 +38,15 @@ type ComponentEntry struct {
 	disabledSession map[string]bool
 
 	// TOOL
-	Platforms     []string
-	Description   string
-	Parameters    []any
-	ParametersRaw any
-	InvokeMethod  string
-	localTool     func(context.Context, map[string]any, ToolExecutionContext) (any, error)
+	Platforms           []string
+	Description         string
+	Parameters          []any
+	ParametersRaw       any
+	InvokeMethod        string
+	localTool           func(context.Context, map[string]any, ToolExecutionContext) (any, error)
+	cachedSchema        map[string]any
+	cachedSchemaReady   bool
+	cachedLLMParameters any
 
 	// EVENT_HANDLER
 	EventType string
@@ -119,10 +122,11 @@ type LLMToolInfo struct {
 // HOOK_HANDLER 的实际分发仍由 Host.eventHandlers / hooks.Registry 负责，本索引保存其声明
 // 元数据、启用状态与注册顺序，供组件清单、统计和启停查询使用。
 type ComponentRegistry struct {
-	mu         sync.RWMutex
-	components map[string]*ComponentEntry
-	byType     map[string]map[string]*ComponentEntry
-	byPlugin   map[string][]*ComponentEntry
+	mu            sync.RWMutex
+	components    map[string]*ComponentEntry
+	byType        map[string]map[string]*ComponentEntry
+	orderedByType map[string][]*ComponentEntry
+	byPlugin      map[string][]*ComponentEntry
 	// order 保留全部组件的注册顺序，对齐 Python dict 的插入顺序
 	order []string
 }
@@ -130,9 +134,10 @@ type ComponentRegistry struct {
 // NewComponentRegistry 构造空组件注册表
 func NewComponentRegistry() *ComponentRegistry {
 	registry := &ComponentRegistry{
-		components: make(map[string]*ComponentEntry),
-		byType:     make(map[string]map[string]*ComponentEntry),
-		byPlugin:   make(map[string][]*ComponentEntry),
+		components:    make(map[string]*ComponentEntry),
+		byType:        make(map[string]map[string]*ComponentEntry),
+		orderedByType: make(map[string][]*ComponentEntry),
+		byPlugin:      make(map[string][]*ComponentEntry),
 	}
 	for _, componentType := range []string{
 		ComponentTypeCommand,
@@ -419,6 +424,7 @@ func (r *ComponentRegistry) removeLocked(pluginID string) int {
 }
 
 func (r *ComponentRegistry) addLocked(entry *ComponentEntry) {
+	entry.precomputeToolSchemas()
 	existing := r.components[entry.FullName]
 	if existing != nil {
 		r.detachEntryLocked(existing)
@@ -428,9 +434,27 @@ func (r *ComponentRegistry) addLocked(entry *ComponentEntry) {
 		typeDict[entry.FullName] = entry
 	}
 	r.byPlugin[entry.PluginID] = append(r.byPlugin[entry.PluginID], entry)
+	if r.orderedByType == nil {
+		r.orderedByType = make(map[string][]*ComponentEntry)
+	}
 	if existing == nil {
 		r.order = append(r.order, entry.FullName)
+		r.orderedByType[entry.ComponentType] = append(r.orderedByType[entry.ComponentType], entry)
+		return
 	}
+	if existing.ComponentType == entry.ComponentType {
+		list := r.orderedByType[entry.ComponentType]
+		for i, item := range list {
+			if item == existing {
+				list[i] = entry
+				return
+			}
+		}
+		r.rebuildOrderedByTypeLocked(entry.ComponentType)
+		return
+	}
+	r.removeOrderedByTypeLocked(existing)
+	r.rebuildOrderedByTypeLocked(entry.ComponentType)
 }
 
 // removeEntryLocked 从全部索引移除组件（含注册顺序），用于插件整体注销
@@ -442,6 +466,36 @@ func (r *ComponentRegistry) removeEntryLocked(fullName string) {
 	r.detachEntryLocked(existing)
 	delete(r.components, fullName)
 	r.removeOrderLocked(fullName)
+	r.removeOrderedByTypeLocked(existing)
+}
+
+func (r *ComponentRegistry) removeOrderedByTypeLocked(existing *ComponentEntry) {
+	list := r.orderedByType[existing.ComponentType]
+	for index, item := range list {
+		if item == existing {
+			list = append(list[:index], list[index+1:]...)
+			if len(list) == 0 {
+				delete(r.orderedByType, existing.ComponentType)
+			} else {
+				r.orderedByType[existing.ComponentType] = list
+			}
+			return
+		}
+	}
+}
+
+func (r *ComponentRegistry) rebuildOrderedByTypeLocked(componentType string) {
+	var rebuilt []*ComponentEntry
+	for _, fullName := range r.order {
+		if entry := r.components[fullName]; entry != nil && entry.ComponentType == componentType {
+			rebuilt = append(rebuilt, entry)
+		}
+	}
+	if len(rebuilt) == 0 {
+		delete(r.orderedByType, componentType)
+	} else {
+		r.orderedByType[componentType] = rebuilt
+	}
 }
 
 // detachEntryLocked 只摘除类型/插件索引，保留注册顺序，对齐 Python 同名覆盖
@@ -511,17 +565,14 @@ func (r *ComponentRegistry) ComponentsByType(componentType string, enabledOnly b
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]*ComponentEntry, 0, len(r.order))
-	for _, fullName := range r.order {
-		entry := r.components[fullName]
-		if entry == nil {
-			continue
-		}
-		if normalized == ComponentTypeAction {
-			if entry.ComponentType != ComponentTypeTool || entry.InvokeMethod != "plugin.invoke_action" {
-				continue
-			}
-		} else if entry.ComponentType != normalized {
+	lookupType := normalized
+	if normalized == ComponentTypeAction {
+		lookupType = ComponentTypeTool
+	}
+	candidates := r.orderedByType[lookupType]
+	out := make([]*ComponentEntry, 0, len(candidates))
+	for _, entry := range candidates {
+		if normalized == ComponentTypeAction && entry.InvokeMethod != "plugin.invoke_action" {
 			continue
 		}
 		if enabledOnly && !checkComponentEnabled(entry, filter) {
@@ -554,12 +605,7 @@ func (r *ComponentRegistry) HasCommands() bool {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, fullName := range r.order {
-		if entry := r.components[fullName]; entry != nil && entry.ComponentType == ComponentTypeCommand {
-			return true
-		}
-	}
-	return false
+	return len(r.orderedByType[ComponentTypeCommand]) > 0
 }
 
 // HasSessionScopedCommands 是否存在依赖会话白名单的命令
@@ -569,9 +615,8 @@ func (r *ComponentRegistry) HasSessionScopedCommands() bool {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, fullName := range r.order {
-		entry := r.components[fullName]
-		if entry != nil && entry.ComponentType == ComponentTypeCommand && len(entry.AllowedSession) > 0 {
+	for _, entry := range r.orderedByType[ComponentTypeCommand] {
+		if len(entry.AllowedSession) > 0 {
 			return true
 		}
 	}
@@ -582,9 +627,9 @@ func (r *ComponentRegistry) HasSessionScopedCommands() bool {
 func (r *ComponentRegistry) FindCommandByText(text, sessionID string) (*ComponentEntry, map[string]string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, fullName := range r.order {
-		entry := r.components[fullName]
-		if entry == nil || entry.ComponentType != ComponentTypeCommand || !checkComponentEnabled(entry, ComponentFilter{SessionID: sessionID}) {
+	filter := ComponentFilter{SessionID: sessionID}
+	for _, entry := range r.orderedByType[ComponentTypeCommand] {
+		if !checkComponentEnabled(entry, filter) {
 			continue
 		}
 		if entry.pattern != nil {
@@ -605,13 +650,11 @@ func (r *ComponentRegistry) FindCommandByText(text, sessionID string) (*Componen
 func (r *ComponentRegistry) Tools(enabledOnly bool, sessionID string) []*ComponentEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]*ComponentEntry, 0, len(r.order))
-	for _, fullName := range r.order {
-		entry := r.components[fullName]
-		if entry == nil || entry.ComponentType != ComponentTypeTool {
-			continue
-		}
-		if enabledOnly && !checkComponentEnabled(entry, ComponentFilter{SessionID: sessionID}) {
+	candidates := r.orderedByType[ComponentTypeTool]
+	out := make([]*ComponentEntry, 0, len(candidates))
+	filter := ComponentFilter{SessionID: sessionID}
+	for _, entry := range candidates {
+		if enabledOnly && !checkComponentEnabled(entry, filter) {
 			continue
 		}
 		out = append(out, entry)
@@ -624,12 +667,15 @@ func (r *ComponentRegistry) ToolsForLLM(enabledOnly bool, sessionID string) []LL
 	tools := r.Tools(enabledOnly, sessionID)
 	out := make([]LLMToolInfo, 0, len(tools))
 	for _, tool := range tools {
-		parameters := tool.ParametersRaw
-		if rawMap, ok := tool.ParametersRaw.(map[string]any); !ok || len(rawMap) == 0 {
-			if schema := tool.BuildParametersSchema(); schema != nil {
-				parameters = schema
-			} else {
-				parameters = map[string]any{}
+		parameters := tool.cachedLLMParameters
+		if parameters == nil {
+			parameters = tool.ParametersRaw
+			if rawMap, ok := tool.ParametersRaw.(map[string]any); !ok || len(rawMap) == 0 {
+				if schema := tool.BuildParametersSchema(); schema != nil {
+					parameters = schema
+				} else {
+					parameters = map[string]any{}
+				}
 			}
 		}
 		out = append(out, LLMToolInfo{
@@ -644,8 +690,31 @@ func (r *ComponentRegistry) ToolsForLLM(enabledOnly bool, sessionID string) []LL
 	return out
 }
 
+func (e *ComponentEntry) precomputeToolSchemas() {
+	if e == nil || e.ComponentType != ComponentTypeTool {
+		return
+	}
+	schema := e.buildParametersSchema()
+	e.cachedSchema = schema
+	e.cachedSchemaReady = true
+	if rawMap, ok := e.ParametersRaw.(map[string]any); ok && len(rawMap) > 0 {
+		e.cachedLLMParameters = e.ParametersRaw
+	} else if schema != nil {
+		e.cachedLLMParameters = schema
+	} else {
+		e.cachedLLMParameters = map[string]any{}
+	}
+}
+
 // BuildParametersSchema 归一化参数声明为对象级 JSON Schema
 func (e *ComponentEntry) BuildParametersSchema() map[string]any {
+	if e.cachedSchemaReady {
+		return cloneAnyMap(e.cachedSchema)
+	}
+	return e.buildParametersSchema()
+}
+
+func (e *ComponentEntry) buildParametersSchema() map[string]any {
 	if e.ComponentType == ComponentTypeReplyExtension {
 		return cloneAnyMap(e.ParametersSchema)
 	}
@@ -737,16 +806,14 @@ func (r *ComponentRegistry) MessageGateways(pluginID, platform, routeType string
 	defer r.mu.RUnlock()
 	normalizedPlatform := strings.TrimSpace(platform)
 	normalizedRouteType := strings.ToLower(strings.TrimSpace(routeType))
-	out := make([]*ComponentEntry, 0)
-	for _, fullName := range r.order {
-		entry := r.components[fullName]
-		if entry == nil || entry.ComponentType != ComponentTypeMessageGateway {
-			continue
-		}
+	candidates := r.orderedByType[ComponentTypeMessageGateway]
+	out := make([]*ComponentEntry, 0, len(candidates))
+	filter := ComponentFilter{SessionID: sessionID}
+	for _, entry := range candidates {
 		if pluginID != "" && entry.PluginID != pluginID {
 			continue
 		}
-		if enabledOnly && !checkComponentEnabled(entry, ComponentFilter{SessionID: sessionID}) {
+		if enabledOnly && !checkComponentEnabled(entry, filter) {
 			continue
 		}
 		if normalizedPlatform != "" && entry.Platform != normalizedPlatform {
@@ -815,21 +882,16 @@ func (r *ComponentRegistry) SetPluginEnabled(pluginID string, enabled bool, sess
 func (r *ComponentRegistry) Status() ComponentStatus {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	status := ComponentStatus{
+	return ComponentStatus{
 		Total:          len(r.components),
 		Command:        len(r.byType[ComponentTypeCommand]),
+		Tool:           len(r.byType[ComponentTypeTool]),
 		EventHandler:   len(r.byType[ComponentTypeEventHandler]),
 		HookHandler:    len(r.byType[ComponentTypeHookHandler]),
 		MessageGateway: len(r.byType[ComponentTypeMessageGateway]),
 		ReplyExtension: len(r.byType[ComponentTypeReplyExtension]),
 		Plugins:        len(r.byPlugin),
 	}
-	for _, entry := range r.components {
-		if entry.ComponentType == ComponentTypeTool {
-			status.Tool++
-		}
-	}
-	return status
 }
 
 // checkComponentEnabled 对齐 check_component_enabled

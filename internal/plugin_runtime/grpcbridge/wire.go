@@ -1,12 +1,59 @@
 package grpcbridge
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"sync"
+
+	"github.com/bytedance/sonic"
 )
+
+const maxPooledFrameBytes = 256 << 10
+
+var bridgeJSON = sonic.Config{
+	CopyString:       true,
+	NoEncoderNewline: true,
+}.Froze()
+
+var bridgeReadBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 4096)
+		return &buf
+	},
+}
+
+var bridgeWriteBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 4096))
+	},
+}
+
+func getFrameReadBuffer(size int) (*[]byte, []byte) {
+	if size > maxPooledFrameBytes {
+		return nil, make([]byte, size)
+	}
+	bp := bridgeReadBufPool.Get().(*[]byte)
+	buf := *bp
+	if cap(buf) < size {
+		buf = make([]byte, size)
+	} else {
+		buf = buf[:size]
+	}
+	*bp = buf
+	return bp, buf
+}
+
+func putFrameReadBuffer(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledFrameBytes {
+		return
+	}
+	*bp = (*bp)[:0]
+	bridgeReadBufPool.Put(bp)
+}
 
 // BridgeToHostFrame Python Bridge 发往主核的帧。
 type BridgeToHostFrame struct {
@@ -162,29 +209,36 @@ func readBridgeFrame(r io.Reader, dst *BridgeToHostFrame) error {
 	if size == 0 || int(size) > maxBridgeFrameBytes {
 		return fmt.Errorf("Bridge 帧长度非法: %d", size)
 	}
-	buf := make([]byte, size)
+	bp, buf := getFrameReadBuffer(int(size))
+	defer putFrameReadBuffer(bp)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
 	}
-	if err := json.Unmarshal(buf, dst); err != nil {
+	if err := bridgeJSON.Unmarshal(buf, dst); err != nil {
 		return fmt.Errorf("解析 Bridge 帧失败: %w", err)
 	}
 	return nil
 }
 
 func writeBridgeFrame(w io.Writer, frame *HostToBridgeFrame) error {
-	raw, err := json.Marshal(frame)
-	if err != nil {
+	buf := bridgeWriteBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledFrameBytes {
+			buf.Reset()
+			bridgeWriteBufPool.Put(buf)
+		}
+	}()
+	buf.Write([]byte{0, 0, 0, 0})
+	if err := bridgeJSON.NewEncoder(buf).Encode(frame); err != nil {
 		return err
 	}
-	if len(raw) == 0 || len(raw) > maxBridgeFrameBytes {
+	raw := buf.Bytes()
+	payloadLen := len(raw) - 4
+	if payloadLen <= 0 || payloadLen > maxBridgeFrameBytes {
 		return errors.New("Bridge 输出帧超出长度限制")
 	}
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(raw)))
-	if _, err := w.Write(header[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(raw)
+	binary.BigEndian.PutUint32(raw[:4], uint32(payloadLen))
+	_, err := w.Write(raw)
 	return err
 }

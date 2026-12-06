@@ -120,7 +120,14 @@ func (r *Registry) Subscribe(sub Subscription) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.subscriptions[normalized.HookName] = append(r.subscriptions[normalized.HookName], normalized)
+	existing := r.subscriptions[normalized.HookName]
+	updated := make([]Subscription, len(existing)+1)
+	copy(updated, existing)
+	updated[len(existing)] = normalized
+	sort.SliceStable(updated, func(i, j int) bool {
+		return subscriptionLess(updated[i], updated[j])
+	})
+	r.subscriptions[normalized.HookName] = updated
 }
 
 // ReplacePlugin 用新的订阅集合整体替换某个插件的全部 Hook 订阅
@@ -130,7 +137,8 @@ func (r *Registry) ReplacePlugin(pluginID string, subs []Subscription) int {
 	if pluginID == "" {
 		return 0
 	}
-	normalized := make([]Subscription, 0, len(subs))
+	byHook := make(map[string][]Subscription)
+	count := 0
 	for _, sub := range subs {
 		if strings.TrimSpace(sub.PluginID) == "" {
 			sub.PluginID = pluginID
@@ -142,12 +150,23 @@ func (r *Registry) ReplacePlugin(pluginID string, subs []Subscription) int {
 		if !ok {
 			continue
 		}
-		normalized = append(normalized, item)
+		byHook[item.HookName] = append(byHook[item.HookName], item)
+		count++
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for name, list := range r.subscriptions {
+		hasPlugin := false
+		for _, item := range list {
+			if item.PluginID == pluginID {
+				hasPlugin = true
+				break
+			}
+		}
+		if !hasPlugin {
+			continue
+		}
 		kept := make([]Subscription, 0, len(list))
 		for _, item := range list {
 			if item.PluginID != pluginID {
@@ -160,10 +179,17 @@ func (r *Registry) ReplacePlugin(pluginID string, subs []Subscription) int {
 		}
 		r.subscriptions[name] = kept
 	}
-	for _, item := range normalized {
-		r.subscriptions[item.HookName] = append(r.subscriptions[item.HookName], item)
+	for hookName, added := range byHook {
+		existing := r.subscriptions[hookName]
+		updated := make([]Subscription, len(existing)+len(added))
+		copy(updated, existing)
+		copy(updated[len(existing):], added)
+		sort.SliceStable(updated, func(i, j int) bool {
+			return subscriptionLess(updated[i], updated[j])
+		})
+		r.subscriptions[hookName] = updated
 	}
-	return len(normalized)
+	return count
 }
 
 // RemovePlugin 移除某个插件的全部 Hook 订阅，返回移除数量
@@ -176,6 +202,16 @@ func (r *Registry) RemovePlugin(pluginID string) int {
 	defer r.mu.Unlock()
 	removed := 0
 	for name, list := range r.subscriptions {
+		hasPlugin := false
+		for _, item := range list {
+			if item.PluginID == pluginID {
+				hasPlugin = true
+				break
+			}
+		}
+		if !hasPlugin {
+			continue
+		}
 		kept := make([]Subscription, 0, len(list))
 		for _, item := range list {
 			if item.PluginID == pluginID {
@@ -222,31 +258,35 @@ func (r *Registry) Emit(ctx context.Context, bridge RunnerBridge, hookName strin
 // EmitFiltered 与 Emit 相同，但分发前按 filter 过滤订阅；filter 为 nil 时不过滤
 func (r *Registry) EmitFiltered(ctx context.Context, bridge RunnerBridge, hookName string, kwargs map[string]any, filter func(Subscription) bool) DispatchResult {
 	name := strings.TrimSpace(hookName)
-	if kwargs == nil {
-		kwargs = map[string]any{}
-	}
-	current := maps.Clone(kwargs)
-	out := DispatchResult{HookName: name, Kwargs: maps.Clone(current)}
-
-	spec, _ := r.specs.GetHookSpec(name)
-	subs := r.snapshotSubscriptions(name)
-	if filter != nil {
-		filtered := make([]Subscription, 0, len(subs))
-		for _, sub := range subs {
-			if filter(sub) {
-				filtered = append(filtered, sub)
-			}
-		}
-		subs = filtered
-	}
+	r.mu.RLock()
+	subs := r.subscriptions[name]
+	r.mu.RUnlock()
 	if len(subs) == 0 {
-		return out
+		if kwargs == nil {
+			kwargs = map[string]any{}
+		}
+		return DispatchResult{HookName: name, Kwargs: kwargs}
 	}
-	sort.Slice(subs, func(i, j int) bool {
-		return subscriptionLess(subs[i], subs[j])
-	})
 
+	var (
+		initialized bool
+		current     map[string]any
+		out         DispatchResult
+		spec        HookSpec
+	)
 	for _, sub := range subs {
+		if filter != nil && !filter(sub) {
+			continue
+		}
+		if !initialized {
+			initialized = true
+			if kwargs == nil {
+				kwargs = map[string]any{}
+			}
+			current = maps.Clone(kwargs)
+			out = DispatchResult{HookName: name, Kwargs: maps.Clone(current)}
+			spec, _ = r.specs.GetHookSpec(name)
+		}
 		if sub.Mode == HandlerModeObserve {
 			if spec.AllowObserve() {
 				r.scheduleObserve(ctx, bridge, spec, sub, name, maps.Clone(current))
@@ -282,6 +322,12 @@ func (r *Registry) EmitFiltered(ctx context.Context, bridge RunnerBridge, hookNa
 		if out.Aborted {
 			break
 		}
+	}
+	if !initialized {
+		if kwargs == nil {
+			kwargs = map[string]any{}
+		}
+		return DispatchResult{HookName: name, Kwargs: kwargs}
 	}
 	return out
 }

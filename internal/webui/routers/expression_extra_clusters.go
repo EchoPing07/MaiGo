@@ -12,54 +12,49 @@ import (
 	"MaiGo/internal/learners"
 )
 
-func expressionClusterMemberPayload(raw map[string]any, chatByID map[string]learners.ChatInfo) map[string]any {
-	id := intValue(raw["id"], 0)
-	chatID := strings.TrimSpace(expressionAnyText(raw["session_id"]))
+func expressionClusterMemberPayloadFromMeta(id int, situation, style string, count int, sessionID string, checked bool, modifiedBy string, chatByID map[string]learners.ChatInfo) map[string]any {
 	var chatName any
 	var chatIDValue any
-	if chatID != "" {
-		chatIDValue = chatID
-		if chat, exists := chatByID[chatID]; exists && chat.ChatName != "" {
+	if sessionID != "" {
+		chatIDValue = sessionID
+		if chat, exists := chatByID[sessionID]; exists && chat.ChatName != "" {
 			chatName = chat.ChatName
 		} else {
-			chatName = chatID
+			chatName = sessionID
 		}
 	}
-	var modifiedBy any
-	if text := strings.ToLower(strings.TrimSpace(expressionAnyText(raw["modified_by"]))); text != "" {
-		modifiedBy = text
+	var modifiedByValue any
+	if modifiedBy != "" {
+		modifiedByValue = modifiedBy
 	}
 	return map[string]any{
 		"id":          id,
-		"situation":   strings.TrimSpace(expressionAnyText(raw["situation"])),
-		"style":       strings.TrimSpace(expressionAnyText(raw["style"])),
-		"count":       intValue(raw["count"], 0),
+		"situation":   situation,
+		"style":       style,
+		"count":       count,
 		"chat_id":     chatIDValue,
 		"chat_name":   chatName,
-		"checked":     boolValue(raw["checked"]),
-		"modified_by": modifiedBy,
+		"checked":     checked,
+		"modified_by": modifiedByValue,
 	}
 }
 
-func expressionClusterSummaries(payload map[string]any, chatByID map[string]learners.ChatInfo) []map[string]any {
-	out := make([]map[string]any, 0)
-	for _, item := range listValue(payload["clusters"]) {
-		raw, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		members := make([]map[string]any, 0)
-		for _, member := range listValue(raw["members"]) {
-			memberMap, ok := member.(map[string]any)
-			if !ok {
-				continue
-			}
-			members = append(members, expressionClusterMemberPayload(memberMap, chatByID))
+func expressionClusterSummariesFromMeta(meta *expressionVectorIndexMeta, chatByID map[string]learners.ChatInfo) []map[string]any {
+	if meta == nil {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(meta.Clusters))
+	for _, cluster := range meta.Clusters {
+		members := make([]map[string]any, 0, len(cluster.Members))
+		for _, member := range cluster.Members {
+			members = append(members, expressionClusterMemberPayloadFromMeta(
+				member.ID, member.Situation, member.Style, member.Count, member.SessionID, member.Checked, member.ModifiedBy, chatByID,
+			))
 		}
 		out = append(out, map[string]any{
-			"embedding_profile_marker": strings.TrimSpace(expressionAnyText(raw["embedding_profile_marker"])),
-			"cluster_id":               intValue(raw["cluster_id"], 0),
-			"size":                     intValue(raw["size"], 0),
+			"embedding_profile_marker": cluster.EmbeddingProfileMarker,
+			"cluster_id":               cluster.ClusterID,
+			"size":                     cluster.Size,
 			"members":                  members,
 		})
 	}
@@ -79,15 +74,18 @@ func expressionClusterSummaries(payload map[string]any, chatByID map[string]lear
 	return out
 }
 
-func expressionIndexSampleCount(payload map[string]any) int {
-	if count := intValue(payload["sample_count"], -1); count >= 0 {
-		return count
+func expressionIndexSampleCountFromMeta(meta *expressionVectorIndexMeta) int {
+	if meta == nil {
+		return 0
 	}
-	if expressions, ok := payload["expressions"].([]any); ok {
-		return len(expressions)
+	if meta.SampleCount >= 0 {
+		return meta.SampleCount
 	}
-	if items, ok := payload["items"].([]any); ok {
-		return len(items)
+	if meta.HasExpressions {
+		return meta.ExpressionCount
+	}
+	if meta.HasItems {
+		return meta.ItemCount
 	}
 	return 0
 }
@@ -97,7 +95,7 @@ func (d Deps) handleExpressionClusters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings := d.expressionVectorSettings()
-	indexPath, payload, exists, err := d.loadExpressionVectorPayload(settings.ExpressionVectorIndexPath)
+	indexPath, meta, exists, err := d.loadExpressionVectorMeta(settings.ExpressionVectorIndexPath)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "获取表达聚类失败: "+err.Error())
 		return
@@ -113,21 +111,26 @@ func (d Deps) handleExpressionClusters(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	clusters := expressionClusterSummaries(payload, chatByID)
-	embeddingDimension := intValue(payload["embedding_dimension"], 0)
+	clusters := expressionClusterSummariesFromMeta(meta, chatByID)
 	var embeddingDimensionValue any
-	if embeddingDimension != 0 {
-		embeddingDimensionValue = embeddingDimension
+	if meta != nil && meta.EmbeddingDimension != 0 {
+		embeddingDimensionValue = meta.EmbeddingDimension
+	}
+	var generatedAt, updatedAt, embeddingModel string
+	if meta != nil {
+		generatedAt = meta.GeneratedAt
+		updatedAt = meta.UpdatedAt
+		embeddingModel = meta.EmbeddingModel
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":             true,
 		"index_exists":        true,
 		"index_path":          indexPath,
-		"generated_at":        nullableString(strings.TrimSpace(expressionAnyText(payload["generated_at"]))),
-		"updated_at":          nullableString(strings.TrimSpace(expressionAnyText(payload["updated_at"]))),
-		"embedding_model":     nullableString(strings.TrimSpace(expressionAnyText(payload["embedding_model"]))),
+		"generated_at":        nullableString(generatedAt),
+		"updated_at":          nullableString(updatedAt),
+		"embedding_model":     nullableString(embeddingModel),
 		"embedding_dimension": embeddingDimensionValue,
-		"sample_count":        expressionIndexSampleCount(payload),
+		"sample_count":        expressionIndexSampleCountFromMeta(meta),
 		"clusters":            clusters,
 	})
 }
@@ -143,7 +146,7 @@ func (d Deps) handleExpressionClusterMembers(w http.ResponseWriter, r *http.Requ
 	}
 	profileMarker := strings.TrimSpace(r.URL.Query().Get("profile_marker"))
 	settings := d.expressionVectorSettings()
-	_, payload, exists, err := d.loadExpressionVectorPayload(settings.ExpressionVectorIndexPath)
+	_, meta, exists, err := d.loadExpressionVectorMeta(settings.ExpressionVectorIndexPath)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "获取表达聚类成员失败: "+err.Error())
 		return
@@ -154,7 +157,7 @@ func (d Deps) handleExpressionClusterMembers(w http.ResponseWriter, r *http.Requ
 	}
 	store := learnerStore()
 	chatByID := d.expressionChatMap(r, store, true)
-	clusters := expressionClusterSummaries(payload, chatByID)
+	clusters := expressionClusterSummariesFromMeta(meta, chatByID)
 	var cluster map[string]any
 	for _, item := range clusters {
 		if intValue(item["cluster_id"], 0) != clusterID {
@@ -172,16 +175,18 @@ func (d Deps) handleExpressionClusterMembers(w http.ResponseWriter, r *http.Requ
 	}
 	marker := cluster["embedding_profile_marker"].(string)
 	members := make([]map[string]any, 0)
-	for _, item := range listValue(payload["expressions"]) {
-		raw, ok := item.(map[string]any)
-		if !ok || intValue(raw["cluster_id"], 0) != clusterID {
-			continue
+	if meta != nil {
+		for _, item := range meta.Expressions {
+			if item.ClusterID != clusterID {
+				continue
+			}
+			if marker != "" && item.EmbeddingProfileMarker != marker {
+				continue
+			}
+			members = append(members, expressionClusterMemberPayloadFromMeta(
+				item.ID, item.Situation, item.Style, item.Count, item.SessionID, item.Checked, item.ModifiedBy, chatByID,
+			))
 		}
-		rawMarker := strings.TrimSpace(expressionAnyText(raw["embedding_profile_marker"]))
-		if marker != "" && rawMarker != marker {
-			continue
-		}
-		members = append(members, expressionClusterMemberPayload(raw, chatByID))
 	}
 	sort.SliceStable(members, func(i, j int) bool {
 		ci := intValue(members[i]["count"], 0)

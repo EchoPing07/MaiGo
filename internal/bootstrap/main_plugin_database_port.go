@@ -84,6 +84,9 @@ func (p *pluginDatabasePort) Get(ctx context.Context, _ string, modelName string
 	if query.Limit > 0 {
 		q = q.Limit(int(query.Limit))
 	}
+	if query.SingleResult && query.Limit <= 0 {
+		q = q.Limit(1)
+	}
 	rows := make([]map[string]any, 0)
 	if err := q.Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("获取数据库记录失败: %w", err)

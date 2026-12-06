@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -15,6 +16,79 @@ import (
 	"MaiGo/internal/plugin_runtime/circuitbreaker"
 	chinesetypo "MaiGo/plugins/built_in/chinese_typo"
 )
+
+const (
+	localPluginMetaCacheMaxEntries    = 256
+	localPluginChangelogCacheMaxBytes = 64 * 1024
+)
+
+type localPluginMetaCacheEntry struct {
+	size     int64
+	modTime  int64
+	lastUsed uint64
+	value    any
+}
+
+type localPluginMetaCache struct {
+	mu      sync.Mutex
+	seq     uint64
+	entries map[string]localPluginMetaCacheEntry
+}
+
+var installedPluginMetaCache = &localPluginMetaCache{
+	entries: make(map[string]localPluginMetaCacheEntry, localPluginMetaCacheMaxEntries),
+}
+
+func (c *localPluginMetaCache) get(kind, path string, size, modTime int64) (any, bool) {
+	key := kind + "\x00" + path
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok || entry.size != size || entry.modTime != modTime {
+		return nil, false
+	}
+	c.seq++
+	entry.lastUsed = c.seq
+	c.entries[key] = entry
+	return entry.value, true
+}
+
+func (c *localPluginMetaCache) set(kind, path string, size, modTime int64, value any) {
+	key := kind + "\x00" + path
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= localPluginMetaCacheMaxEntries {
+		var oldestKey string
+		var oldestSeq uint64
+		for k, entry := range c.entries {
+			if oldestKey == "" || entry.lastUsed < oldestSeq {
+				oldestKey = k
+				oldestSeq = entry.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.seq++
+	c.entries[key] = localPluginMetaCacheEntry{
+		size:     size,
+		modTime:  modTime,
+		lastUsed: c.seq,
+		value:    value,
+	}
+}
+
+func shallowCopyStringAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
 
 // handlePluginInstalled 对齐 GET /plugins/installed
 func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +102,13 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 	}
 	usageAvailable := true
 	usage := map[string]float64{}
+	var (
+		loadStatuses      map[string]string
+		loadReasons       map[string]string
+		startupLoadStatus string
+		startupLoadReason string
+		runtimeBadges     map[string][]map[string]any
+	)
 	if d.PluginHost != nil {
 		usageAvailable = d.PluginHost.UsageAvailable()
 		if usageAvailable {
@@ -35,6 +116,11 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 				usage = snapshot
 			}
 		}
+		loadStatuses = d.PluginHost.PluginLoadStatuses()
+		loadReasons = d.PluginHost.PluginLoadFailureReasons()
+		startupLoadStatus = d.PluginHost.StartupLoadStatus()
+		startupLoadReason = d.PluginHost.StartupLoadReason()
+		runtimeBadges = d.PluginHost.RuntimeStatusBadgesSnapshot()
 	}
 	circuits := circuitbreaker.Default().Statuses()
 	candidates, err := d.pluginCandidates()
@@ -75,11 +161,7 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 		var enabledValue bool
 		var enabledErr error
 		if pluginID == chinesetypo.PluginID {
-			raw, err := readPluginConfigText(configPath)
-			enabledErr = err
-			if err == nil {
-				enabledValue, enabledErr = readBuiltinTypoEnabled(raw)
-			}
+			enabledValue, enabledErr = readBuiltinTypoEnabledFromPath(configPath)
 		} else if pluginruntime.IsNativeAdapter(pluginID) {
 			enabledValue, enabledErr = readNativePluginEnabled(configPath)
 		} else {
@@ -97,17 +179,15 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 		loadStatus := "not_loaded"
 		loadError := ""
 		if d.PluginHost != nil {
-			statuses := d.PluginHost.PluginLoadStatuses()
-			reasons := d.PluginHost.PluginLoadFailureReasons()
-			if status, ok := statuses[pluginID]; ok {
+			if status, ok := loadStatuses[pluginID]; ok {
 				loadStatus = status
 				if status == "failed" || status == "timed_out" {
-					loadError = reasons[pluginID]
+					loadError = loadReasons[pluginID]
 				}
 			} else {
-				loadStatus = d.PluginHost.StartupLoadStatus()
+				loadStatus = startupLoadStatus
 				if loadStatus == "failed" || loadStatus == "timed_out" {
-					loadError = d.PluginHost.StartupLoadReason()
+					loadError = startupLoadReason
 				}
 			}
 			// 对齐 Python integration.py:309 的 _plugin_transitions：加载/停止中优先展示过渡状态
@@ -130,7 +210,7 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 		if !enabled && loadStatus != "loading" && loadStatus != "stopping" {
 			effectiveStatus = "disabled"
 		}
-		release, _ := pluginmarket.ReadReleaseReceipt(pluginPath)
+		release, _ := readCachedReleaseReceipt(pluginPath)
 		var circuitStatus any
 		if status, ok := circuits[pluginID]; ok {
 			circuitStatus = status
@@ -144,7 +224,7 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 			"disabled":       !enabled,
 			"loaded":         effectiveStatus == "success",
 			"load_status":    effectiveStatus,
-			"status_badges":  pluginStatusBadges(d.PluginHost, pluginID, effectiveStatus),
+			"status_badges":  pluginStatusBadges(runtimeBadges, pluginID, effectiveStatus),
 			"load_error":     loadErrorOrEmpty(loadError, effectiveStatus),
 			"circuit_status": circuitStatus,
 			"changelog":      readLocalPluginChangelog(pluginPath),
@@ -173,11 +253,11 @@ func loadErrorOrEmpty(loadError, status string) string {
 }
 
 // pluginStatusBadges 只给已加载插件返回运行标记
-func pluginStatusBadges(host *pluginruntime.Host, pluginID, status string) []map[string]any {
-	if host == nil || status != "success" {
+func pluginStatusBadges(snapshot map[string][]map[string]any, pluginID, status string) []map[string]any {
+	if snapshot == nil || status != "success" {
 		return []map[string]any{}
 	}
-	badges := host.RuntimeStatusBadgesSnapshot()[pluginID]
+	badges := snapshot[pluginID]
 	if badges == nil {
 		return []map[string]any{}
 	}
@@ -222,9 +302,81 @@ type pluginCandidate struct {
 
 func (c pluginCandidate) loadManifest() (map[string]any, error) {
 	if c.manifest != nil {
-		return c.manifest, nil
+		return shallowCopyStringAnyMap(c.manifest), nil
 	}
-	return pluginmarket.LoadManifestJSON(filepath.Join(c.path, "_manifest.json"))
+	manifestPath := filepath.Join(c.path, "_manifest.json")
+	info, err := os.Lstat(manifestPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return pluginmarket.LoadManifestJSON(manifestPath)
+	}
+	cleaned := filepath.Clean(manifestPath)
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+	if cached, ok := installedPluginMetaCache.get("manifest", cleaned, size, modTime); ok {
+		if m, ok := cached.(map[string]any); ok {
+			return shallowCopyStringAnyMap(m), nil
+		}
+	}
+	manifest, err := pluginmarket.LoadManifestJSON(manifestPath)
+	if err == nil && manifest != nil {
+		installedPluginMetaCache.set("manifest", cleaned, size, modTime, manifest)
+		return shallowCopyStringAnyMap(manifest), nil
+	}
+	return manifest, err
+}
+
+func readCachedReleaseReceipt(pluginPath string) (map[string]any, error) {
+	receiptPath := filepath.Join(pluginPath, ".maibot-release.json")
+	info, err := os.Lstat(receiptPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return pluginmarket.ReadReleaseReceipt(pluginPath)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return pluginmarket.ReadReleaseReceipt(pluginPath)
+	}
+	cleaned := filepath.Clean(receiptPath)
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+	if cached, ok := installedPluginMetaCache.get("release", cleaned, size, modTime); ok {
+		if receipt, ok := cached.(map[string]any); ok {
+			return receipt, nil
+		}
+	}
+	receipt, err := pluginmarket.ReadReleaseReceipt(pluginPath)
+	if err == nil && receipt != nil {
+		installedPluginMetaCache.set("release", cleaned, size, modTime, receipt)
+	}
+	return receipt, err
+}
+
+func readBuiltinTypoEnabledFromPath(configPath string) (bool, error) {
+	cleaned := filepath.Clean(configPath)
+	if info, err := os.Stat(cleaned); err == nil && info.Mode().IsRegular() {
+		size := info.Size()
+		modTime := info.ModTime().UnixNano()
+		if cached, ok := installedPluginMetaCache.get("builtin_typo_config", cleaned, size, modTime); ok {
+			if enabled, ok := cached.(bool); ok {
+				return enabled, nil
+			}
+		}
+		raw, err := readPluginConfigText(configPath)
+		if err != nil {
+			return false, err
+		}
+		enabled, err := readBuiltinTypoEnabled(raw)
+		if err == nil {
+			installedPluginMetaCache.set("builtin_typo_config", cleaned, size, modTime, enabled)
+		}
+		return enabled, err
+	}
+	raw, err := readPluginConfigText(configPath)
+	if err != nil {
+		return false, err
+	}
+	return readBuiltinTypoEnabled(raw)
 }
 
 func (d Deps) pluginCandidateConfigPath(candidate pluginCandidate, id string) string {
@@ -271,7 +423,22 @@ func (d Deps) pluginCandidates() ([]pluginCandidate, error) {
 }
 
 func readPluginEnabled(configPath string) (bool, error) {
-	raw, err := os.ReadFile(filepath.Clean(configPath))
+	cleaned := filepath.Clean(configPath)
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return true, err
+	}
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+	if cached, ok := installedPluginMetaCache.get("config", cleaned, size, modTime); ok {
+		if enabled, ok := cached.(bool); ok {
+			return enabled, nil
+		}
+	}
+	raw, err := os.ReadFile(cleaned)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return true, nil
@@ -282,20 +449,34 @@ func readPluginEnabled(configPath string) (bool, error) {
 	if err := toml.Unmarshal(raw, &document); err != nil {
 		return true, err
 	}
-	pluginSection, ok := document["plugin"].(map[string]any)
-	if !ok {
-		return true, nil
+	enabled := true
+	if pluginSection, ok := document["plugin"].(map[string]any); ok {
+		if value, ok := pluginSection["enabled"]; ok {
+			enabled = coerceEnabledValue(value)
+		}
 	}
-	value, ok := pluginSection["enabled"]
-	if !ok {
-		return true, nil
-	}
-	return coerceEnabledValue(value), nil
+	installedPluginMetaCache.set("config", cleaned, size, modTime, enabled)
+	return enabled, nil
 }
 
 // readNativePluginEnabled 原生适配器门闩：缺文件/缺键=false
 func readNativePluginEnabled(configPath string) (bool, error) {
-	raw, err := os.ReadFile(filepath.Clean(configPath))
+	cleaned := filepath.Clean(configPath)
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+	if cached, ok := installedPluginMetaCache.get("native_config", cleaned, size, modTime); ok {
+		if enabled, ok := cached.(bool); ok {
+			return enabled, nil
+		}
+	}
+	raw, err := os.ReadFile(cleaned)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -306,29 +487,46 @@ func readNativePluginEnabled(configPath string) (bool, error) {
 	if err := toml.Unmarshal(raw, &document); err != nil {
 		return false, err
 	}
-	pluginSection, ok := document["plugin"].(map[string]any)
-	if !ok {
-		return false, nil
+	enabled := false
+	if pluginSection, ok := document["plugin"].(map[string]any); ok {
+		if value, ok := pluginSection["enabled"]; ok {
+			enabled = coerceEnabledValue(value)
+		}
 	}
-	value, ok := pluginSection["enabled"]
-	if !ok {
-		return false, nil
-	}
-	return coerceEnabledValue(value), nil
+	installedPluginMetaCache.set("native_config", cleaned, size, modTime, enabled)
+	return enabled, nil
 }
 
 var pluginChangelogFilenames = []string{"CHANGELOG.md", "Changelog.md", "changelog.md", "CHANGELOG.MD"}
 
 func readLocalPluginChangelog(pluginPath string) any {
 	for _, name := range pluginChangelogFilenames {
-		raw, err := os.ReadFile(filepath.Join(pluginPath, name))
+		fullPath := filepath.Join(pluginPath, name)
+		info, err := os.Stat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		cleaned := filepath.Clean(fullPath)
+		size := info.Size()
+		modTime := info.ModTime().UnixNano()
+		if cached, ok := installedPluginMetaCache.get("changelog", cleaned, size, modTime); ok {
+			if text, ok := cached.(string); ok {
+				return text
+			}
+		}
+		raw, err := os.ReadFile(cleaned)
 		if err != nil {
 			continue
 		}
 		text := string(raw)
-		runes := []rune(text)
-		if len(runes) > 500000 {
-			text = string(runes[:500000])
+		if len(text) > 500000 {
+			runes := []rune(text)
+			if len(runes) > 500000 {
+				text = string(runes[:500000])
+			}
+		}
+		if len(text) <= localPluginChangelogCacheMaxBytes {
+			installedPluginMetaCache.set("changelog", cleaned, size, modTime, text)
 		}
 		return text
 	}

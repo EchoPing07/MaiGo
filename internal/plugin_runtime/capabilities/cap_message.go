@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -35,47 +34,6 @@ func pluginLimit(args map[string]any, def int) int {
 	return limit
 }
 
-func filterPluginMessages(rows []memory.MessageLog, args map[string]any) []memory.MessageLog {
-	// 机器人消息仍以 user_id=0 落库；命令标记已入库，filter_command 与 Python 同义
-	filterMai := truthyPayloadValue(args["filter_mai"])
-	filterCommand := truthyPayloadValue(args["filter_command"])
-	if !filterMai && !filterCommand {
-		return rows
-	}
-	out := make([]memory.MessageLog, 0, len(rows))
-	for _, row := range rows {
-		if filterMai && row.UserID == 0 {
-			continue
-		}
-		if filterCommand && row.IsCommand {
-			continue
-		}
-		out = append(out, row)
-	}
-	return out
-}
-
-func latestPluginMessages(rows []memory.MessageLog, limit int) []memory.MessageLog {
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Timestamp.Before(rows[j].Timestamp) })
-	if limit <= 0 || len(rows) <= limit {
-		return rows
-	}
-	return rows[len(rows)-limit:]
-}
-
-// limitPluginMessages 按 limit_mode 截断，对齐 Python find_messages 的 earliest/latest
-// earliest 取最早 limit 条，latest（默认）取最近 limit 条；两者结果都按时间升序返回。
-func limitPluginMessages(rows []memory.MessageLog, limit int, limitMode string) []memory.MessageLog {
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Timestamp.Before(rows[j].Timestamp) })
-	if limit <= 0 || len(rows) <= limit {
-		return rows
-	}
-	if strings.EqualFold(strings.TrimSpace(limitMode), "earliest") {
-		return rows[:limit]
-	}
-	return rows[len(rows)-limit:]
-}
-
 // pluginLimitMode 读取 limit_mode，非法值回退 latest（对齐 Python 默认值）
 func pluginLimitMode(args map[string]any) string {
 	if strings.EqualFold(strings.TrimSpace(coalesceString(args, "limit_mode")), "earliest") {
@@ -84,34 +42,71 @@ func pluginLimitMode(args map[string]any) string {
 	return "latest"
 }
 
-func queryMessagesByTime(ctx context.Context, mem *memory.Manager, args map[string]any) ([]memory.MessageLog, error) {
-	start, end := pluginTimeRange(args)
-	limit := pluginLimit(args, 0)
-	chatID := strings.TrimSpace(coalesceString(args, "chat_id", "stream_id", "session_id"))
-	if chatID != "" {
-		sessionID, err := resolvePluginChatSessionID(ctx, mem, chatID)
-		if err != nil {
-			return nil, err
-		}
-		rows, err := mem.ListMessagesBySessionIDTimeRange(ctx, sessionID, start, end, 0)
-		if err != nil {
-			return nil, err
-		}
-		rows = filterPluginMessages(rows, args)
-		return limitPluginMessages(rows, limit, pluginLimitMode(args)), nil
-	}
+func queryPluginMessagesSQL(
+	ctx context.Context,
+	mem *memory.Manager,
+	sessionID string,
+	start, end time.Time,
+	limit int,
+	limitMode string,
+	filterMai, filterCommand bool,
+) ([]memory.MessageLog, error) {
 	db := mem.GetDB()
 	query := db.WithContext(ctx).Where("timestamp >= ?", start).
 		Where(memory.NoticeExternalMessageIDPredicate("external_message_id"))
+	if sessionID != "" {
+		query = query.Where("session_id = ?", sessionID)
+	}
 	if !end.IsZero() {
 		query = query.Where("timestamp <= ?", end)
 	}
+	if filterMai {
+		query = query.Where("user_id <> 0")
+	}
+	if filterCommand {
+		query = query.Where("is_command = ?", false)
+	}
+	reverse := limit > 0 && !strings.EqualFold(strings.TrimSpace(limitMode), "earliest")
+	if reverse {
+		query = query.Order("timestamp DESC, id DESC").Limit(limit)
+	} else {
+		query = query.Order("timestamp ASC, id ASC")
+		if limit > 0 {
+			query = query.Limit(limit)
+		}
+	}
 	var rows []memory.MessageLog
-	if err := query.Order("timestamp ASC").Find(&rows).Error; err != nil {
+	if err := query.Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	rows = filterPluginMessages(rows, args)
-	return limitPluginMessages(rows, limit, pluginLimitMode(args)), nil
+	if reverse {
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+	}
+	return rows, nil
+}
+
+func queryMessagesByTime(ctx context.Context, mem *memory.Manager, args map[string]any) ([]memory.MessageLog, error) {
+	start, end := pluginTimeRange(args)
+	limit := pluginLimit(args, 0)
+	limitMode := pluginLimitMode(args)
+	filterMai := truthyPayloadValue(args["filter_mai"])
+	filterCommand := truthyPayloadValue(args["filter_command"])
+	chatID := strings.TrimSpace(coalesceString(args, "chat_id", "stream_id", "session_id"))
+	var sessionID string
+	if chatID != "" {
+		var err error
+		sessionID, err = resolvePluginChatSessionID(ctx, mem, chatID)
+		if err != nil {
+			return nil, err
+		}
+		sessionID = strings.TrimSpace(sessionID)
+		if sessionID == "" {
+			return nil, nil
+		}
+	}
+	return queryPluginMessagesSQL(ctx, mem, sessionID, start, end, limit, limitMode, filterMai, filterCommand)
 }
 
 func pluginMessageResult(rows []memory.MessageLog) map[string]any {
@@ -259,11 +254,18 @@ func makeMessageGetByTimeInChatHandler(mem *memory.Manager) CapabilityHandler {
 			return capabilityFailure("%s", err.Error()), nil
 		}
 		start, end := pluginTimeRange(args)
-		rows, err := mem.ListMessagesBySessionIDTimeRange(ctx, sessionID, start, end, 0)
-		if err != nil {
-			return capabilityFailure("%s", err.Error()), nil
+		sessionID = strings.TrimSpace(sessionID)
+		var rows []memory.MessageLog
+		if sessionID != "" {
+			rows, err = queryPluginMessagesSQL(
+				ctx, mem, sessionID, start, end,
+				pluginLimit(args, 0), pluginLimitMode(args),
+				truthyPayloadValue(args["filter_mai"]), truthyPayloadValue(args["filter_command"]),
+			)
+			if err != nil {
+				return capabilityFailure("%s", err.Error()), nil
+			}
 		}
-		rows = limitPluginMessages(filterPluginMessages(rows, args), pluginLimit(args, 0), pluginLimitMode(args))
 		return pluginMessageResult(rows), nil
 	}
 }
@@ -287,12 +289,19 @@ func makeMessageGetRecentHandler(mem *memory.Manager) CapabilityHandler {
 		if err != nil {
 			return capabilityFailure("%s", err.Error()), nil
 		}
-		rows, err := mem.ListMessagesBySessionIDTimeRange(ctx, sessionID, start, end, 0)
-		if err != nil {
-			return capabilityFailure("%s", err.Error()), nil
-		}
+		sessionID = strings.TrimSpace(sessionID)
 		limit := pluginLimit(args, 100)
-		rows = limitPluginMessages(filterPluginMessages(rows, args), limit, pluginLimitMode(args))
+		var rows []memory.MessageLog
+		if sessionID != "" {
+			rows, err = queryPluginMessagesSQL(
+				ctx, mem, sessionID, start, end,
+				limit, pluginLimitMode(args),
+				truthyPayloadValue(args["filter_mai"]), truthyPayloadValue(args["filter_command"]),
+			)
+			if err != nil {
+				return capabilityFailure("%s", err.Error()), nil
+			}
+		}
 		return pluginMessageResult(rows), nil
 	}
 }
@@ -402,11 +411,13 @@ func makeMessageBuildReadableHandler(mem *memory.Manager, instance BotConfigSour
 				return capabilityFailure("%s", err.Error()), nil
 			}
 			start, end := pluginTimeRange(args)
-			rows, err = mem.ListMessagesBySessionIDTimeRange(ctx, sessionID, start, end, 0)
-			if err != nil {
-				return capabilityFailure("%s", err.Error()), nil
+			sessionID = strings.TrimSpace(sessionID)
+			if sessionID != "" {
+				rows, err = queryPluginMessagesSQL(ctx, mem, sessionID, start, end, pluginLimit(args, 0), "latest", false, false)
+				if err != nil {
+					return capabilityFailure("%s", err.Error()), nil
+				}
 			}
-			rows = latestPluginMessages(rows, pluginLimit(args, 0))
 		}
 		botName := ""
 		if instance != nil {

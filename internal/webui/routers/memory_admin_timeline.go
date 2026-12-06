@@ -740,190 +740,278 @@ func memoryPersonNames(personIDs []string) map[string]string {
 
 // memoryTimelineProfileEvents 对齐 _timeline_profile_events
 func memoryTimelineProfileEvents(chatID string, start, end *float64, accepted map[string]struct{}, limit int) []map[string]any {
+	wantProfileUpdated := memoryTimelineAccept(accepted, "profile") || memoryTimelineAccept(accepted, "profile_updated")
+	wantProfileOverride := memoryTimelineAccept(accepted, "profile") || memoryTimelineAccept(accepted, "profile_override_set")
+	if !wantProfileUpdated && !wantProfileOverride {
+		return []map[string]any{}
+	}
 	queryLimit := memoryTimelineQueryLimit(limit, 3, 100)
 	sources := memoryTimelineSourcesForChat(chatID)
 	if len(sources) == 0 {
 		return nil
 	}
-	sourceArgs := make([]any, 0, len(sources))
-	for _, source := range sources {
-		sourceArgs = append(sourceArgs, source)
-	}
-	chatFilter := `(source IN (` + memoryPlaceholders(len(sources)) + `) OR metadata LIKE ?)`
-	chatParams := append(append([]any{}, sourceArgs...), "%"+chatID+"%")
 
-	candidateParagraphs := queryMemoryRowsOptional(`SELECT hash, metadata, source FROM paragraphs WHERE `+chatFilter, chatParams...)
-	paragraphsByHash := map[string]map[string]any{}
-	for _, row := range candidateParagraphs {
-		paragraphsByHash[strings.TrimSpace(anyTrimmed(row["hash"]))] = row
-	}
-
-	timeClause := ""
-	timeParams := []any{}
-	if start != nil {
-		timeClause += " AND pps.updated_at >= ?"
-		timeParams = append(timeParams, *start)
-	}
-	if end != nil {
-		timeClause += " AND pps.updated_at <= ?"
-		timeParams = append(timeParams, *end)
-	}
-	args := append(append([]any{}, chatParams...), timeParams...)
-	args = append(args, queryLimit)
-	rows := queryMemoryRowsOptional(`SELECT DISTINCT pps.person_id, pps.profile_version, pps.updated_at, pps.source_note, pps.evidence_ids_json
-		FROM person_profile_snapshots pps, json_each(pps.evidence_ids_json) je
-		JOIN (SELECT DISTINCT hash FROM paragraphs WHERE `+chatFilter+`) candidate ON candidate.hash = je.value
-		WHERE 1=1`+timeClause+`
-		ORDER BY pps.updated_at DESC
-		LIMIT ?`, args...)
-
-	personIDs := make([]string, 0, len(rows))
-	for _, row := range rows {
-		personIDs = append(personIDs, anyTrimmed(row["person_id"]))
-	}
-	personNames := memoryPersonNames(personIDs)
-
-	type snapshotKey struct {
-		personID string
-		version  int
-	}
-	details := map[snapshotKey]map[string]any{}
-	if len(rows) > 0 {
-		wanted := make([]string, 0, len(rows))
-		detailArgs := make([]any, 0, len(rows)*2)
-		for _, row := range rows {
-			wanted = append(wanted, "(?, ?)")
-			detailArgs = append(detailArgs, anyTrimmed(row["person_id"]), anyInt(row["profile_version"]))
+	events := make([]map[string]any, 0, limit)
+	if wantProfileUpdated {
+		timeClause := ""
+		baseTimeParams := make([]any, 0, 2)
+		if start != nil {
+			timeClause += " AND updated_at >= ?"
+			baseTimeParams = append(baseTimeParams, *start)
 		}
-		detailRows := queryMemoryRowsOptional(`WITH wanted(person_id, profile_version) AS (VALUES `+strings.Join(wanted, ",")+`)
-			SELECT current.person_id, current.profile_version, current.profile_text,
-			       previous.profile_version AS previous_version,
-			       previous.profile_text AS previous_text,
-			       previous.evidence_ids_json AS previous_evidence_ids_json
-			FROM wanted
-			JOIN person_profile_snapshots current
-			  ON current.person_id = wanted.person_id AND current.profile_version = wanted.profile_version
-			LEFT JOIN person_profile_snapshots previous ON previous.snapshot_id = (
-				SELECT snapshot_id FROM person_profile_snapshots
-				WHERE person_id = current.person_id AND profile_version < current.profile_version
-				ORDER BY profile_version DESC LIMIT 1
-			)`, detailArgs...)
-		for _, row := range detailRows {
-			details[snapshotKey{anyTrimmed(row["person_id"]), anyInt(row["profile_version"])}] = row
+		if end != nil {
+			timeClause += " AND updated_at <= ?"
+			baseTimeParams = append(baseTimeParams, *end)
 		}
-	}
 
-	events := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		personID := strings.TrimSpace(anyTrimmed(row["person_id"]))
-		evidenceIDs := memoryDecodeStringSet(row["evidence_ids_json"])
-		matchedParagraphs := make([]map[string]any, 0)
-		for evidenceID := range evidenceIDs {
-			paragraph, ok := paragraphsByHash[evidenceID]
-			if !ok {
+		type matchedProfileSnapshot struct {
+			row          map[string]any
+			evidenceIDs  map[string]struct{}
+			matchedCount int
+		}
+
+		batchSize := queryLimit
+		matchedSnapshots := make([]matchedProfileSnapshot, 0, queryLimit)
+		paragraphMatched := map[string]bool{}
+		var (
+			hasCursor       bool
+			cursorUpdatedAt float64
+			cursorID        int
+		)
+
+		for len(matchedSnapshots) < queryLimit {
+			args := make([]any, 0, len(baseTimeParams)+4)
+			args = append(args, baseTimeParams...)
+			cursorClause := ""
+			if hasCursor {
+				cursorClause = " AND (updated_at < ? OR (updated_at = ? AND snapshot_id < ?))"
+				args = append(args, cursorUpdatedAt, cursorUpdatedAt, cursorID)
+			}
+			args = append(args, batchSize)
+			batch := queryMemoryRowsOptional(`SELECT snapshot_id, person_id, profile_version, updated_at, source_note, evidence_ids_json
+				FROM person_profile_snapshots
+				WHERE evidence_ids_json IS NOT NULL AND evidence_ids_json != '' AND evidence_ids_json != '[]'`+timeClause+cursorClause+`
+				ORDER BY updated_at DESC, snapshot_id DESC
+				LIMIT ?`, args...)
+			if len(batch) == 0 {
+				break
+			}
+
+			decodedEvidence := make([]map[string]struct{}, len(batch))
+			missingHashes := make([]string, 0)
+			missingSeen := map[string]struct{}{}
+			for i, row := range batch {
+				evidenceIDs := memoryDecodeStringSet(row["evidence_ids_json"])
+				decodedEvidence[i] = evidenceIDs
+				for hash := range evidenceIDs {
+					if _, checked := paragraphMatched[hash]; checked {
+						continue
+					}
+					if _, queued := missingSeen[hash]; queued {
+						continue
+					}
+					missingSeen[hash] = struct{}{}
+					missingHashes = append(missingHashes, hash)
+				}
+			}
+
+			if len(paragraphMatched) > 50000 {
+				paragraphMatched = map[string]bool{}
+			}
+			if len(missingHashes) > 0 {
+				sort.Strings(missingHashes)
+				for _, chunk := range memoryChunkTokens(missingHashes, 300) {
+					for _, hash := range chunk {
+						paragraphMatched[hash] = false
+					}
+					pRows := queryMemoryRowsOptional(
+						`SELECT hash, metadata, source FROM paragraphs WHERE hash IN (`+memoryPlaceholders(len(chunk))+`)`,
+						memoryAnyParams(chunk)...,
+					)
+					for _, pRow := range pRows {
+						hash := strings.TrimSpace(anyTrimmed(pRow["hash"]))
+						if hash == "" {
+							continue
+						}
+						if ok, _ := memoryParagraphMatchesChat(pRow["source"], pRow["metadata"], chatID); ok {
+							paragraphMatched[hash] = true
+						}
+					}
+				}
+			}
+
+			for i, row := range batch {
+				evidenceIDs := decodedEvidence[i]
+				matchedCount := 0
+				for evidenceID := range evidenceIDs {
+					if paragraphMatched[evidenceID] {
+						matchedCount++
+					}
+				}
+				if matchedCount == 0 {
+					continue
+				}
+				matchedSnapshots = append(matchedSnapshots, matchedProfileSnapshot{
+					row:          row,
+					evidenceIDs:  evidenceIDs,
+					matchedCount: matchedCount,
+				})
+				if len(matchedSnapshots) >= queryLimit {
+					break
+				}
+			}
+
+			if len(batch) < batchSize {
+				break
+			}
+			last := batch[len(batch)-1]
+			lastUpdatedAt, okUpdated := anyFloat(last["updated_at"])
+			lastID := anyInt(last["snapshot_id"])
+			if !okUpdated {
+				break
+			}
+			hasCursor = true
+			cursorUpdatedAt = lastUpdatedAt
+			cursorID = lastID
+		}
+
+		personIDs := make([]string, 0, len(matchedSnapshots))
+		for _, item := range matchedSnapshots {
+			personIDs = append(personIDs, anyTrimmed(item.row["person_id"]))
+		}
+		personNames := memoryPersonNames(personIDs)
+
+		type snapshotKey struct {
+			personID string
+			version  int
+		}
+		details := map[snapshotKey]map[string]any{}
+		if len(matchedSnapshots) > 0 {
+			wanted := make([]string, 0, len(matchedSnapshots))
+			detailArgs := make([]any, 0, len(matchedSnapshots)*2)
+			for _, item := range matchedSnapshots {
+				wanted = append(wanted, "(?, ?)")
+				detailArgs = append(detailArgs, anyTrimmed(item.row["person_id"]), anyInt(item.row["profile_version"]))
+			}
+			detailRows := queryMemoryRowsOptional(`WITH wanted(person_id, profile_version) AS (VALUES `+strings.Join(wanted, ",")+`)
+				SELECT current.person_id, current.profile_version, current.profile_text,
+				       previous.profile_version AS previous_version,
+				       previous.profile_text AS previous_text,
+				       previous.evidence_ids_json AS previous_evidence_ids_json
+				FROM wanted
+				JOIN person_profile_snapshots current
+				  ON current.person_id = wanted.person_id AND current.profile_version = wanted.profile_version
+				LEFT JOIN person_profile_snapshots previous ON previous.snapshot_id = (
+					SELECT snapshot_id FROM person_profile_snapshots
+					WHERE person_id = current.person_id AND profile_version < current.profile_version
+					ORDER BY profile_version DESC LIMIT 1
+				)`, detailArgs...)
+			for _, row := range detailRows {
+				details[snapshotKey{anyTrimmed(row["person_id"]), anyInt(row["profile_version"])}] = row
+			}
+		}
+
+		for _, item := range matchedSnapshots {
+			row := item.row
+			personID := strings.TrimSpace(anyTrimmed(row["person_id"]))
+			evidenceIDs := item.evidenceIDs
+			updatedAt, ok := anyFloat(row["updated_at"])
+			if !ok || !memoryTimelineEventInRange(updatedAt, start, end) {
 				continue
 			}
-			if ok, _ := memoryParagraphMatchesChat(paragraph["source"], paragraph["metadata"], chatID); ok {
-				matchedParagraphs = append(matchedParagraphs, paragraph)
+			snapshot := details[snapshotKey{personID, anyInt(row["profile_version"])}]
+			previousVersion := 0
+			previousText := ""
+			previousEvidence := map[string]struct{}{}
+			if snapshot != nil {
+				previousVersion = anyInt(snapshot["previous_version"])
+				previousText = anyTrimmed(snapshot["previous_text"])
+				previousEvidence = memoryDecodeStringSet(snapshot["previous_evidence_ids_json"])
 			}
-		}
-		if len(matchedParagraphs) == 0 {
-			continue
-		}
-		updatedAt, ok := anyFloat(row["updated_at"])
-		if !ok || !memoryTimelineEventInRange(updatedAt, start, end) {
-			continue
-		}
-		snapshot := details[snapshotKey{personID, anyInt(row["profile_version"])}]
-		previousVersion := 0
-		previousText := ""
-		previousEvidence := map[string]struct{}{}
-		if snapshot != nil {
-			previousVersion = anyInt(snapshot["previous_version"])
-			previousText = anyTrimmed(snapshot["previous_text"])
-			previousEvidence = memoryDecodeStringSet(snapshot["previous_evidence_ids_json"])
-		}
-		changes := memoryTimelineProfileContentChanges(anyTrimmed(snapshot["profile_text"]), previousText)
-		evidenceAdded := 0
-		for token := range evidenceIDs {
-			if _, exists := previousEvidence[token]; !exists {
-				evidenceAdded++
+			changes := memoryTimelineProfileContentChanges(anyTrimmed(snapshot["profile_text"]), previousText)
+			evidenceAdded := 0
+			for token := range evidenceIDs {
+				if _, exists := previousEvidence[token]; !exists {
+					evidenceAdded++
+				}
 			}
-		}
-		evidenceRemoved := 0
-		for token := range previousEvidence {
-			if _, exists := evidenceIDs[token]; !exists {
-				evidenceRemoved++
+			evidenceRemoved := 0
+			for token := range previousEvidence {
+				if _, exists := evidenceIDs[token]; !exists {
+					evidenceRemoved++
+				}
 			}
-		}
-		title := ""
-		summary := ""
-		switch {
-		case previousVersion == 0 && anyInt(row["profile_version"]) != 1:
-			title = "画像快照"
-			summary = "缺少前一版本，无法还原具体变更；详情可查看该版本正文。"
-			changes = map[string][]string{"added": {}, "removed": {}}
-		case previousVersion == 0:
-			title = "画像生成"
-			summary = strings.Join(firstN(changes["added"], 2), "；")
-			if summary == "" {
-				summary = "首次生成画像，暂无可展示的正文内容。"
+			title := ""
+			summary := ""
+			switch {
+			case previousVersion == 0 && anyInt(row["profile_version"]) != 1:
+				title = "画像快照"
+				summary = "缺少前一版本，无法还原具体变更；详情可查看该版本正文。"
+				changes = map[string][]string{"added": {}, "removed": {}}
+			case previousVersion == 0:
+				title = "画像生成"
+				summary = strings.Join(firstN(changes["added"], 2), "；")
+				if summary == "" {
+					summary = "首次生成画像，暂无可展示的正文内容。"
+				}
+			case len(changes["added"]) > 0 || len(changes["removed"]) > 0:
+				title = "画像内容更新"
+				parts := make([]string, 0, 4)
+				for _, line := range firstN(changes["added"], 2) {
+					parts = append(parts, "新增："+line)
+				}
+				for _, line := range firstN(changes["removed"], 2) {
+					parts = append(parts, "移除："+line)
+				}
+				summary = strings.Join(parts, "；")
+			case evidenceAdded > 0 || evidenceRemoved > 0:
+				title = "画像证据更新"
+				summary = fmt.Sprintf("正文未变化；证据新增 %d 条、移除 %d 条。", evidenceAdded, evidenceRemoved)
+			default:
+				title = "画像快照刷新"
+				summary = "与前一版本相比，正文和段落证据未变化。"
 			}
-		case len(changes["added"]) > 0 || len(changes["removed"]) > 0:
-			title = "画像内容更新"
-			parts := make([]string, 0, 4)
-			for _, line := range firstN(changes["added"], 2) {
-				parts = append(parts, "新增："+line)
+			if name := personNames[personID]; name != "" {
+				title = name + " · " + title
 			}
-			for _, line := range firstN(changes["removed"], 2) {
-				parts = append(parts, "移除："+line)
+			profileText := ""
+			if snapshot != nil {
+				profileText = anyTrimmed(snapshot["profile_text"])
 			}
-			summary = strings.Join(parts, "；")
-		case evidenceAdded > 0 || evidenceRemoved > 0:
-			title = "画像证据更新"
-			summary = fmt.Sprintf("正文未变化；证据新增 %d 条、移除 %d 条。", evidenceAdded, evidenceRemoved)
-		default:
-			title = "画像快照刷新"
-			summary = "与前一版本相比，正文和段落证据未变化。"
+			events = append(events, memoryTimelineEvent("profile_updated", "profile", updatedAt, chatID,
+				personID, title, summary,
+				map[string]any{"tab": "profiles", "params": map[string]any{"person_id": personID}},
+				item.matchedCount, anyTrimmed(row["source_note"]), "profile.evidence_paragraph",
+				map[string]any{
+					"person_id": personID, "profile_version": anyInt(row["profile_version"]),
+					"previous_version": previousVersion, "profile_changes": changes,
+					"profile_text": profileText, "evidence_added": evidenceAdded, "evidence_removed": evidenceRemoved,
+					"time_note": "记录时间为该版本最后刷新时间，可能包含缓存续期；正文差异按画像版本比较。",
+				}))
 		}
-		if name := personNames[personID]; name != "" {
-			title = name + " · " + title
-		}
-		profileText := ""
-		if snapshot != nil {
-			profileText = anyTrimmed(snapshot["profile_text"])
-		}
-		events = append(events, memoryTimelineEvent("profile_updated", "profile", updatedAt, chatID,
-			personID, title, summary,
-			map[string]any{"tab": "profiles", "params": map[string]any{"person_id": personID}},
-			len(matchedParagraphs), anyTrimmed(row["source_note"]), "profile.evidence_paragraph",
-			map[string]any{
-				"person_id": personID, "profile_version": anyInt(row["profile_version"]),
-				"previous_version": previousVersion, "profile_changes": changes,
-				"profile_text": profileText, "evidence_added": evidenceAdded, "evidence_removed": evidenceRemoved,
-				"time_note": "记录时间为该版本最后刷新时间，可能包含缓存续期；正文差异按画像版本比较。",
-			}))
 	}
 
-	overrideLimit := memoryTimelineQueryLimit(limit, 1, 100)
-	overrideRows := queryMemoryRowsOptional(`SELECT person_id, updated_at, updated_by, source
-		FROM person_profile_overrides
-		ORDER BY updated_at DESC
-		LIMIT ?`, overrideLimit)
-	for _, row := range overrideRows {
-		source := strings.TrimSpace(anyTrimmed(row["source"]))
-		personID := strings.TrimSpace(anyTrimmed(row["person_id"]))
-		updatedAt, ok := anyFloat(row["updated_at"])
-		if !ok || !memoryTimelineEventInRange(updatedAt, start, end) {
-			continue
+	if wantProfileOverride {
+		overrideLimit := memoryTimelineQueryLimit(limit, 1, 100)
+		overrideRows := queryMemoryRowsOptional(`SELECT person_id, updated_at, updated_by, source
+			FROM person_profile_overrides
+			ORDER BY updated_at DESC
+			LIMIT ?`, overrideLimit)
+		for _, row := range overrideRows {
+			source := strings.TrimSpace(anyTrimmed(row["source"]))
+			personID := strings.TrimSpace(anyTrimmed(row["person_id"]))
+			updatedAt, ok := anyFloat(row["updated_at"])
+			if !ok || !memoryTimelineEventInRange(updatedAt, start, end) {
+				continue
+			}
+			if !memorySourceMatchesChat(source, chatID) && !strings.Contains(source, chatID) {
+				continue
+			}
+			events = append(events, memoryTimelineEvent("profile_override_set", "profile", updatedAt, chatID,
+				personID, "画像覆写设置", "人物画像手动覆写与该聊天流来源相关",
+				map[string]any{"tab": "profiles", "params": map[string]any{"person_id": personID}},
+				1, source, "profile.override.source", map[string]any{"person_id": personID}))
 		}
-		if !memorySourceMatchesChat(source, chatID) && !strings.Contains(source, chatID) {
-			continue
-		}
-		events = append(events, memoryTimelineEvent("profile_override_set", "profile", updatedAt, chatID,
-			personID, "画像覆写设置", "人物画像手动覆写与该聊天流来源相关",
-			map[string]any{"tab": "profiles", "params": map[string]any{"person_id": personID}},
-			1, source, "profile.override.source", map[string]any{"person_id": personID}))
 	}
 	return memoryFilterTimelineEvents(events, accepted)
 }

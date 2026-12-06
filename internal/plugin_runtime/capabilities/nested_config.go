@@ -4,9 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"MaiGo/internal/config"
 )
+
+type runtimeSliceCache struct {
+	snapshot *config.RuntimeConfig
+	data     map[string]any
+}
+
+var cachedRuntimeSlice atomic.Pointer[runtimeSliceCache]
 
 // nestedConfigValue 从 map 或 JSON 可序列化对象按点分路径读取配置值
 func nestedConfigValue(source any, key string, defaultValue any) any {
@@ -19,23 +27,26 @@ func nestedConfigValue(source any, key string, defaultValue any) any {
 		return defaultValue
 	}
 	current := any(root)
-	for _, part := range strings.Split(key, ".") {
+	for {
+		part, rest, hasDot := strings.Cut(key, ".")
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return defaultValue
 		}
-		switch node := current.(type) {
-		case map[string]any:
-			next, ok := node[part]
-			if !ok {
-				return defaultValue
-			}
-			current = next
-		default:
+		node, ok := current.(map[string]any)
+		if !ok {
 			return defaultValue
 		}
+		next, ok := node[part]
+		if !ok {
+			return defaultValue
+		}
+		current = next
+		if !hasDot {
+			return current
+		}
+		key = rest
 	}
-	return current
 }
 
 // ValueAsStringKeyedMap 把任意结构转成字符串键的 map
@@ -73,6 +84,9 @@ func configRuntimeSlice() map[string]any {
 	if snapshot == nil {
 		return map[string]any{}
 	}
+	if cached := cachedRuntimeSlice.Load(); cached != nil && cached.snapshot == snapshot {
+		return cached.data
+	}
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return map[string]any{}
@@ -81,19 +95,18 @@ func configRuntimeSlice() map[string]any {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return map[string]any{}
 	}
+	cachedRuntimeSlice.Store(&runtimeSliceCache{
+		snapshot: snapshot,
+		data:     out,
+	})
 	return out
 }
 
-func configLookupRoot(instance BotConfigSource) map[string]any {
-	root := map[string]any{
-		"runtime": configRuntimeSlice(),
+func botConfigSlice(instance BotConfigSource) map[string]any {
+	if instance == nil {
+		return nil
 	}
-	if instance != nil {
-		if slice := instance.BotConfigSlice(); slice != nil {
-			root["bot"] = slice
-		}
-	}
-	return root
+	return instance.BotConfigSlice()
 }
 
 // LookupConfigValue 按点分路径读取配置值（导出给父包使用）
@@ -106,17 +119,18 @@ func lookupConfigValue(instance BotConfigSource, key string, defaultValue any) (
 	if key == "" {
 		return nil, fmt.Errorf("缺少必要参数 key")
 	}
-	root := configLookupRoot(instance)
 	if strings.HasPrefix(key, "bot.") {
-		return nestedConfigValue(root["bot"], strings.TrimPrefix(key, "bot."), defaultValue), nil
+		return nestedConfigValue(botConfigSlice(instance), strings.TrimPrefix(key, "bot."), defaultValue), nil
 	}
 	if strings.HasPrefix(key, "runtime.") {
-		return nestedConfigValue(root["runtime"], strings.TrimPrefix(key, "runtime."), defaultValue), nil
+		return nestedConfigValue(configRuntimeSlice(), strings.TrimPrefix(key, "runtime."), defaultValue), nil
 	}
-	if v := nestedConfigValue(root["runtime"], key, nil); v != nil {
+	runtime := configRuntimeSlice()
+	if v := nestedConfigValue(runtime, key, nil); v != nil {
 		return v, nil
 	}
-	if bot := root["bot"]; bot != nil {
+	bot := botConfigSlice(instance)
+	if bot != nil {
 		if v := nestedConfigValue(bot, key, nil); v != nil {
 			return v, nil
 		}
@@ -124,5 +138,11 @@ func lookupConfigValue(instance BotConfigSource, key string, defaultValue any) (
 	if defaultValue != nil {
 		return defaultValue, nil
 	}
-	return nestedConfigValue(root, key, defaultValue), nil
+	if key == "runtime" {
+		return runtime, nil
+	}
+	if key == "bot" && bot != nil {
+		return bot, nil
+	}
+	return defaultValue, nil
 }

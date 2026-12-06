@@ -2,7 +2,6 @@ package webuiapi
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bytedance/sonic"
 	"github.com/pelletier/go-toml/v2"
 
 	maibotcfg "MaiGo/internal/config/maibot"
@@ -115,6 +115,8 @@ func (d Deps) handleJargonGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	groups := botservices.ListSharingGroups(r.Context())
 	data := make([]map[string]any, 0, len(groups))
+	isGlobalFlags := make([]bool, 0, len(groups))
+	sessionToGroups := make(map[string][]int)
 	index := 0
 	for _, group := range groups {
 		if !group.Enabled || !group.Capabilities["jargon"] {
@@ -136,6 +138,11 @@ func (d Deps) handleJargonGroups(w http.ResponseWriter, r *http.Request) {
 				members = append(members, jargonChatToWebUI(chat))
 			}
 		}
+		if !isGlobal {
+			for _, id := range resolved {
+				sessionToGroups[id] = append(sessionToGroups[id], index)
+			}
+		}
 		data = append(data, map[string]any{
 			"id":           group.ID,
 			"color":        group.Color,
@@ -143,42 +150,58 @@ func (d Deps) handleJargonGroups(w http.ResponseWriter, r *http.Request) {
 			"name":         group.Name,
 			"session_ids":  resolved,
 			"members":      members,
-			"jargon_count": jargonGroupCount(r.Context(), d, resolved, isGlobal),
+			"jargon_count": 0,
 			"is_global":    isGlobal,
 		})
+		isGlobalFlags = append(isGlobalFlags, isGlobal)
 		index++
+	}
+	if len(data) > 0 {
+		counts := jargonGroupCounts(r.Context(), d, isGlobalFlags, sessionToGroups)
+		for i, count := range counts {
+			data[i]["jargon_count"] = count
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": data})
 }
 
-// jargonGroupCount 统计组范围内命中的黑话条数，全局组统计全部记录
-func jargonGroupCount(ctx context.Context, d Deps, sessionIDs []string, isGlobal bool) int {
-	if d.Memory == nil || d.Memory.GetDB() == nil {
-		return 0
+// jargonGroupCounts 单次扫描 jargons.session_id_dict 统计各共享组命中的黑话条数，全局组统计全部记录
+func jargonGroupCounts(ctx context.Context, d Deps, isGlobalFlags []bool, sessionToGroups map[string][]int) []int {
+	counts := make([]int, len(isGlobalFlags))
+	if len(isGlobalFlags) == 0 || d.Memory == nil || d.Memory.GetDB() == nil {
+		return counts
 	}
 	var dicts []string
 	if err := d.Memory.GetDB().WithContext(ctx).Model(&learners.Jargon{}).Pluck("session_id_dict", &dicts).Error; err != nil {
-		return 0
+		return counts
 	}
-	if isGlobal {
-		return len(dicts)
+	for i, isGlobal := range isGlobalFlags {
+		if isGlobal {
+			counts[i] = len(dicts)
+		}
 	}
-	scope := make(map[string]struct{}, len(sessionIDs))
-	for _, id := range sessionIDs {
-		scope[id] = struct{}{}
+	if len(sessionToGroups) == 0 {
+		return counts
 	}
-	count := 0
-	for _, dict := range dicts {
-		var mapping map[string]any
-		if err := json.Unmarshal([]byte(dict), &mapping); err != nil {
+	hitEpoch := make([]int, len(isGlobalFlags))
+	var mapping map[string]any
+	for idx, dict := range dicts {
+		if dict == "" {
 			continue
 		}
+		clear(mapping)
+		if err := sonic.UnmarshalString(dict, &mapping); err != nil {
+			continue
+		}
+		epoch := idx + 1
 		for id := range mapping {
-			if _, ok := scope[id]; ok {
-				count++
-				break
+			for _, groupIdx := range sessionToGroups[id] {
+				if hitEpoch[groupIdx] != epoch {
+					hitEpoch[groupIdx] = epoch
+					counts[groupIdx]++
+				}
 			}
 		}
 	}
-	return count
+	return counts
 }

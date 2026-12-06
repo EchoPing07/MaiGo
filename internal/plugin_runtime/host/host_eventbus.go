@@ -30,12 +30,32 @@ func (h *Host) installEventBusBridge() {
 	}
 }
 
+func (h *Host) isEventBusBridged(eventType string) bool {
+	if h == nil || h.eventBus == nil {
+		return false
+	}
+	eventType = strings.TrimSpace(eventType)
+	if eventType == "" {
+		return false
+	}
+	h.eventMu.RLock()
+	_, ok := h.eventBusBridged[eventType]
+	h.eventMu.RUnlock()
+	return ok
+}
+
 func (h *Host) ensureEventBusBridge(eventType string) {
 	if h == nil || h.eventBus == nil {
 		return
 	}
 	eventType = strings.TrimSpace(eventType)
 	if eventType == "" {
+		return
+	}
+	h.eventMu.RLock()
+	_, bridged := h.eventBusBridged[eventType]
+	h.eventMu.RUnlock()
+	if bridged {
 		return
 	}
 	h.eventMu.Lock()
@@ -61,6 +81,9 @@ func (h *Host) handleBusEvent(ctx context.Context, eventType string, busMessage 
 	if raw, ok := values[pluginEventExtraArgsKey]; ok {
 		extra, _ = raw.(map[string]any)
 		delete(values, pluginEventExtraArgsKey)
+	}
+	if !h.hasEventHandlers(eventType) {
+		return true, eventbus.Message(values), nil
 	}
 	var eventMessage map[string]any
 	if len(values) > 0 {

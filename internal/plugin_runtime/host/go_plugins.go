@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,13 +21,36 @@ import (
 	chinesetypo "MaiGo/plugins/built_in/chinese_typo"
 )
 
-const goPluginOperationTimeout = 30 * time.Second
+const (
+	goPluginOperationTimeout  = 30 * time.Second
+	goPluginSourceIndexTTL    = 5 * time.Second
+	goPluginStartConcurrency  = 4
+)
+
+type goPluginSourceEntry struct {
+	dir    string
+	mode   artifact.Mode
+	hidden bool
+}
+
+type goPluginDirStamp struct {
+	path    string
+	exists  bool
+	modTime time.Time
+}
+
+type goPluginSourceIndex struct {
+	dirs    []goPluginDirStamp
+	builtAt time.Time
+	entries map[string]goPluginSourceEntry
+}
 
 type goPluginRuntime struct {
-	mu         sync.RWMutex
-	active     map[string]*goPlugin
-	operations sync.Map
-	validate   func(string, map[string]string, bool) error
+	mu          sync.RWMutex
+	active      map[string]*goPlugin
+	operations  sync.Map
+	validate    func(string, map[string]string, bool) error
+	sourceIndex *goPluginSourceIndex
 }
 
 type goPlugin struct {
@@ -133,16 +157,108 @@ func (h *Host) InstalledPluginDirs() []string {
 	return append([]string{instance}, dirs...)
 }
 
+func (h *Host) invalidateGoPluginSourceIndex() {
+	h.goPlugins.mu.Lock()
+	h.goPlugins.sourceIndex = nil
+	h.goPlugins.mu.Unlock()
+}
+
+func dirStampsEqual(a, b []goPluginDirStamp) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].path != b[i].path || a[i].exists != b[i].exists || !a[i].modTime.Equal(b[i].modTime) {
+			return false
+		}
+	}
+	return true
+}
+
+func scanInstalledPluginSources(dirs []string) map[string]goPluginSourceEntry {
+	entries := make(map[string]goPluginSourceEntry)
+	for _, dir := range dirs {
+		dirEntries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range dirEntries {
+			if !entry.IsDir() {
+				continue
+			}
+			candidate := filepath.Join(dir, entry.Name())
+			raw, err := os.ReadFile(filepath.Join(candidate, "_manifest.json"))
+			if err != nil {
+				continue
+			}
+			var manifest struct {
+				ID       string `json:"id"`
+				PluginID string `json:"plugin_id"`
+			}
+			if json.Unmarshal(raw, &manifest) != nil {
+				continue
+			}
+			id := strings.TrimSpace(firstNonEmpty(manifest.ID, manifest.PluginID))
+			if id == "" || id == chinesetypo.PluginID || IsNativeAdapter(id) {
+				continue
+			}
+			mode := artifact.PackageMode(candidate)
+			hidden := strings.HasPrefix(entry.Name(), ".")
+			if existing, ok := entries[id]; ok {
+				if existing.mode == artifact.ModeNative {
+					continue
+				}
+				if mode != artifact.ModeNative {
+					continue
+				}
+			}
+			entries[id] = goPluginSourceEntry{dir: candidate, mode: mode, hidden: hidden}
+		}
+	}
+	return entries
+}
+
+func (h *Host) goPluginSourceIndexSnapshot() map[string]goPluginSourceEntry {
+	dirs := h.InstalledPluginDirs()
+	stamps := make([]goPluginDirStamp, len(dirs))
+	for i, dir := range dirs {
+		stamps[i].path = dir
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			stamps[i].exists = true
+			stamps[i].modTime = info.ModTime()
+		}
+	}
+
+	h.goPlugins.mu.RLock()
+	cached := h.goPlugins.sourceIndex
+	if cached != nil && time.Since(cached.builtAt) < goPluginSourceIndexTTL && dirStampsEqual(cached.dirs, stamps) {
+		entries := cached.entries
+		h.goPlugins.mu.RUnlock()
+		return entries
+	}
+	h.goPlugins.mu.RUnlock()
+
+	entries := scanInstalledPluginSources(dirs)
+	h.goPlugins.mu.Lock()
+	h.goPlugins.sourceIndex = &goPluginSourceIndex{
+		dirs:    stamps,
+		builtAt: time.Now(),
+		entries: entries,
+	}
+	h.goPlugins.mu.Unlock()
+	return entries
+}
+
 func (h *Host) goPluginSource(id string) string {
 	if id == chinesetypo.PluginID || IsNativeAdapter(id) {
 		return ""
 	}
-	for _, dir := range h.InstalledPluginDirs() {
-		if candidate := pluginDirByManifestID(dir, id); candidate != "" && artifact.PackageMode(candidate) == artifact.ModeNative {
-			return candidate
-		}
+	entries := h.goPluginSourceIndexSnapshot()
+	entry, ok := entries[id]
+	if !ok || entry.mode != artifact.ModeNative {
+		return ""
 	}
-	return ""
+	return entry.dir
 }
 
 // ManagesGoPlugin reports whether a plugin is installed or active in the Go runtime.
@@ -151,25 +267,12 @@ func (h *Host) ManagesGoPlugin(id string) bool {
 }
 
 func (h *Host) goPluginIDs() []string {
-	ids := make(map[string]struct{})
-	for _, dir := range h.InstalledPluginDirs() {
-		entries, _ := os.ReadDir(dir)
-		for _, entry := range entries {
-			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-				continue
-			}
-			path := filepath.Join(dir, entry.Name())
-			if artifact.PackageMode(path) != artifact.ModeNative {
-				continue
-			}
-			if id, ok := readManifestPluginID(path); ok && id != chinesetypo.PluginID && !IsNativeAdapter(id) {
-				ids[id] = struct{}{}
-			}
+	entries := h.goPluginSourceIndexSnapshot()
+	out := make([]string, 0, len(entries))
+	for id, entry := range entries {
+		if entry.mode == artifact.ModeNative && !entry.hidden {
+			out = append(out, id)
 		}
-	}
-	out := make([]string, 0, len(ids))
-	for id := range ids {
-		out = append(out, id)
 	}
 	sort.Strings(out)
 	return out
@@ -180,24 +283,58 @@ func (h *Host) StartGoPlugins(ctx context.Context) {
 	if _, err := h.ensureUsageTracking(); err != nil {
 		zap.L().Warn("启动插件使用时长记录失败", zap.Error(err))
 	}
+	h.invalidateGoPluginSourceIndex()
 	remaining := h.goPluginIDs()
+	type startOutcome struct {
+		status string
+		err    error
+	}
 	for len(remaining) > 0 {
-		retry := []string{}
-		for _, id := range remaining {
-			if err := ctx.Err(); err != nil {
-				return
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		outcomes := make([]startOutcome, len(remaining))
+		if len(remaining) == 1 {
+			outcomes[0].status, outcomes[0].err = h.applyGoPlugin(ctx, remaining[0], false)
+		} else {
+			workers := min(len(remaining), goPluginStartConcurrency)
+			sem := make(chan struct{}, workers)
+			var wg sync.WaitGroup
+			for i, id := range remaining {
+				if err := ctx.Err(); err != nil {
+					break
+				}
+				sem <- struct{}{}
+				wg.Add(1)
+				go func(idx int, pluginID string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if ctx.Err() != nil {
+						return
+					}
+					status, err := h.applyGoPlugin(ctx, pluginID, false)
+					outcomes[idx] = startOutcome{status: status, err: err}
+				}(i, id)
 			}
-			status, err := h.applyGoPlugin(ctx, id, false)
-			if errors.Is(err, errGoPluginDependency) {
+			wg.Wait()
+		}
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		retry := make([]string, 0)
+		retryOutcomes := make([]startOutcome, 0)
+		for i, id := range remaining {
+			res := outcomes[i]
+			if errors.Is(res.err, errGoPluginDependency) {
 				retry = append(retry, id)
+				retryOutcomes = append(retryOutcomes, res)
 				continue
 			}
-			h.rememberGoPluginStatus(id, status, err)
+			h.rememberGoPluginStatus(id, res.status, res.err)
 		}
 		if len(retry) == len(remaining) {
-			for _, id := range retry {
-				status, err := h.applyGoPlugin(ctx, id, false)
-				h.rememberGoPluginStatus(id, status, err)
+			for i, id := range retry {
+				h.rememberGoPluginStatus(id, retryOutcomes[i].status, retryOutcomes[i].err)
 			}
 			return
 		}
@@ -362,6 +499,7 @@ func (h *Host) describeGoPlugin(p *goPlugin) error {
 //
 // python_bridge 插件由 Bridge 运行时校验，未连接时明确拒绝，避免误当 Go 产物编译。
 func (h *Host) PrepareGoPlugin(ctx context.Context, source string) error {
+	h.invalidateGoPluginSourceIndex()
 	switch artifact.PackageMode(source) {
 	case artifact.ModeNative:
 	case artifact.ModePythonBridge:
@@ -400,6 +538,9 @@ func (h *Host) applyGoPlugin(ctx context.Context, id string, reload bool) (strin
 	defer lock.(*sync.Mutex).Unlock()
 	ctx, cancel := context.WithTimeout(ctx, goPluginOperationTimeout)
 	defer cancel()
+	if reload {
+		h.invalidateGoPluginSourceIndex()
+	}
 	source := h.goPluginSource(id)
 	old := h.goPluginInstance(id)
 	if source == "" {
@@ -558,6 +699,7 @@ func (h *Host) unloadGoPlugin(ctx context.Context, id string) error {
 	defer lock.(*sync.Mutex).Unlock()
 	ctx, cancel := context.WithTimeout(ctx, goPluginOperationTimeout)
 	defer cancel()
+	h.invalidateGoPluginSourceIndex()
 	if err := h.stopGoPlugin(ctx, id, h.goPluginInstance(id)); err != nil {
 		return err
 	}

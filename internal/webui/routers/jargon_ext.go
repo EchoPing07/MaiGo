@@ -197,6 +197,14 @@ func (d Deps) handleJargonVersions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
+func parseCanonicalInt64(raw string) (int64, bool) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, strconv.FormatInt(n, 10) == raw
+}
+
 func (d Deps) handleJargonEvidence(w http.ResponseWriter, r *http.Request) {
 	if !d.requireAuth(w, r) {
 		return
@@ -273,13 +281,54 @@ func (d Deps) handleJargonEvidence(w http.ResponseWriter, r *http.Request) {
 	if len(keys) > 400 {
 		keys = keys[:400]
 	}
+	byPlatform := make(map[string][]string)
 	for _, key := range keys {
 		platform, messageID, _ := strings.Cut(key, "\x00")
-		var matches []memory.MessageLog
-		if err := db.Where("platform = ? AND (CAST(message_id AS TEXT) = ? OR external_message_id = ?)", platform, messageID, messageID).Find(&matches).Error; err != nil {
-			continue
+		byPlatform[platform] = append(byPlatform[platform], messageID)
+	}
+	const chunkSize = 500
+	for platform, msgIDs := range byPlatform {
+		for start := 0; start < len(msgIDs); start += chunkSize {
+			end := start + chunkSize
+			if end > len(msgIDs) {
+				end = len(msgIDs)
+			}
+			chunk := msgIDs[start:end]
+			numericIDs := make([]int64, 0, len(chunk))
+			chunkWanted := make(map[string]struct{}, len(chunk))
+			for _, id := range chunk {
+				chunkWanted[id] = struct{}{}
+				if parsed, ok := parseCanonicalInt64(id); ok {
+					numericIDs = append(numericIDs, parsed)
+				}
+			}
+			query := db.Model(&memory.MessageLog{}).
+				Select("id, message_id, external_message_id, session_id, processed_plain_text, user_cardname, user_nickname, timestamp").
+				Where("platform = ?", platform)
+			if len(numericIDs) > 0 {
+				query = query.Where("message_id IN ? OR external_message_id IN ?", numericIDs, chunk)
+			} else {
+				query = query.Where("external_message_id IN ?", chunk)
+			}
+			var matches []memory.MessageLog
+			if err := query.Find(&matches).Error; err != nil {
+				continue
+			}
+			for _, row := range matches {
+				numKey := strconv.FormatInt(row.MessageID, 10)
+				if _, ok := chunkWanted[numKey]; ok {
+					k := platform + "\x00" + numKey
+					messageRows[k] = append(messageRows[k], row)
+				}
+				extKey := row.ExternalMessageID
+				if extKey != numKey {
+					if _, ok := chunkWanted[extKey]; ok {
+						k := platform + "\x00" + extKey
+						messageRows[k] = append(messageRows[k], row)
+					}
+				}
+			}
 		}
-		messageRows[key] = matches
 	}
 	output := make([]map[string]any, 0, len(records))
 	for _, link := range links {
@@ -294,7 +343,7 @@ func (d Deps) handleJargonEvidence(w http.ResponseWriter, r *http.Request) {
 			for _, ref := range group {
 				matches := messageRows[ref.Platform+"\x00"+ref.MessageID]
 				if record.SessionID != nil {
-					filtered := matches[:0]
+					filtered := make([]memory.MessageLog, 0, len(matches))
 					for _, message := range matches {
 						if message.SessionID == *record.SessionID {
 							filtered = append(filtered, message)

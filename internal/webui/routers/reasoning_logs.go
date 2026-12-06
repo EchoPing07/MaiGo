@@ -66,6 +66,8 @@ type reasoningPromptFile struct {
 	TotalTokens         *int64                        "json:\"total_tokens\""
 	Size                int64                         "json:\"size\""
 	ModifiedAt          float64                       "json:\"modified_at\""
+	hydratedOutput      string
+	hasHydratedOutput   bool
 }
 
 func (d Deps) reasoningPromptLogRoot() (string, bool) {
@@ -282,12 +284,12 @@ func collectReasoningRecordsForSession(root, stage, session string, infoMap map[
 		if suffix != ".txt" && suffix != ".html" && suffix != ".json" {
 			continue
 		}
-		filePath := filepath.Join(sessionDir, entry.Name())
-		if stage == "jargon_learning_update" && suffix == ".json" && isLegacyJargonLearningUpdateFile(filePath) {
-			continue
-		}
 		info, err := entry.Info()
 		if err != nil {
+			continue
+		}
+		filePath := filepath.Join(sessionDir, entry.Name())
+		if stage == "jargon_learning_update" && suffix == ".json" && isLegacyJargonLearningUpdateFileWithInfo(filePath, info) {
 			continue
 		}
 		stem := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
@@ -352,29 +354,39 @@ func collectReasoningRecords(root, stage, session string, infoMap map[string]*re
 	return items
 }
 
-func resolveReasoningPromptLogPath(root, relative, suffix string) (string, bool) {
+func resolveReasoningPromptLogPathInfo(root, relative, suffix string) (string, os.FileInfo, bool) {
 	clean := filepath.FromSlash(relative)
 	if filepath.IsAbs(clean) || strings.Contains(relative, "..") {
-		return "", false
+		return "", nil, false
 	}
 	full := filepath.Join(root, clean)
 	rel, err := filepath.Rel(root, full)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", false
+		return "", nil, false
 	}
 	if strings.ToLower(filepath.Ext(full)) != suffix {
-		return "", false
+		return "", nil, false
 	}
 	info, err := os.Stat(full)
 	if err != nil || !info.Mode().IsRegular() {
-		return "", false
+		return "", nil, false
 	}
-	return full, true
+	return full, info, true
+}
+
+func resolveReasoningPromptLogPath(root, relative, suffix string) (string, bool) {
+	full, _, ok := resolveReasoningPromptLogPathInfo(root, relative, suffix)
+	return full, ok
+}
+
+func resolveReasoningRecordPathInfo(root string, relative *string, suffix string) (string, os.FileInfo, bool) {
+	if relative == nil || *relative == "" {
+		return "", nil, false
+	}
+	return resolveReasoningPromptLogPathInfo(root, *relative, suffix)
 }
 
 func resolveReasoningRecordPath(root string, relative *string, suffix string) (string, bool) {
-	if relative == nil || *relative == "" {
-		return "", false
-	}
-	return resolveReasoningPromptLogPath(root, *relative, suffix)
+	full, _, ok := resolveReasoningRecordPathInfo(root, relative, suffix)
+	return full, ok
 }

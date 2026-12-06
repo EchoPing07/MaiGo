@@ -13,6 +13,27 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
+	"sync"
+)
+
+const maxNativeCacheEntries = 64
+
+type nativeCacheKey struct {
+	srcPath     string
+	cacheDir    string
+	size        int64
+	modTimeUnix int64
+}
+
+type nativeCacheValue struct {
+	digest     string
+	executable string
+}
+
+var (
+	nativeCacheMu       sync.RWMutex
+	nativePreparedCache = make(map[nativeCacheKey]nativeCacheValue)
 )
 
 type Manifest struct {
@@ -138,6 +159,50 @@ func Prepare(ctx context.Context, dir, cache string) (Prepared, error) {
 	return prepareNative(ctx, root, dir, cache, manifest)
 }
 
+func lookupNativePreparedCache(key nativeCacheKey) (nativeCacheValue, bool) {
+	nativeCacheMu.RLock()
+	entry, ok := nativePreparedCache[key]
+	nativeCacheMu.RUnlock()
+	if !ok {
+		return nativeCacheValue{}, false
+	}
+	info, err := os.Lstat(entry.executable)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != key.size {
+		nativeCacheMu.Lock()
+		delete(nativePreparedCache, key)
+		nativeCacheMu.Unlock()
+		return nativeCacheValue{}, false
+	}
+	return entry, true
+}
+
+func storeNativePreparedCache(key nativeCacheKey, value nativeCacheValue) {
+	nativeCacheMu.Lock()
+	if len(nativePreparedCache) >= maxNativeCacheEntries {
+		clear(nativePreparedCache)
+	}
+	nativePreparedCache[key] = value
+	nativeCacheMu.Unlock()
+}
+
+func hasCandidateCachedExecutable(cache string, size int64) bool {
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		return false
+	}
+	suffix := "-" + executableName()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() && info.Size() == size {
+			return true
+		}
+	}
+	return false
+}
+
 func prepareNative(ctx context.Context, root *os.Root, dir, cache string, manifest Manifest) (Prepared, error) {
 	relative := NativeEntrypoint("")
 	input, err := root.Open(relative)
@@ -152,8 +217,36 @@ func prepareNative(ctx context.Context, root *os.Root, dir, cache string, manife
 	if !stat.Mode().IsRegular() || stat.Size() > 300<<20 {
 		return Prepared{}, errors.New("Go 插件产物必须是小于 300 MiB 的普通文件")
 	}
+	if err := ctx.Err(); err != nil {
+		return Prepared{}, err
+	}
+	cacheKey := nativeCacheKey{
+		srcPath:     filepath.Join(dir, relative),
+		cacheDir:    cache,
+		size:        stat.Size(),
+		modTimeUnix: stat.ModTime().UnixNano(),
+	}
+	if cached, ok := lookupNativePreparedCache(cacheKey); ok {
+		return Prepared{Manifest: manifest, Source: dir, Executable: cached.executable, Digest: cached.digest, Mode: ModeNative}, nil
+	}
 	if err := os.MkdirAll(cache, 0o750); err != nil {
 		return Prepared{}, err
+	}
+	if hasCandidateCachedExecutable(cache, stat.Size()) {
+		hash := sha256.New()
+		_, err := io.Copy(hash, input)
+		if err := errors.Join(err, ctx.Err()); err != nil {
+			return Prepared{}, err
+		}
+		digest := hex.EncodeToString(hash.Sum(nil))
+		executable := filepath.Join(cache, digest+"-"+executableName())
+		if matchesCacheDigest(executable, digest, stat.Size()) && validateBinary(executable) == nil {
+			storeNativePreparedCache(cacheKey, nativeCacheValue{digest: digest, executable: executable})
+			return Prepared{Manifest: manifest, Source: dir, Executable: executable, Digest: digest, Mode: ModeNative}, nil
+		}
+		if _, err := input.Seek(0, io.SeekStart); err != nil {
+			return Prepared{}, err
+		}
 	}
 	stage, err := os.CreateTemp(cache, ".plugin-")
 	if err != nil {
@@ -174,6 +267,7 @@ func prepareNative(ctx context.Context, root *os.Root, dir, cache string, manife
 	digest := hex.EncodeToString(hash.Sum(nil))
 	executable := filepath.Join(cache, digest+"-"+executableName())
 	if matchesCacheDigest(executable, digest, stat.Size()) {
+		storeNativePreparedCache(cacheKey, nativeCacheValue{digest: digest, executable: executable})
 		return Prepared{Manifest: manifest, Source: dir, Executable: executable, Digest: digest, Mode: ModeNative}, nil
 	}
 	if err := os.Rename(stage.Name(), executable); err != nil {
@@ -181,6 +275,7 @@ func prepareNative(ctx context.Context, root *os.Root, dir, cache string, manife
 			return Prepared{}, err
 		}
 	}
+	storeNativePreparedCache(cacheKey, nativeCacheValue{digest: digest, executable: executable})
 	return Prepared{Manifest: manifest, Source: dir, Executable: executable, Digest: digest, Mode: ModeNative}, nil
 }
 

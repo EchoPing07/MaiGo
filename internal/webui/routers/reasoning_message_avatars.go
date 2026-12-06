@@ -1,7 +1,6 @@
 package webuiapi
 
 import (
-	"encoding/json"
 	"html"
 	"net/url"
 	"path/filepath"
@@ -9,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bytedance/sonic"
 	"gorm.io/gorm"
 
 	memory "MaiGo/internal/common/database"
@@ -167,26 +167,43 @@ func loadMessageAvatarMap(db *gorm.DB, messageIDs []string, sessionInfo *reasoni
 			}
 		}
 	}
-	query := db.Model(&memory.MessageLog{}).Where(
-		"CAST(message_id AS TEXT) IN ? OR external_message_id IN ?",
-		messageIDs, messageIDs,
-	)
-	if len(sessionIDs) > 0 {
-		query = query.Where("session_id IN ?", sessionIDs)
-	}
-	var rows []memory.MessageLog
-	if err := query.Find(&rows).Error; err != nil {
-		return avatars
-	}
-	for _, row := range rows {
-		avatar := messageAvatarFromDBRecord(row)
-		if avatar == nil {
+	const chunkSize = 500
+	for start := 0; start < len(messageIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(messageIDs) {
+			end = len(messageIDs)
+		}
+		chunk := messageIDs[start:end]
+		numericIDs := make([]int64, 0, len(chunk))
+		for _, id := range chunk {
+			if parsed, ok := parseCanonicalInt64(id); ok {
+				numericIDs = append(numericIDs, parsed)
+			}
+		}
+		query := db.Model(&memory.MessageLog{}).
+			Select("message_id, external_message_id, platform, user_id, external_user_id, user_cardname, user_nickname")
+		if len(numericIDs) > 0 {
+			query = query.Where("message_id IN ? OR external_message_id IN ?", numericIDs, chunk)
+		} else {
+			query = query.Where("external_message_id IN ?", chunk)
+		}
+		if len(sessionIDs) > 0 {
+			query = query.Where("session_id IN ?", sessionIDs)
+		}
+		var rows []memory.MessageLog
+		if err := query.Find(&rows).Error; err != nil {
 			continue
 		}
-		if _, exists := avatars[avatar.MessageID]; exists {
-			continue
+		for _, row := range rows {
+			avatar := messageAvatarFromDBRecord(row)
+			if avatar == nil {
+				continue
+			}
+			if _, exists := avatars[avatar.MessageID]; exists {
+				continue
+			}
+			avatars[avatar.MessageID] = *avatar
 		}
-		avatars[avatar.MessageID] = *avatar
 	}
 	return avatars
 }
@@ -204,9 +221,8 @@ func (d Deps) resolveContentSessionInfo(relativePath string) *reasoningSessionIn
 	return infos[sessionName]
 }
 
-func (d Deps) loadPromptMessageAvatarMap(relativePath, content string) map[string]reasoningPromptMessageAvatar {
-	payload := map[string]any{}
-	if err := json.Unmarshal([]byte(content), &payload); err != nil || payload == nil {
+func (d Deps) loadPromptMessageAvatarMapFromPayload(relativePath string, payload map[string]any) map[string]reasoningPromptMessageAvatar {
+	if payload == nil {
 		return map[string]reasoningPromptMessageAvatar{}
 	}
 	messageIDs := extractMessageIDsFromPromptPayload(payload)
@@ -218,4 +234,12 @@ func (d Deps) loadPromptMessageAvatarMap(relativePath, content string) map[strin
 		db = d.Memory.GetDB()
 	}
 	return loadMessageAvatarMap(db, messageIDs, d.resolveContentSessionInfo(relativePath))
+}
+
+func (d Deps) loadPromptMessageAvatarMap(relativePath, content string) map[string]reasoningPromptMessageAvatar {
+	payload := map[string]any{}
+	if err := sonic.UnmarshalString(content, &payload); err != nil || payload == nil {
+		return map[string]reasoningPromptMessageAvatar{}
+	}
+	return d.loadPromptMessageAvatarMapFromPayload(relativePath, payload)
 }

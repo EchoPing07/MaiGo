@@ -69,17 +69,28 @@ func (d Deps) handleMemoryAdminRecordsSearch(w http.ResponseWriter, r *http.Requ
 	}
 	if memoryTypeSelected(types, "entity") {
 		rowsByType["entity"] = runQuery(
-			`SELECT e.hash, e.name, e.appearance_count, e.vector_index, e.created_at, e.metadata, e.is_deleted,
-			        (SELECT COUNT(DISTINCT pe.paragraph_hash)
-			         FROM paragraph_entities pe
-			         JOIN paragraphs p ON p.hash = pe.paragraph_hash
-			         WHERE pe.entity_hash = e.hash AND COALESCE(p.is_deleted, 0) = 0) AS active_evidence_count
-			 FROM entities e
-			 WHERE (? = 1 OR COALESCE(e.is_deleted, 0) = 0)
-			   AND (? = '' OR LOWER(COALESCE(e.name, '')) LIKE ? ESCAPE '\'
-			        OR LOWER(COALESCE(e.hash, '')) LIKE ? ESCAPE '\')
-			 ORDER BY e.appearance_count DESC, e.created_at DESC
-			 LIMIT ?`,
+			`WITH matched_entities AS (
+			     SELECT hash, name, appearance_count, vector_index, created_at, metadata, is_deleted
+			     FROM entities
+			     WHERE (? = 1 OR COALESCE(is_deleted, 0) = 0)
+			       AND (? = '' OR LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\'
+			            OR LOWER(COALESCE(hash, '')) LIKE ? ESCAPE '\')
+			     ORDER BY appearance_count DESC, created_at DESC
+			     LIMIT ?
+			 ),
+			 entity_evidence AS (
+			     SELECT pe.entity_hash, COUNT(DISTINCT pe.paragraph_hash) AS active_evidence_count
+			     FROM paragraph_entities pe
+			     JOIN matched_entities me ON me.hash = pe.entity_hash
+			     JOIN paragraphs p ON p.hash = pe.paragraph_hash
+			     WHERE COALESCE(p.is_deleted, 0) = 0
+			     GROUP BY pe.entity_hash
+			 )
+			 SELECT me.hash, me.name, me.appearance_count, me.vector_index, me.created_at, me.metadata, me.is_deleted,
+			        COALESCE(ev.active_evidence_count, 0) AS active_evidence_count
+			 FROM matched_entities me
+			 LEFT JOIN entity_evidence ev ON ev.entity_hash = me.hash
+			 ORDER BY me.appearance_count DESC, me.created_at DESC`,
 			boolInt(includeInactive), keyword, pattern, pattern, limit,
 		)
 	}
@@ -141,26 +152,46 @@ func (d Deps) handleMemoryAdminRecordsSearch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	items := make([]map[string]any, 0, limit)
+	type candidateRecord struct {
+		recordType string
+		row        map[string]any
+		timestamp  float64
+	}
+	totalRows := 0
+	for _, recordType := range types {
+		totalRows += len(rowsByType[recordType])
+	}
+	candidates := make([]candidateRecord, 0, totalRows)
+	for _, recordType := range types {
+		for _, row := range rowsByType[recordType] {
+			candidates = append(candidates, candidateRecord{
+				recordType: recordType,
+				row:        row,
+				timestamp:  memoryRowSortTimestamp(recordType, row),
+			})
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].timestamp > candidates[j].timestamp
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	selectedRows := make([]map[string]any, len(candidates))
+	for i, candidate := range candidates {
+		selectedRows[i] = candidate.row
+	}
+	d.decorateMemoryRecordOrigins(r.Context(), selectedRows)
+
+	items := make([]map[string]any, 0, len(candidates))
 	counts := map[string]int{}
 	// 对齐 Python result_counts：每个选中的 type 都出键，没有命中时保留 0
 	for _, recordType := range types {
 		counts[recordType] = 0
 	}
-	for _, recordType := range types {
-		rows := rowsByType[recordType]
-		d.decorateMemoryRecordOrigins(r.Context(), rows)
-		for _, row := range rows {
-			items = append(items, memoryRecordPayload(recordType, row))
-		}
-	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return memoryRecordTimestamp(items[i]) > memoryRecordTimestamp(items[j])
-	})
-	if len(items) > limit {
-		items = items[:limit]
-	}
-	for _, item := range items {
+	for _, candidate := range candidates {
+		item := memoryRecordPayload(candidate.recordType, candidate.row)
+		items = append(items, item)
 		counts[fmt.Sprint(item["type"])]++
 	}
 	result := map[string]any{
@@ -226,13 +257,30 @@ func boolInt(value bool) int {
 	return 0
 }
 
-func memoryRecordTimestamp(item map[string]any) float64 {
-	for _, key := range []string{"updated_at", "last_confirmed_at", "created_at"} {
-		if value, ok := anyFloat(item[key]); ok {
+func memoryRowSortTimestamp(recordType string, row map[string]any) float64 {
+	switch recordType {
+	case "entity":
+		if value, ok := anyFloat(row["created_at"]); ok {
 			return value
 		}
+		return 0
+	case "relation":
+		if value, ok := anyFloat(row["last_reinforced"]); ok {
+			return value
+		}
+		if value, ok := anyFloat(row["created_at"]); ok {
+			return value
+		}
+		return 0
+	default:
+		if value, ok := anyFloat(row["updated_at"]); ok {
+			return value
+		}
+		if value, ok := anyFloat(row["created_at"]); ok {
+			return value
+		}
+		return 0
 	}
-	return 0
 }
 
 func trimMemoryText(value any, limit int) string {

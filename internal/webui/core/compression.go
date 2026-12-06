@@ -6,12 +6,15 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -20,6 +23,22 @@ const (
 	// gzipBufferCap 缓冲上限；超出即放弃压缩整体透传，避免无界内存占用
 	// （Python 侧单块消息本就整体驻留内存，这里再加一道硬上限）
 	gzipBufferCap = 8 << 20
+	// gzipPoolBufCap 池化压缩缓冲容量上限，超出后丢弃以避免常驻大块内存
+	gzipPoolBufCap = 512 << 10
+)
+
+var (
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return zw
+		},
+	}
+	gzipBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 4096))
+		},
+	}
 )
 
 // gzipCompressibleContentTypes 可压缩的文本类 Content-Type（取主类型，忽略参数）
@@ -121,11 +140,16 @@ func (w *textGZipWriter) finalize() {
 		w.flushBufferPassthrough()
 		return
 	}
-	var compressed strings.Builder
-	zw, _ := gzip.NewWriterLevel(&compressed, gzip.DefaultCompression)
+	buf := gzipBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(buf)
 	_, _ = zw.Write(w.buf)
 	_ = zw.Close()
-	body := []byte(compressed.String())
+	zw.Reset(io.Discard)
+	gzipWriterPool.Put(zw)
+
+	body := buf.Bytes()
 	h.Set("Content-Encoding", "gzip")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	vary := h.Get("Vary")
@@ -139,6 +163,10 @@ func (w *textGZipWriter) finalize() {
 	w.wroteHeader = true
 	_, _ = w.ResponseWriter.Write(body)
 	w.buf = nil
+	if buf.Cap() <= gzipPoolBufCap {
+		buf.Reset()
+		gzipBufPool.Put(buf)
+	}
 }
 
 // textGZipMiddleware 包装整个路由树；Accept-Encoding 不含 gzip 时零开销直通

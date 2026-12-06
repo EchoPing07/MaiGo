@@ -57,20 +57,44 @@ func (s *Service) ReadText(fileRef, sessionID string, admin bool, offset, limit 
 		return nil, err
 	}
 	_ = s.store.RecordParse(fileRef, encoding, nil)
-	runes := []rune(text)
-	total := len(runes)
-	start := offset
-	if start > total {
-		start = total
-	}
-	end := start + limit
-	if end > total {
-		end = total
-	}
+	paged, nextOffset, total := sliceTextByRunes(text, offset, limit)
 	return map[string]any{
-		"file_ref": fileRef, "text": string(runes[start:end]), "offset": offset,
-		"next_offset": end, "total_characters": total, "untrusted_content": true,
+		"file_ref": fileRef, "text": paged, "offset": offset,
+		"next_offset": nextOffset, "total_characters": total, "untrusted_content": true,
 	}, nil
+}
+
+func sliceTextByRunes(text string, offset, limit int) (string, int, int) {
+	if offset >= len(text) {
+		total := utf8.RuneCountInString(text)
+		return "", total, total
+	}
+	endRune := offset + limit
+	startByte := len(text)
+	endByte := len(text)
+	total := 0
+	for i := 0; i < len(text); {
+		if total == offset {
+			startByte = i
+		}
+		if total == endRune {
+			endByte = i
+			total += utf8.RuneCountInString(text[i:])
+			break
+		}
+		_, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+		total++
+	}
+	if offset >= total {
+		return "", total, total
+	}
+	nextOffset := endRune
+	if nextOffset > total {
+		nextOffset = total
+		endByte = len(text)
+	}
+	return text[startByte:endByte], nextOffset, total
 }
 
 // validGB18030 按 GB18030 的字节结构做严格校验
