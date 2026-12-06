@@ -3,8 +3,10 @@ package expressionvector
 import (
 	"MaiGo/internal/common/fileio"
 	"archive/zip"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"os"
@@ -31,16 +33,26 @@ func (a expressionVectorArray) row(index int) []float32 {
 
 // writeExpressionVectorNPZ 按 numpy savez 的格式写 npz，键名会自动补 .npy 后缀
 func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArray) error {
+	_, err := writeExpressionVectorNPZInternal(path, arrays, false)
+	return err
+}
+
+// writeExpressionVectorNPZWithDigest 写入 npz 并在单次序列化中同步计算 SHA-256 摘要
+func writeExpressionVectorNPZWithDigest(path string, arrays map[string]expressionVectorArray) ([32]byte, error) {
+	return writeExpressionVectorNPZInternal(path, arrays, true)
+}
+
+func writeExpressionVectorNPZInternal(path string, arrays map[string]expressionVectorArray, computeDigest bool) ([32]byte, error) {
 	if len(arrays) == 0 {
-		return fmt.Errorf("表达向量索引没有可写入的数组")
+		return [32]byte{}, fmt.Errorf("表达向量索引没有可写入的数组")
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	temp, err := os.CreateTemp(dir, ".expression-vectors-*.npz.tmp")
 	if err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	tempPath := temp.Name()
 	committed := false
@@ -59,13 +71,17 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 	}
 	sort.Strings(keys)
 	buffer := make([]byte, 32*1024)
+	var digest hash.Hash
+	if computeDigest {
+		digest = sha256.New()
+	}
 	for _, key := range keys {
 		if strings.TrimSpace(key) == "" {
-			return fmt.Errorf("表达向量索引数组键为空")
+			return [32]byte{}, fmt.Errorf("表达向量索引数组键为空")
 		}
 		// Flush any prior body; CreateHeader closes its data descriptor.
 		if err := writer.Flush(); err != nil {
-			return err
+			return [32]byte{}, err
 		}
 		name := key + ".npy"
 		// Four-byte alignment is needed for a read-only float32 view. ZIP
@@ -75,27 +91,35 @@ func writeExpressionVectorNPZ(path string, arrays map[string]expressionVectorArr
 		extra = append(extra, make([]byte, padding)...)
 		entry, err := writer.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store, Extra: extra})
 		if err != nil {
-			return err
+			return [32]byte{}, err
 		}
-		if err := writeExpressionVectorNPY(entry, arrays[key], buffer); err != nil {
-			return err
+		var target io.Writer = entry
+		if digest != nil {
+			_, _ = fmt.Fprintf(digest, "%d:%s", len(key), key)
+			target = io.MultiWriter(entry, digest)
+		}
+		if err := writeExpressionVectorNPY(target, arrays[key], buffer); err != nil {
+			return [32]byte{}, err
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	if err := temp.Sync(); err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	fileio.DropCache(temp)
 	if err := temp.Close(); err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	if err := os.Rename(tempPath, path); err != nil {
-		return err
+		return [32]byte{}, err
 	}
 	committed = true
-	return nil
+	if digest != nil {
+		return [32]byte(digest.Sum(nil)), nil
+	}
+	return [32]byte{}, nil
 }
 
 type expressionVectorOffsetWriter struct {
@@ -237,45 +261,48 @@ func decodeExpressionVectorNPY(raw []byte) (expressionVectorArray, error) {
 	}
 	rows, cols := dimensions[0], dimensions[1]
 	dataOffset := headerStart + headerLength
-	elementSize, decode, err := expressionVectorNPYDecoder(descrMatch[1])
-	if err != nil {
-		return expressionVectorArray{}, err
-	}
-	payloadSize := len(raw) - dataOffset
-	if (rows > 0 && (cols == 0 || cols > payloadSize/elementSize/rows)) || rows*cols*elementSize != payloadSize {
-		return expressionVectorArray{}, fmt.Errorf("npy 数据长度不匹配: shape=%dx%d data=%d", rows, cols, len(raw)-dataOffset)
-	}
-	data := make([][]float32, rows)
-	for index := range data {
-		row := make([]float32, cols)
-		for column := range row {
-			row[column] = decode(raw[dataOffset:])
-			dataOffset += elementSize
-		}
-		data[index] = row
-	}
-	return expressionVectorArray{rows: rows, cols: cols, data: data}, nil
-}
-
-func expressionVectorNPYDecoder(descr string) (int, func([]byte) float32, error) {
+	descr := descrMatch[1]
 	order := byte('<')
 	if len(descr) > 0 && (descr[0] == '<' || descr[0] == '>' || descr[0] == '|') {
 		order = descr[0]
 		descr = descr[1:]
 	}
 	if order == '>' {
-		return 0, nil, fmt.Errorf("不支持大端 npy 数组")
+		return expressionVectorArray{}, fmt.Errorf("不支持大端 npy 数组")
 	}
+	var elementSize int
+	var isFloat64 bool
 	switch descr {
 	case "f4":
-		return 4, func(raw []byte) float32 {
-			return math.Float32frombits(binary.LittleEndian.Uint32(raw))
-		}, nil
+		elementSize = 4
 	case "f8":
-		return 8, func(raw []byte) float32 {
-			return float32(math.Float64frombits(binary.LittleEndian.Uint64(raw)))
-		}, nil
+		elementSize = 8
+		isFloat64 = true
 	default:
-		return 0, nil, fmt.Errorf("不支持的 npy dtype: %s", descr)
+		return expressionVectorArray{}, fmt.Errorf("不支持的 npy dtype: %s", descr)
 	}
+	payloadSize := len(raw) - dataOffset
+	if (rows > 0 && (cols == 0 || cols > payloadSize/elementSize/rows)) || rows*cols*elementSize != payloadSize {
+		return expressionVectorArray{}, fmt.Errorf("npy 数据长度不匹配: shape=%dx%d data=%d", rows, cols, len(raw)-dataOffset)
+	}
+	total := rows * cols
+	slab := make([]float32, total)
+	payload := raw[dataOffset:]
+	if !isFloat64 {
+		for i := 0; i < total; i++ {
+			off := i * 4
+			slab[i] = math.Float32frombits(binary.LittleEndian.Uint32(payload[off : off+4]))
+		}
+	} else {
+		for i := 0; i < total; i++ {
+			off := i * 8
+			slab[i] = float32(math.Float64frombits(binary.LittleEndian.Uint64(payload[off : off+8])))
+		}
+	}
+	data := make([][]float32, rows)
+	for index := 0; index < rows; index++ {
+		start := index * cols
+		data[index] = slab[start : start+cols : start+cols]
+	}
+	return expressionVectorArray{rows: rows, cols: cols, data: data}, nil
 }

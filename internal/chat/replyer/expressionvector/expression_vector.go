@@ -1,6 +1,7 @@
 package expressionvector
 
 import (
+	"MaiGo/internal/A_memorix/core/storage"
 	"context"
 	"math"
 	"sort"
@@ -18,11 +19,12 @@ type ExpressionVectorFilter struct {
 	AllowedIDs map[uint]struct{}
 }
 
-// ExpressionVectorHit 一次向量检索的候选命中，Vector 为候选向量副本供 MMR 去冗余
+// ExpressionVectorHit 一次向量检索的候选命中，Vector 为只读向量视图供 MMR 去冗余
 type ExpressionVectorHit struct {
-	ID     uint
-	Score  float32
-	Vector []float32
+	ID      uint
+	Score   float32
+	Vector  []float32
+	invNorm float32
 }
 
 // ExpressionVectorStore 表达方式向量索引；默认进程内内存实现，后续可换持久化/FAISS
@@ -50,6 +52,10 @@ type expressionVectorMetadataStore interface {
 	UpsertExpression(meta ExpressionVectorMetadata, vector []float32)
 }
 
+type expressionVectorBatchUpserter interface {
+	UpsertMany(batch []ExpressionBackfillSuccess)
+}
+
 // UpsertExpressionVector 优先写入带元数据的索引，缺省回退纯向量接口
 func UpsertExpressionVector(store ExpressionVectorStore, meta ExpressionVectorMetadata, vector []float32) {
 	if store == nil || meta.ID == 0 || len(vector) == 0 {
@@ -62,14 +68,42 @@ func UpsertExpressionVector(store ExpressionVectorStore, meta ExpressionVectorMe
 	store.Upsert(meta.ID, meta.SessionID, vector)
 }
 
+// UpsertExpressionVectors 批量写入带元数据的表达向量，优先走批量路径
+func UpsertExpressionVectors(store ExpressionVectorStore, batch []ExpressionBackfillSuccess) {
+	if store == nil || len(batch) == 0 {
+		return
+	}
+	if batchStore, ok := store.(expressionVectorBatchUpserter); ok {
+		batchStore.UpsertMany(batch)
+		return
+	}
+	for _, item := range batch {
+		UpsertExpressionVector(store, item.Meta, item.Vector)
+	}
+}
+
 type memoryVectorEntry struct {
 	sessionID  string
 	situation  string
 	style      string
-	count      int
-	checked    bool
 	modifiedBy string
 	vector     []float32
+	count      int
+	invNorm    float32
+	checked    bool
+}
+
+func newMemoryVectorEntry(meta ExpressionVectorMetadata, vec []float32) memoryVectorEntry {
+	return memoryVectorEntry{
+		sessionID:  strings.TrimSpace(meta.SessionID),
+		situation:  strings.TrimSpace(meta.Situation),
+		style:      strings.TrimSpace(meta.Style),
+		modifiedBy: strings.TrimSpace(meta.ModifiedBy),
+		vector:     vec,
+		count:      meta.Count,
+		invNorm:    vectorInvNorm(vec),
+		checked:    meta.Checked,
+	}
 }
 
 // InMemoryExpressionVectorStore 基于 float32 余弦相似度的内存索引
@@ -94,11 +128,13 @@ func (s *InMemoryExpressionVectorStore) Upsert(id uint, sessionID string, vector
 		return
 	}
 	vec := append([]float32(nil), vector...)
-	s.mu.Lock()
-	s.entries[id] = memoryVectorEntry{
+	entry := memoryVectorEntry{
 		sessionID: strings.TrimSpace(sessionID),
 		vector:    vec,
+		invNorm:   vectorInvNorm(vec),
 	}
+	s.mu.Lock()
+	s.entries[id] = entry
 	s.mu.Unlock()
 	s.assignClusterIncrementally(id, vec)
 }
@@ -109,18 +145,44 @@ func (s *InMemoryExpressionVectorStore) UpsertExpression(meta ExpressionVectorMe
 		return
 	}
 	vec := append([]float32(nil), vector...)
+	entry := newMemoryVectorEntry(meta, vec)
 	s.mu.Lock()
-	s.entries[meta.ID] = memoryVectorEntry{
-		sessionID:  strings.TrimSpace(meta.SessionID),
-		situation:  strings.TrimSpace(meta.Situation),
-		style:      strings.TrimSpace(meta.Style),
-		count:      meta.Count,
-		checked:    meta.Checked,
-		modifiedBy: strings.TrimSpace(meta.ModifiedBy),
-		vector:     vec,
-	}
+	s.entries[meta.ID] = entry
 	s.mu.Unlock()
 	s.assignClusterIncrementally(meta.ID, vec)
+}
+
+// UpsertMany 批量写入带元数据的向量，单次加锁并合并聚类标签更新
+func (s *InMemoryExpressionVectorStore) UpsertMany(batch []ExpressionBackfillSuccess) {
+	if s == nil || len(batch) == 0 {
+		return
+	}
+	type stagedEntry struct {
+		id    uint
+		entry memoryVectorEntry
+	}
+	staged := make([]stagedEntry, 0, len(batch))
+	samples := make([]expressionVectorClusterSample, 0, len(batch))
+	for _, item := range batch {
+		if item.Meta.ID == 0 || len(item.Vector) == 0 {
+			continue
+		}
+		vec := append([]float32(nil), item.Vector...)
+		staged = append(staged, stagedEntry{
+			id:    item.Meta.ID,
+			entry: newMemoryVectorEntry(item.Meta, vec),
+		})
+		samples = append(samples, expressionVectorClusterSample{id: item.Meta.ID, vector: vec})
+	}
+	if len(staged) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, item := range staged {
+		s.entries[item.id] = item.entry
+	}
+	s.mu.Unlock()
+	s.assignClustersIncrementally(samples)
 }
 
 func (s *InMemoryExpressionVectorStore) Remove(id uint) {
@@ -131,6 +193,21 @@ func (s *InMemoryExpressionVectorStore) Remove(id uint) {
 	delete(s.entries, id)
 	s.mu.Unlock()
 	s.removeClusterEntry(id)
+}
+
+// RemoveMany 批量删除条目并合并更新聚类状态
+func (s *InMemoryExpressionVectorStore) RemoveMany(ids []uint) {
+	if s == nil || len(ids) == 0 {
+		return
+	}
+	s.mu.Lock()
+	for _, id := range ids {
+		if id != 0 {
+			delete(s.entries, id)
+		}
+	}
+	s.mu.Unlock()
+	s.removeClusterEntries(ids)
 }
 
 func (s *InMemoryExpressionVectorStore) Len() int {
@@ -189,10 +266,11 @@ func (s *InMemoryExpressionVectorStore) Replace(items []persistentExpressionVect
 			sessionID:  strings.TrimSpace(item.SessionID),
 			situation:  strings.TrimSpace(item.Situation),
 			style:      strings.TrimSpace(item.Style),
-			count:      item.Count,
-			checked:    item.Checked,
 			modifiedBy: strings.TrimSpace(item.ModifiedBy),
 			vector:     item.Vector,
+			count:      item.Count,
+			invNorm:    vectorInvNorm(item.Vector),
+			checked:    item.Checked,
 		}
 	}
 	s.mu.Lock()
@@ -212,7 +290,7 @@ func (s *InMemoryExpressionVectorStore) ReplaceWithClusters(items []persistentEx
 	s.Replace(items)
 	labels := make(map[uint]int, len(items))
 	for _, item := range items {
-		if item.ID == 0 {
+		if item.ID == 0 || len(item.Vector) == 0 {
 			continue
 		}
 		labels[item.ID] = item.ClusterID
@@ -223,9 +301,7 @@ func (s *InMemoryExpressionVectorStore) ReplaceWithClusters(items []persistentEx
 	}
 	s.clusterMu.Lock()
 	if len(centers) > 0 && len(labels) > 0 {
-		s.clusterState = &expressionVectorClusterState{
-			labels: labels, centers: centers, dimension: dimension,
-		}
+		s.clusterState = newExpressionVectorClusterState(labels, centers, dimension)
 		s.clusterDirty = false
 	} else {
 		s.clusterState = nil
@@ -254,11 +330,7 @@ func (s *InMemoryExpressionVectorStore) SetClusterState(labels map[uint]int, cen
 	for i, center := range centers {
 		copiedCenters[i] = append([]float32(nil), center...)
 	}
-	s.clusterState = &expressionVectorClusterState{
-		labels:    copiedLabels,
-		centers:   copiedCenters,
-		dimension: dimension,
-	}
+	s.clusterState = newExpressionVectorClusterState(copiedLabels, copiedCenters, dimension)
 	s.clusterDirty = false
 }
 
@@ -310,10 +382,12 @@ func (s *InMemoryExpressionVectorStore) scored(query []float32, filter Expressio
 	if s == nil || len(query) == 0 {
 		return nil
 	}
-	queryNorm := vectorL2Norm(query)
-	if queryNorm == 0 {
+	queryInvNorm := vectorInvNorm(query)
+	if queryInvNorm == 0 {
 		return nil
 	}
+	unitQuery := scaleVector(query, queryInvNorm)
+	sessionFilter := newExpressionVectorSessionFilter(filter)
 
 	s.mu.RLock()
 	hits := make([]ExpressionVectorHit, 0, len(s.entries))
@@ -321,19 +395,19 @@ func (s *InMemoryExpressionVectorStore) scored(query []float32, filter Expressio
 		if !expressionVectorAllowed(id, filter) {
 			continue
 		}
-		if !expressionVectorSessionMatch(entry.sessionID, filter) {
+		if !sessionFilter.matches(entry.sessionID) {
 			continue
 		}
-		if len(entry.vector) != len(query) {
+		if len(entry.vector) != len(unitQuery) || entry.invNorm == 0 {
 			continue
 		}
-		denom := queryNorm * vectorL2Norm(entry.vector)
-		if denom == 0 {
-			continue
+		hit := ExpressionVectorHit{
+			ID:      id,
+			Score:   dotProduct(unitQuery, entry.vector) * entry.invNorm,
+			invNorm: entry.invNorm,
 		}
-		hit := ExpressionVectorHit{ID: id, Score: dotProduct(query, entry.vector) / denom}
 		if includeVectors {
-			hit.Vector = append([]float32(nil), entry.vector...)
+			hit.Vector = entry.vector
 		}
 		hits = append(hits, hit)
 	}
@@ -356,25 +430,41 @@ func expressionVectorAllowed(id uint, filter ExpressionVectorFilter) bool {
 	return ok
 }
 
-func expressionVectorSessionMatch(sessionID string, filter ExpressionVectorFilter) bool {
-	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
-		return filter.IncludeGlobal
+type expressionVectorSessionFilter struct {
+	includeGlobal bool
+	single        string
+	set           map[string]struct{}
+}
+
+func newExpressionVectorSessionFilter(filter ExpressionVectorFilter) expressionVectorSessionFilter {
+	sf := expressionVectorSessionFilter{includeGlobal: filter.IncludeGlobal}
+	if len(filter.SessionIDs) == 0 {
+		return sf
 	}
+	if len(filter.SessionIDs) == 1 {
+		sf.single = strings.TrimSpace(filter.SessionIDs[0])
+		return sf
+	}
+	sf.set = make(map[string]struct{}, len(filter.SessionIDs))
 	for _, related := range filter.SessionIDs {
-		if sid == strings.TrimSpace(related) {
-			return true
-		}
+		sf.set[strings.TrimSpace(related)] = struct{}{}
 	}
-	return false
+	return sf
+}
+
+func (f expressionVectorSessionFilter) matches(trimmedSessionID string) bool {
+	if trimmedSessionID == "" {
+		return f.includeGlobal
+	}
+	if f.set != nil {
+		_, ok := f.set[trimmedSessionID]
+		return ok
+	}
+	return f.single != "" && trimmedSessionID == f.single
 }
 
 func dotProduct(a, b []float32) float32 {
-	var sum float32
-	for i := range a {
-		sum += a[i] * b[i]
-	}
-	return sum
+	return storage.DotFloat32(a, b)
 }
 
 func vectorL2Norm(v []float32) float32 {
@@ -383,6 +473,44 @@ func vectorL2Norm(v []float32) float32 {
 		sum += float64(x) * float64(x)
 	}
 	return float32(math.Sqrt(sum))
+}
+
+func vectorInvNorm(v []float32) float32 {
+	norm := vectorL2Norm(v)
+	if norm == 0 {
+		return 0
+	}
+	return float32(1.0 / float64(norm))
+}
+
+func scaleVector(v []float32, scale float32) []float32 {
+	out := make([]float32, len(v))
+	for i, x := range v {
+		out[i] = x * scale
+	}
+	return out
+}
+
+func detachExpressionVectorHits(hits []ExpressionVectorHit) {
+	total := 0
+	for i := range hits {
+		total += len(hits[i].Vector)
+	}
+	if total == 0 {
+		return
+	}
+	slab := make([]float32, total)
+	offset := 0
+	for i := range hits {
+		vec := hits[i].Vector
+		if len(vec) == 0 {
+			continue
+		}
+		end := offset + len(vec)
+		copy(slab[offset:end], vec)
+		hits[i].Vector = slab[offset:end:end]
+		offset = end
+	}
 }
 
 // noopExpressionVectorStore 占位，避免 nil 判断散落
@@ -456,9 +584,7 @@ func IndexExpressionRecords(ctx context.Context, reg Port, records []Record) {
 		}
 		return
 	}
-	for _, item := range batch {
-		UpsertExpressionVector(reg.ExpressionVectors(), item.Meta, item.Vector)
-	}
+	UpsertExpressionVectors(reg.ExpressionVectors(), batch)
 }
 
 // RemoveExpressionVector 从内存索引删除表达方式
@@ -550,7 +676,11 @@ func selectExpressionsByVector(
 		pool = expressionVectorCandidateLimit
 	}
 	var hits []ExpressionVectorHit
-	if clusterStore, ok := store.(ExpressionVectorClusterStore); ok {
+	if persistent, ok := store.(*PersistentExpressionVectorStore); ok {
+		persistent.vectorViews.RLock()
+		defer persistent.vectorViews.RUnlock()
+		hits = persistent.mem.ClusterScored(queryVec, filter, expressionVectorClusterPoolSize, pool)
+	} else if clusterStore, ok := store.(ExpressionVectorClusterStore); ok {
 		hits = clusterStore.ClusterScored(queryVec, filter, expressionVectorClusterPoolSize, pool)
 	} else {
 		hits = store.Scored(queryVec, filter)

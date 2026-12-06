@@ -30,10 +30,18 @@ func selectExpressionHitsByMMR(hits []ExpressionVectorHit, limit int, lambda flo
 	relevance := make([]float64, len(hits))
 	penalties := make([]float64, len(hits))
 	mmrScores := make([]float64, len(hits))
+	invNorms := make([]float64, len(hits))
 	selected := make([]bool, len(hits))
 	for index, hit := range hits {
 		relevance[index] = float64(hit.Score)
 		mmrScores[index] = lambda * relevance[index]
+		if hit.invNorm != 0 {
+			invNorms[index] = float64(hit.invNorm)
+		} else if len(hit.Vector) > 0 {
+			if norm := vectorL2Norm(hit.Vector); norm != 0 {
+				invNorms[index] = 1.0 / float64(norm)
+			}
+		}
 	}
 
 	chosen := make([]int, 0, min(limit, len(hits)))
@@ -54,11 +62,13 @@ func selectExpressionHitsByMMR(hits []ExpressionVectorHit, limit int, lambda flo
 		}
 		selected[best] = true
 		chosen = append(chosen, best)
+		bestVec := hits[best].Vector
+		bestInvNorm := invNorms[best]
 		for index := range hits {
 			if selected[index] {
 				continue
 			}
-			if similarity := expressionVectorCosine(hits[index].Vector, hits[best].Vector); similarity > penalties[index] {
+			if similarity := expressionVectorCosineWithInvNorms(hits[index].Vector, invNorms[index], bestVec, bestInvNorm); similarity > penalties[index] {
 				penalties[index] = similarity
 			}
 			mmrScores[index] = lambda*relevance[index] - (1-lambda)*penalties[index]
@@ -76,6 +86,13 @@ func selectExpressionHitsByMMR(hits []ExpressionVectorHit, limit int, lambda flo
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+func expressionVectorCosineWithInvNorms(a []float32, invNormA float64, b []float32, invNormB float64) float64 {
+	if len(a) == 0 || len(a) != len(b) || invNormA == 0 || invNormB == 0 {
+		return 0
+	}
+	return float64(dotProduct(a, b)) * invNormA * invNormB
 }
 
 func expressionVectorCosine(a, b []float32) float64 {

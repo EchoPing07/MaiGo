@@ -18,7 +18,6 @@ import (
 	"math"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,41 +50,100 @@ type packedDictionary struct {
 	ends               []uint32
 	frequencies        []float64
 	integerFrequencies []uint32
+	logFreq            []float64
 	first              [257]uint32
 	second             [1<<16 + 1]uint32
 }
 
-func (d *packedDictionary) frequency(word string) (float64, bool) {
+const (
+	dictLookupMiss   uint8 = 0
+	dictLookupPrefix uint8 = 1
+	dictLookupWord   uint8 = 2
+)
+
+func (d *packedDictionary) lookup(word string) (uint32, uint8) {
 	if word == "" {
-		return 0, false
+		return 0, dictLookupMiss
 	}
-	start, end := d.first[word[0]], d.first[int(word[0])+1]
+	lo, end := d.first[word[0]], d.first[int(word[0])+1]
 	if len(word) > 1 {
 		bucket := int(word[0])<<8 | int(word[1])
-		start, end = d.second[bucket], d.second[bucket+1]
+		lo, end = d.second[bucket], d.second[bucket+1]
 	}
-	i := start + uint32(sort.Search(int(end-start), func(i int) bool {
-		row := start + uint32(i)
-		return d.words[d.ends[row]:d.ends[row+1]] >= word
-	}))
-	if i == end {
+	hi := end
+	words := d.words
+	ends := d.ends
+	for lo < hi {
+		mid := lo + (hi-lo)>>1
+		if words[ends[mid]:ends[mid+1]] < word {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == end {
+		return 0, dictLookupMiss
+	}
+	candidate := words[ends[lo]:ends[lo+1]]
+	if candidate == word {
+		return lo, dictLookupWord
+	}
+	if strings.HasPrefix(candidate, word) && utf8.ValidString(word) {
+		return 0, dictLookupPrefix
+	}
+	return 0, dictLookupMiss
+}
+
+func (d *packedDictionary) frequency(word string) (float64, bool) {
+	idx, state := d.lookup(word)
+	switch state {
+	case dictLookupWord:
+		if d.integerFrequencies != nil {
+			return float64(d.integerFrequencies[idx]), true
+		}
+		return d.frequencies[idx], true
+	case dictLookupPrefix:
+		return 0, true
+	default:
 		return 0, false
 	}
-	candidate := d.words[d.ends[i]:d.ends[i+1]]
-	if candidate == word {
-		if d.integerFrequencies != nil {
-			return float64(d.integerFrequencies[i]), true
+}
+
+func (d *packedDictionary) logFrequency(word string) (float64, bool, bool) {
+	idx, state := d.lookup(word)
+	switch state {
+	case dictLookupWord:
+		lf := d.logFreq[idx]
+		if math.IsInf(lf, -1) {
+			return 0, false, true
 		}
-		return d.frequencies[i], true
+		return lf, true, true
+	case dictLookupPrefix:
+		return 0, false, true
+	default:
+		return 0, false, false
 	}
-	return 0, strings.HasPrefix(candidate, word) && utf8.ValidString(word)
 }
 
 func (d *Dictionary) frequencyLocked(word string) (float64, bool) {
-	if frequency, ok := d.user[word]; ok {
-		return frequency, true
+	if len(d.user) > 0 {
+		if frequency, ok := d.user[word]; ok {
+			return frequency, true
+		}
 	}
 	return d.base.frequency(word)
+}
+
+func (d *Dictionary) logFrequencyLocked(word string) (float64, bool, bool) {
+	if len(d.user) > 0 {
+		if frequency, ok := d.user[word]; ok {
+			if frequency > 0 {
+				return math.Log(frequency), true, true
+			}
+			return 0, false, true
+		}
+	}
+	return d.base.logFrequency(word)
 }
 
 // NewDictionary 从 jieba dict.txt 结构（每行 词语 频次 [词性]）加载词典
@@ -151,18 +209,25 @@ func NewDictionary(r io.Reader) (*Dictionary, error) {
 	var packed strings.Builder
 	packed.Grow(int(bytesNeeded))
 	d.base.ends = make([]uint32, len(words)+1)
+	d.base.logFreq = make([]float64, len(words))
 	if integerFrequencies {
 		d.base.integerFrequencies = make([]uint32, len(words))
 	} else {
 		d.base.frequencies = make([]float64, len(words))
 	}
 	for i, word := range words {
+		freq := frequencies[word]
 		packed.WriteString(word)
 		d.base.ends[i+1] = uint32(packed.Len())
 		if integerFrequencies {
-			d.base.integerFrequencies[i] = uint32(frequencies[word])
+			d.base.integerFrequencies[i] = uint32(freq)
 		} else {
-			d.base.frequencies[i] = frequencies[word]
+			d.base.frequencies[i] = freq
+		}
+		if freq > 0 {
+			d.base.logFreq[i] = math.Log(freq)
+		} else {
+			d.base.logFreq[i] = math.Inf(-1)
 		}
 		d.base.first[int(word[0])+1]++
 		bucket := int(word[0]) << 8
@@ -297,13 +362,19 @@ func (d *Dictionary) cutLocked(sentence string) []string {
 		return nil
 	}
 	var out []string
-	for _, block := range splitKeepingSeparators(reHanDefault, sentence) {
-		if reHanDefault.MatchString(block) {
+	for idx, block := range splitKeepingSeparators(reHanDefault, sentence) {
+		if block == "" {
+			continue
+		}
+		if idx%2 == 1 {
 			out = append(out, d.cutDAG(block)...)
 			continue
 		}
-		for _, sub := range splitKeepingSeparators(reSkipDefault, block) {
-			if reSkipDefault.MatchString(sub) {
+		for subIdx, sub := range splitKeepingSeparators(reSkipDefault, block) {
+			if sub == "" {
+				continue
+			}
+			if subIdx%2 == 1 {
 				out = append(out, sub)
 				continue
 			}
@@ -386,14 +457,14 @@ func (d *Dictionary) cutDAG(sentence string) []string {
 		best := dagRoute{frequency: math.Inf(-1), index: idx}
 		for x := idx; x < n; x++ {
 			frag := sentence[offsets[idx]:offsets[x+1]]
-			freq, ok := d.frequencyLocked(frag)
+			logFreq, hasFreq, ok := d.logFrequencyLocked(frag)
 			if !ok {
 				break
 			}
-			if freq <= 0 {
+			if !hasFreq {
 				continue
 			}
-			score := math.Log(freq) - d.logTotal + routes[x+1].frequency
+			score := logFreq - d.logTotal + routes[x+1].frequency
 			if score > best.frequency || (score == best.frequency && x > best.index) {
 				best = dagRoute{frequency: score, index: x}
 			}
@@ -454,8 +525,11 @@ var (
 // 所以 "%-." 这种片段会整体保留。
 func finalsegCut(sentence string) []string {
 	var out []string
-	for _, block := range splitKeepingSeparators(finalsegHan, sentence) {
-		if finalsegHan.MatchString(block) {
+	for idx, block := range splitKeepingSeparators(finalsegHan, sentence) {
+		if block == "" {
+			continue
+		}
+		if idx%2 == 1 {
 			out = finalsegCutHan(block, out)
 			continue
 		}

@@ -210,9 +210,16 @@ func (m *Manager) ResolveSessionsByTarget(ctx context.Context, platform, targetI
 
 	if m.db != nil {
 		var rows []Record
-		if err := m.db.WithContext(ctx).Where("platform=?", platform).Find(&rows).Error; err != nil {
+		q := m.db.WithContext(ctx).Where("platform = ?", platform)
+		if targetAttr == "group_id" {
+			q = q.Where("group_id = ?", targetID)
+		} else {
+			q = q.Where("user_id = ? AND trim(coalesce(group_id, '')) = ''", targetID)
+		}
+		if err := q.Find(&rows).Error; err != nil {
 			return nil, err
 		}
+		var newlyLoaded []Record
 		for i := range rows {
 			row := rows[i]
 			if !sessionMatchesTarget(&row, platform, targetAttr, targetID) {
@@ -222,9 +229,14 @@ func (m *Manager) ResolveSessionsByTarget(ctx context.Context, platform, targetI
 				continue
 			}
 			matched[row.SessionID] = row
+			newlyLoaded = append(newlyLoaded, row)
+		}
+		if len(newlyLoaded) > 0 {
 			m.mu.Lock()
-			copy := row
-			m.byID[row.SessionID] = &copy
+			for i := range newlyLoaded {
+				rowCopy := newlyLoaded[i]
+				m.byID[rowCopy.SessionID] = &rowCopy
+			}
 			m.mu.Unlock()
 		}
 	}

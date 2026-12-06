@@ -64,6 +64,10 @@ type Manager struct {
 	saveMu       sync.Mutex
 	mem          *memory.Manager
 	cached       []Emoji
+	byHash       map[string]int
+	byID         map[uint]int
+	indexPtr     *Emoji
+	indexLen     int
 	emojiDir     string
 	recentHashes []string
 }
@@ -79,7 +83,71 @@ func NewManager(mem *memory.Manager) *Manager {
 // NewManagerWithPool 用给定表情池构造 Manager，mem 可为 nil
 // 供测试与离线快照场景使用；表情文件仍由 SetEmojiDir 指定的目录提供
 func NewManagerWithPool(mem *memory.Manager, items []Emoji) *Manager {
-	return &Manager{mem: mem, cached: append([]Emoji(nil), items...)}
+	m := &Manager{mem: mem, cached: append([]Emoji(nil), items...)}
+	m.rebuildIndexLocked()
+	return m
+}
+
+func (m *Manager) indexStaleLocked() bool {
+	if len(m.cached) == 0 {
+		return len(m.byHash) != 0 || len(m.byID) != 0 || m.indexLen != 0 || m.indexPtr != nil
+	}
+	return m.byHash == nil || m.byID == nil || m.indexLen != len(m.cached) || m.indexPtr != &m.cached[0]
+}
+
+func (m *Manager) rebuildIndexLocked() {
+	n := len(m.cached)
+	if n == 0 {
+		m.byHash = nil
+		m.byID = nil
+		m.indexPtr = nil
+		m.indexLen = 0
+		return
+	}
+	byHash := make(map[string]int, n)
+	byID := make(map[uint]int, n)
+	for i := range m.cached {
+		h := m.cached[i].FileHash
+		if _, exists := byHash[h]; !exists {
+			byHash[h] = i
+		}
+		id := m.cached[i].ID
+		if _, exists := byID[id]; !exists {
+			byID[id] = i
+		}
+	}
+	m.byHash = byHash
+	m.byID = byID
+	m.indexPtr = &m.cached[0]
+	m.indexLen = n
+}
+
+func (m *Manager) lookupByHash(hash string) (Emoji, bool) {
+	m.mu.RLock()
+	if !m.indexStaleLocked() {
+		idx, ok := m.byHash[hash]
+		if !ok {
+			m.mu.RUnlock()
+			return Emoji{}, false
+		}
+		item := m.cached[idx]
+		m.mu.RUnlock()
+		return item, true
+	}
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	if m.indexStaleLocked() {
+		m.rebuildIndexLocked()
+	}
+	idx, ok := m.byHash[hash]
+	if !ok {
+		m.mu.Unlock()
+		return Emoji{}, false
+	}
+	item := m.cached[idx]
+	m.mu.Unlock()
+	return item, true
 }
 
 // SetEmojiDir 记录表情目录，用于在 FullPath 缺失时兜底定位文件
@@ -133,6 +201,7 @@ func (m *Manager) ReloadFromDB(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	m.cached = items
+	m.rebuildIndexLocked()
 	m.mu.Unlock()
 	return nil
 }
@@ -151,12 +220,8 @@ func (m *Manager) InPool(hash string) bool {
 	if hash == "" {
 		return false
 	}
-	for _, item := range m.pool() {
-		if item.FileHash == hash {
-			return true
-		}
-	}
-	return false
+	_, ok := m.lookupByHash(hash)
+	return ok
 }
 
 // Count 当前内存池数量
@@ -172,11 +237,8 @@ func (m *Manager) GetByHash(ctx context.Context, hash string) (*Emoji, error) {
 	if hash == "" {
 		return nil, errInvalidHash
 	}
-	for _, item := range m.pool() {
-		if item.FileHash == hash {
-			copy := item
-			return &copy, nil
-		}
+	if item, ok := m.lookupByHash(hash); ok {
+		return &item, nil
 	}
 	if m.mem == nil {
 		return nil, errMemoryUnavailable
@@ -237,16 +299,13 @@ func (m *Manager) RecordUsage(id uint) error {
 	}
 	now := time.Now()
 	m.mu.Lock()
-	for i := range m.cached {
-		if m.cached[i].ID == id {
-			m.cached[i].QueryCount++
-			m.cached[i].LastUsedTime = &now
-			m.recentHashes = append(m.recentHashes, m.cached[i].FileHash)
-			if len(m.recentHashes) > recentEmojiWindow {
-				m.recentHashes = m.recentHashes[len(m.recentHashes)-recentEmojiWindow:]
-			}
-			break
-		}
+	if m.indexStaleLocked() {
+		m.rebuildIndexLocked()
+	}
+	if i, ok := m.byID[id]; ok {
+		m.cached[i].QueryCount++
+		m.cached[i].LastUsedTime = &now
+		m.recordRecentHashLocked(m.cached[i].FileHash)
 	}
 	m.mu.Unlock()
 	return nil
@@ -273,19 +332,24 @@ func (m *Manager) RecordUsageByHash(ctx context.Context, hash string) (bool, err
 	}
 	now := time.Now()
 	m.mu.Lock()
-	for i := range m.cached {
-		if m.cached[i].FileHash == hash {
-			m.cached[i].QueryCount++
-			m.cached[i].LastUsedTime = &now
-			m.recentHashes = append(m.recentHashes, hash)
-			if len(m.recentHashes) > recentEmojiWindow {
-				m.recentHashes = m.recentHashes[len(m.recentHashes)-recentEmojiWindow:]
-			}
-			break
-		}
+	if m.indexStaleLocked() {
+		m.rebuildIndexLocked()
+	}
+	if i, ok := m.byHash[hash]; ok {
+		m.cached[i].QueryCount++
+		m.cached[i].LastUsedTime = &now
+		m.recordRecentHashLocked(hash)
 	}
 	m.mu.Unlock()
 	return true, nil
+}
+
+func (m *Manager) recordRecentHashLocked(hash string) {
+	m.recentHashes = append(m.recentHashes, hash)
+	if len(m.recentHashes) > recentEmojiWindow {
+		copy(m.recentHashes, m.recentHashes[len(m.recentHashes)-recentEmojiWindow:])
+		m.recentHashes = m.recentHashes[:recentEmojiWindow]
+	}
 }
 
 type scoredEmoji struct {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"MaiGo/internal/chat/replyer/jiebacut"
@@ -27,11 +28,6 @@ var (
 	highFrequencyCQRe      = regexp.MustCompile("\\[CQ:[^\\]]+\\]")
 	highFrequencyMentionRe = regexp.MustCompile("@\\S+")
 	highFrequencyTechRe    = regexp.MustCompile("[A-Za-z][A-Za-z0-9_+./#-]+")
-	highFrequencyCJKRe     = regexp.MustCompile("[\\x{4e00}-\\x{9fff}]")
-	highFrequencyLatinRe   = regexp.MustCompile("[a-zA-Z]")
-	highFrequencyNumericRe = regexp.MustCompile("^[\\d._+-]+$")
-	highFrequencyPunctRe   = regexp.MustCompile("^[\\p{P}\\p{S}_]+$")
-	highFrequencySpaceRe   = regexp.MustCompile("\\s+")
 )
 
 const highFrequencyTokenTrimChars = " \t\r\n.,;:!?()[]{}<>\"'`~@#$%^&*=|\\/，。！？；：、（）【】《》“”‘’…"
@@ -358,10 +354,84 @@ func isASCIIWordByte(value byte) bool {
 	return value == '_' || value >= '0' && value <= '9' || value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
 }
 
+type highFrequencyRuneStats struct {
+	runeCount  int
+	cjkCount   int
+	hasLatin   bool
+	allNumeric bool
+	allPunct   bool
+}
+
+func classifyHighFrequencyText(text string) highFrequencyRuneStats {
+	if text == "" {
+		return highFrequencyRuneStats{}
+	}
+	stats := highFrequencyRuneStats{
+		allNumeric: true,
+		allPunct:   true,
+	}
+	for _, r := range text {
+		stats.runeCount++
+		if r >= 0x4e00 && r <= 0x9fff {
+			stats.cjkCount++
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			stats.hasLatin = true
+		}
+		if stats.allNumeric && !((r >= '0' && r <= '9') || r == '.' || r == '_' || r == '+' || r == '-') {
+			stats.allNumeric = false
+		}
+		if stats.allPunct && !(r == '_' || unicode.IsPunct(r) || unicode.IsSymbol(r)) {
+			stats.allPunct = false
+		}
+	}
+	return stats
+}
+
+func isASCIIWhitespaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func collapseHighFrequencySpaces(text string) string {
+	needsCollapse := false
+	prevSpace := false
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if isASCIIWhitespaceByte(b) {
+			if b != ' ' || prevSpace {
+				needsCollapse = true
+				break
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+	}
+	if !needsCollapse {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	inSpace := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if isASCIIWhitespaceByte(ch) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
 func normalizeHighFrequencyToken(raw string) string {
 	token := strings.TrimSpace(strings.ToLower(raw))
 	token = strings.Trim(token, highFrequencyTokenTrimChars)
-	return highFrequencySpaceRe.ReplaceAllString(token, " ")
+	return collapseHighFrequencySpaces(token)
 }
 
 func isMeaningfulHighFrequencyToken(token string) bool {
@@ -374,16 +444,14 @@ func isMeaningfulHighFrequencyToken(token string) bool {
 	if _, ok := highFrequencyENStopWords[token]; ok {
 		return false
 	}
-	if highFrequencyNumericRe.MatchString(token) || highFrequencyPunctRe.MatchString(token) {
+	stats := classifyHighFrequencyText(token)
+	if stats.allNumeric || stats.allPunct {
 		return false
 	}
-	if highFrequencyCJKRe.MatchString(token) {
-		return countHighFrequencyCJK(token) >= 2
+	if stats.cjkCount > 0 {
+		return stats.cjkCount >= 2
 	}
-	if highFrequencyLatinRe.MatchString(token) {
-		return utf8.RuneCountInString(token) >= 2
-	}
-	return utf8.RuneCountInString(token) >= 2
+	return stats.runeCount >= 2
 }
 
 func iterPhrases(tokens []string) []string {
@@ -406,7 +474,8 @@ func iterPhrases(tokens []string) []string {
 func joinHighFrequencyPhrase(tokens []string) string {
 	allCJK := true
 	for _, token := range tokens {
-		if !highFrequencyCJKRe.MatchString(token) || highFrequencyLatinRe.MatchString(token) {
+		stats := classifyHighFrequencyText(token)
+		if stats.cjkCount == 0 || stats.hasLatin {
 			allCJK = false
 			break
 		}
@@ -427,22 +496,27 @@ func isMeaningfulHighFrequencyPhrase(phrase string, tokens []string) bool {
 	if _, ok := highFrequencyENStopWords[phrase]; ok {
 		return false
 	}
-	if len(stringSet(tokens)) == 1 {
-		return false
-	}
-	if highFrequencyCJKRe.MatchString(phrase) {
-		return countHighFrequencyCJK(phrase) >= 4
-	}
-	for _, token := range tokens {
-		if highFrequencyLatinRe.MatchString(token) {
-			return true
+	if len(tokens) > 0 {
+		allSame := true
+		for i := 1; i < len(tokens); i++ {
+			if tokens[i] != tokens[0] {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return false
 		}
 	}
-	return false
+	stats := classifyHighFrequencyText(phrase)
+	if stats.cjkCount > 0 {
+		return stats.cjkCount >= 4
+	}
+	return stats.hasLatin
 }
 
 func countHighFrequencyCJK(text string) int {
-	return len(highFrequencyCJKRe.FindAllString(text, -1))
+	return classifyHighFrequencyText(text).cjkCount
 }
 
 func stringSet(values []string) map[string]struct{} {

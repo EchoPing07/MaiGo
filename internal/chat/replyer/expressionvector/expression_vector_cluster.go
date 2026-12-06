@@ -20,9 +20,44 @@ type ExpressionVectorClusterStore interface {
 }
 
 type expressionVectorClusterState struct {
-	labels    map[uint]int
-	centers   [][]float32
-	dimension int
+	labels         map[uint]int
+	clusterMembers map[int][]uint
+	centers        [][]float32
+	centerInvNorms []float32
+	dimension      int
+}
+
+func newExpressionVectorClusterState(labels map[uint]int, centers [][]float32, dimension int) *expressionVectorClusterState {
+	centerInvNorms := make([]float32, len(centers))
+	for i, center := range centers {
+		centerInvNorms[i] = vectorInvNorm(center)
+	}
+	return newExpressionVectorClusterStateWithInvNorms(labels, centers, centerInvNorms, dimension)
+}
+
+func newExpressionVectorClusterStateWithInvNorms(labels map[uint]int, centers [][]float32, centerInvNorms []float32, dimension int) *expressionVectorClusterState {
+	counts := make([]int, len(centers))
+	for _, clusterID := range labels {
+		if clusterID >= 0 && clusterID < len(counts) {
+			counts[clusterID]++
+		}
+	}
+	clusterMembers := make(map[int][]uint, len(centers))
+	for clusterID, count := range counts {
+		if count > 0 {
+			clusterMembers[clusterID] = make([]uint, 0, count)
+		}
+	}
+	for id, clusterID := range labels {
+		clusterMembers[clusterID] = append(clusterMembers[clusterID], id)
+	}
+	return &expressionVectorClusterState{
+		labels:         labels,
+		clusterMembers: clusterMembers,
+		centers:        centers,
+		centerInvNorms: centerInvNorms,
+		dimension:      dimension,
+	}
 }
 
 type expressionVectorClusterSample struct {
@@ -36,41 +71,49 @@ func (s *InMemoryExpressionVectorStore) ClusterScored(query []float32, filter Ex
 	if s == nil || len(query) == 0 {
 		return nil
 	}
-	queryNorm := vectorL2Norm(query)
-	if queryNorm == 0 {
+	queryInvNorm := vectorInvNorm(query)
+	if queryInvNorm == 0 {
 		return nil
 	}
+	unitQuery := scaleVector(query, queryInvNorm)
+	sessionFilter := newExpressionVectorSessionFilter(filter)
 
-	s.mu.RLock()
-	allEntries := make([]expressionVectorClusterSample, 0, len(s.entries))
-	entries := make([]expressionVectorClusterSample, 0, len(s.entries))
-	for id, entry := range s.entries {
-		if len(entry.vector) != len(query) {
-			continue
-		}
-		allEntries = append(allEntries, expressionVectorClusterSample{id: id, vector: entry.vector})
-		if !expressionVectorAllowed(id, filter) || !expressionVectorSessionMatch(entry.sessionID, filter) {
-			continue
-		}
-		entries = append(entries, expressionVectorClusterSample{id: id, vector: entry.vector})
+	s.clusterMu.Lock()
+	var state *expressionVectorClusterState
+	if !s.clusterDirty && s.clusterState != nil && len(s.clusterState.centers) > 0 && s.clusterState.dimension == len(unitQuery) {
+		state = s.clusterState
 	}
-	s.mu.RUnlock()
-	if len(entries) == 0 {
-		return nil
-	}
+	s.clusterMu.Unlock()
 
-	state := s.clusterStateFor(allEntries)
-	if state == nil || len(state.centers) == 0 {
-		return nil
+	if state == nil {
+		s.mu.RLock()
+		allEntries := make([]expressionVectorClusterSample, 0, len(s.entries))
+		for id, entry := range s.entries {
+			if len(entry.vector) != len(unitQuery) {
+				continue
+			}
+			allEntries = append(allEntries, expressionVectorClusterSample{id: id, vector: entry.vector})
+		}
+		s.mu.RUnlock()
+		if len(allEntries) == 0 {
+			return nil
+		}
+		state = s.clusterStateFor(allEntries)
+		if state == nil || len(state.centers) == 0 {
+			return nil
+		}
 	}
 
 	clusterScores := make([]float32, len(state.centers))
 	for index, center := range state.centers {
-		denom := vectorL2Norm(center) * queryNorm
-		if denom == 0 {
+		if len(center) != len(unitQuery) {
 			continue
 		}
-		clusterScores[index] = dotProduct(center, query) / denom
+		invNorm := state.centerInvNorms[index]
+		if invNorm == 0 {
+			continue
+		}
+		clusterScores[index] = dotProduct(center, unitQuery) * invNorm
 	}
 	orderedClusters := make([]int, len(clusterScores))
 	for index := range orderedClusters {
@@ -83,15 +126,6 @@ func (s *InMemoryExpressionVectorStore) ClusterScored(query []float32, filter Ex
 		}
 		return orderedClusters[i] < orderedClusters[j]
 	})
-
-	byCluster := make(map[int][]expressionVectorClusterSample, len(state.centers))
-	for _, entry := range entries {
-		clusterID, ok := state.labels[entry.id]
-		if !ok {
-			continue
-		}
-		byCluster[clusterID] = append(byCluster[clusterID], entry)
-	}
 
 	effectiveClusterPool := clusterPoolSize
 	if effectiveClusterPool < 1 {
@@ -106,36 +140,52 @@ func (s *InMemoryExpressionVectorStore) ClusterScored(query []float32, filter Ex
 	}
 
 	selectedClusters := 0
-	pool := make([]expressionVectorClusterSample, 0, effectiveLimit)
+	hits := make([]ExpressionVectorHit, 0, effectiveLimit)
+	s.mu.RLock()
 	for _, clusterID := range orderedClusters {
-		members := byCluster[clusterID]
-		if len(members) == 0 {
+		memberIDs := state.clusterMembers[clusterID]
+		if len(memberIDs) == 0 {
+			continue
+		}
+		clusterScoreWeighted := clusterScores[clusterID] * expressionVectorClusterWeight
+		clusterMatched := 0
+		for _, id := range memberIDs {
+			if !expressionVectorAllowed(id, filter) {
+				continue
+			}
+			entry, ok := s.entries[id]
+			if !ok || len(entry.vector) != len(unitQuery) {
+				continue
+			}
+			if !sessionFilter.matches(entry.sessionID) {
+				continue
+			}
+			clusterMatched++
+			itemSimilarity := float32(0)
+			if entry.invNorm != 0 {
+				itemSimilarity = dotProduct(entry.vector, unitQuery) * entry.invNorm
+			}
+			score := itemSimilarity*expressionVectorItemWeight + clusterScoreWeighted
+			hits = append(hits, ExpressionVectorHit{
+				ID:      id,
+				Score:   score,
+				Vector:  entry.vector,
+				invNorm: entry.invNorm,
+			})
+		}
+		if clusterMatched == 0 {
 			continue
 		}
 		selectedClusters++
-		pool = append(pool, members...)
-		if selectedClusters >= effectiveClusterPool && len(pool) >= effectiveLimit {
+		if selectedClusters >= effectiveClusterPool && len(hits) >= effectiveLimit {
 			break
 		}
 	}
-	if len(pool) == 0 {
+	s.mu.RUnlock()
+	if len(hits) == 0 {
 		return nil
 	}
 
-	hits := make([]ExpressionVectorHit, 0, len(pool))
-	for _, entry := range pool {
-		clusterID := state.labels[entry.id]
-		itemSimilarity := float32(0)
-		if denom := vectorL2Norm(entry.vector) * queryNorm; denom != 0 {
-			itemSimilarity = dotProduct(entry.vector, query) / denom
-		}
-		score := itemSimilarity*expressionVectorItemWeight + clusterScores[clusterID]*expressionVectorClusterWeight
-		hits = append(hits, ExpressionVectorHit{
-			ID:     entry.id,
-			Score:  score,
-			Vector: append([]float32(nil), entry.vector...),
-		})
-	}
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
@@ -167,11 +217,12 @@ func (s *InMemoryExpressionVectorStore) clusterStateFor(entries []expressionVect
 			nextLabels[entry.id] = selectNearestExpressionVectorCluster(entry.vector, s.clusterState.centers)
 		}
 		if nextLabels != nil {
-			s.clusterState = &expressionVectorClusterState{
-				labels:    nextLabels,
-				centers:   s.clusterState.centers,
-				dimension: s.clusterState.dimension,
-			}
+			s.clusterState = newExpressionVectorClusterStateWithInvNorms(
+				nextLabels,
+				s.clusterState.centers,
+				s.clusterState.centerInvNorms,
+				s.clusterState.dimension,
+			)
 		}
 		return s.clusterState
 	}
@@ -219,26 +270,111 @@ func (s *InMemoryExpressionVectorStore) assignClusterIncrementally(id uint, vect
 	if s == nil || id == 0 || len(vector) == 0 {
 		return
 	}
+	s.assignClustersIncrementally([]expressionVectorClusterSample{{id: id, vector: vector}})
+}
+
+// assignClustersIncrementally 批量增量挂入最近簇中心，仅拷贝一次标签表并按簇写时复制倒排索引
+func (s *InMemoryExpressionVectorStore) assignClustersIncrementally(samples []expressionVectorClusterSample) {
+	if s == nil || len(samples) == 0 {
+		return
+	}
 	s.clusterMu.Lock()
 	defer s.clusterMu.Unlock()
-	if s.clusterDirty || s.clusterState == nil || len(s.clusterState.centers) == 0 || s.clusterState.dimension != len(vector) {
+	if s.clusterDirty || s.clusterState == nil || len(s.clusterState.centers) == 0 {
 		s.clusterDirty = true
 		return
 	}
-	nextLabels := make(map[uint]int, len(s.clusterState.labels)+1)
-	for existingID, label := range s.clusterState.labels {
+	old := s.clusterState
+	for _, sample := range samples {
+		if sample.id == 0 || len(sample.vector) == 0 {
+			continue
+		}
+		if len(sample.vector) != old.dimension {
+			s.clusterDirty = true
+			return
+		}
+	}
+	finalClusters := make(map[uint]int, len(samples))
+	for _, sample := range samples {
+		if sample.id == 0 || len(sample.vector) == 0 {
+			continue
+		}
+		finalClusters[sample.id] = selectNearestExpressionVectorCluster(sample.vector, old.centers)
+	}
+	if len(finalClusters) == 0 {
+		return
+	}
+	removed := make(map[int]map[uint]struct{})
+	added := make(map[int][]uint)
+	changed := false
+	for id, newCluster := range finalClusters {
+		oldCluster, existed := old.labels[id]
+		if existed && oldCluster == newCluster {
+			continue
+		}
+		changed = true
+		if existed {
+			bucket := removed[oldCluster]
+			if bucket == nil {
+				bucket = make(map[uint]struct{})
+				removed[oldCluster] = bucket
+			}
+			bucket[id] = struct{}{}
+		}
+		added[newCluster] = append(added[newCluster], id)
+	}
+	if !changed {
+		return
+	}
+	nextLabels := make(map[uint]int, len(old.labels)+len(finalClusters))
+	for existingID, label := range old.labels {
 		nextLabels[existingID] = label
 	}
-	nextLabels[id] = selectNearestExpressionVectorCluster(vector, s.clusterState.centers)
+	for id, newCluster := range finalClusters {
+		nextLabels[id] = newCluster
+	}
+	nextMembers := make(map[int][]uint, len(old.clusterMembers)+len(added))
+	for cid, members := range old.clusterMembers {
+		rem := removed[cid]
+		add := added[cid]
+		if len(rem) == 0 && len(add) == 0 {
+			nextMembers[cid] = members
+			continue
+		}
+		updated := make([]uint, 0, len(members)-len(rem)+len(add))
+		for _, memberID := range members {
+			if _, drop := rem[memberID]; !drop {
+				updated = append(updated, memberID)
+			}
+		}
+		updated = append(updated, add...)
+		if len(updated) > 0 {
+			nextMembers[cid] = updated
+		}
+	}
+	for cid, add := range added {
+		if _, exists := old.clusterMembers[cid]; !exists && len(add) > 0 {
+			nextMembers[cid] = add
+		}
+	}
 	s.clusterState = &expressionVectorClusterState{
-		labels:    nextLabels,
-		centers:   s.clusterState.centers,
-		dimension: s.clusterState.dimension,
+		labels:         nextLabels,
+		clusterMembers: nextMembers,
+		centers:        old.centers,
+		centerInvNorms: old.centerInvNorms,
+		dimension:      old.dimension,
 	}
 }
 
 func (s *InMemoryExpressionVectorStore) removeClusterEntry(id uint) {
 	if s == nil || id == 0 {
+		return
+	}
+	s.removeClusterEntries([]uint{id})
+}
+
+func (s *InMemoryExpressionVectorStore) removeClusterEntries(ids []uint) {
+	if s == nil || len(ids) == 0 {
 		return
 	}
 	s.clusterMu.Lock()
@@ -247,24 +383,65 @@ func (s *InMemoryExpressionVectorStore) removeClusterEntry(id uint) {
 		s.clusterDirty = true
 		return
 	}
-	if _, ok := s.clusterState.labels[id]; !ok {
+	old := s.clusterState
+	removed := make(map[int]map[uint]struct{})
+	dropIDs := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		oldCluster, ok := old.labels[id]
+		if !ok {
+			continue
+		}
+		if _, seen := dropIDs[id]; seen {
+			continue
+		}
+		dropIDs[id] = struct{}{}
+		bucket := removed[oldCluster]
+		if bucket == nil {
+			bucket = make(map[uint]struct{})
+			removed[oldCluster] = bucket
+		}
+		bucket[id] = struct{}{}
+	}
+	if len(dropIDs) == 0 {
 		return
 	}
-	if len(s.clusterState.labels) <= 1 {
+	if len(old.labels) <= len(dropIDs) {
 		s.clusterState = nil
 		s.clusterDirty = true
 		return
 	}
-	nextLabels := make(map[uint]int, len(s.clusterState.labels)-1)
-	for existingID, label := range s.clusterState.labels {
-		if existingID != id {
+	nextLabels := make(map[uint]int, len(old.labels)-len(dropIDs))
+	for existingID, label := range old.labels {
+		if _, drop := dropIDs[existingID]; !drop {
 			nextLabels[existingID] = label
 		}
 	}
+	nextMembers := make(map[int][]uint, len(old.clusterMembers))
+	for cid, members := range old.clusterMembers {
+		rem := removed[cid]
+		if len(rem) == 0 {
+			nextMembers[cid] = members
+			continue
+		}
+		updated := make([]uint, 0, len(members)-len(rem))
+		for _, memberID := range members {
+			if _, drop := rem[memberID]; !drop {
+				updated = append(updated, memberID)
+			}
+		}
+		if len(updated) > 0 {
+			nextMembers[cid] = updated
+		}
+	}
 	s.clusterState = &expressionVectorClusterState{
-		labels:    nextLabels,
-		centers:   s.clusterState.centers,
-		dimension: s.clusterState.dimension,
+		labels:         nextLabels,
+		clusterMembers: nextMembers,
+		centers:        old.centers,
+		centerInvNorms: old.centerInvNorms,
+		dimension:      old.dimension,
 	}
 }
 
@@ -285,19 +462,20 @@ func buildExpressionVectorClusters(entries []expressionVectorClusterSample) *exp
 		return nil
 	}
 	entries = filtered
-	vectors := make([][]float32, len(entries))
-	norms := make([]float32, len(entries))
+	rows := len(entries)
+	flat := make([]float32, rows*dimension)
 	for index, entry := range entries {
-		vectors[index] = entry.vector
-		norms[index] = pythonRowL2Norm(entry.vector)
+		norm := pythonRowL2Norm(entry.vector)
+		normalizeRowInto(flat[index*dimension:(index+1)*dimension], entry.vector, norm)
 	}
-	clusterCount := chooseExpressionVectorClusterCount(len(entries), 0)
-	centers := initializeClusterCenters(vectors, norms, clusterCount)
-	labels := make([]int, len(vectors))
+	clusterCount := chooseExpressionVectorClusterCount(rows, 0)
+	centers := initializeClusterCentersNormalized(flat, rows, dimension, clusterCount)
+	labels := make([]int, rows)
+	nextLabels := make([]int, rows)
 	for iteration := 0; iteration < 100; iteration++ {
-		nextLabels := assignClusterLabels(vectors, norms, centers)
-		repairEmptyClusterLabels(nextLabels, vectors, norms, centers)
-		nextCenters := buildClusterCenters(vectors, norms, nextLabels, centers)
+		assignClusterLabelsNormalized(flat, rows, dimension, centers, nextLabels)
+		repairEmptyClusterLabelsNormalized(nextLabels, flat, rows, dimension, centers)
+		nextCenters := buildClusterCentersNormalized(flat, rows, dimension, nextLabels, centers)
 		converged := true
 		for index := range labels {
 			if labels[index] != nextLabels[index] {
@@ -305,57 +483,76 @@ func buildExpressionVectorClusters(entries []expressionVectorClusterSample) *exp
 				break
 			}
 		}
-		labels = nextLabels
+		labels, nextLabels = nextLabels, labels
 		centers = nextCenters
 		if converged {
 			break
 		}
 	}
-	state := &expressionVectorClusterState{
-		labels:    make(map[uint]int, len(entries)),
-		centers:   centers,
-		dimension: len(entries[0].vector),
-	}
+	labelsMap := make(map[uint]int, rows)
 	for index, entry := range entries {
-		state.labels[entry.id] = labels[index]
+		labelsMap[entry.id] = labels[index]
 	}
-	return state
+	return newExpressionVectorClusterState(labelsMap, centers, dimension)
+}
+
+func normalizeVectorsFlat(vectors [][]float32, norms []float32, dim int) []float32 {
+	rows := len(vectors)
+	flat := make([]float32, rows*dim)
+	for index, vector := range vectors {
+		normalizeRowInto(flat[index*dim:(index+1)*dim], vector, norms[index])
+	}
+	return flat
 }
 
 // initializeClusterCenters 对齐 Python _run_kmeans 的 k-means++ 初始化
 // 使用 numpy PCG64 seed 20260621，首中心 rng.integers(n)，后续按距离概率 rng.choice
 func initializeClusterCenters(vectors [][]float32, norms []float32, clusterCount int) [][]float32 {
-	indices := initializeClusterCenterIndices(vectors, norms, clusterCount)
+	if len(vectors) == 0 || clusterCount <= 0 {
+		return nil
+	}
+	dim := len(vectors[0])
+	flat := normalizeVectorsFlat(vectors, norms, dim)
+	return initializeClusterCentersNormalized(flat, len(vectors), dim, clusterCount)
+}
+
+func initializeClusterCentersNormalized(flat []float32, rows, dim, clusterCount int) [][]float32 {
+	indices := initializeClusterCenterIndicesNormalized(flat, rows, dim, clusterCount)
 	centers := make([][]float32, 0, len(indices))
 	for _, index := range indices {
-		centers = append(centers, normalizeVectorWithNorm(vectors[index], norms[index]))
+		start := index * dim
+		center := make([]float32, dim)
+		copy(center, flat[start:start+dim])
+		centers = append(centers, center)
 	}
 	return centers
 }
 
-func initializeClusterCenterIndices(vectors [][]float32, norms []float32, clusterCount int) []int {
-	if len(vectors) == 0 || clusterCount <= 0 {
+func initializeClusterCenterIndicesNormalized(flat []float32, rows, dim, clusterCount int) []int {
+	if rows == 0 || clusterCount <= 0 {
 		return nil
 	}
-	if clusterCount > len(vectors) {
-		clusterCount = len(vectors)
+	if clusterCount > rows {
+		clusterCount = rows
 	}
 	if clusterCount <= 1 {
 		return []int{0}
 	}
 	rng := newExpressionVectorPCG64(20260621)
-	first := int(rng.bounded32(uint32(len(vectors) - 1)))
+	first := int(rng.bounded32(uint32(rows - 1)))
 	indices := make([]int, 0, clusterCount)
 	indices = append(indices, first)
-	centerBuf := make([]float32, len(vectors[first]))
-	normalizeRowInto(centerBuf, vectors[first], norms[first])
-	closestDistances := make([]float32, len(vectors))
-	for index, vector := range vectors {
-		closestDistances[index] = max(1-dotProductNormalizedRow(vector, norms[index], centerBuf), 0)
+	center := flat[first*dim : (first+1)*dim]
+	closestDistances := make([]float32, rows)
+	for index := 0; index < rows; index++ {
+		row := flat[index*dim : (index+1)*dim]
+		closestDistances[index] = max(1-dotProduct(row, center), 0)
 	}
 	closestDistances[first] = 0
-	selected := make([]bool, len(vectors))
+	selected := make([]bool, rows)
 	selected[first] = true
+	probabilities := make([]float32, rows)
+	cdf := make([]float32, rows)
 	for len(indices) < clusterCount {
 		totalDistance := float32(0)
 		for _, distance := range closestDistances {
@@ -365,27 +562,26 @@ func initializeClusterCenterIndices(vectors [][]float32, norms []float32, cluste
 		if totalDistance <= 0 {
 			nextIndex = firstUnselectedVector(selected)
 		} else {
-			probabilities := make([]float32, len(closestDistances))
 			for index, distance := range closestDistances {
 				probabilities[index] = distance / totalDistance
 			}
-			nextIndex = expressionVectorChoice(rng, probabilities)
+			nextIndex = expressionVectorChoiceInto(rng, probabilities, cdf)
 			if selected[nextIndex] {
 				nextIndex = firstUnselectedVector(selected)
 			}
 		}
 		indices = append(indices, nextIndex)
 		selected[nextIndex] = true
-		normalizeRowInto(centerBuf, vectors[nextIndex], norms[nextIndex])
-		for index, vector := range vectors {
-			distance := max(1-dotProductNormalizedRow(vector, norms[index], centerBuf), 0)
-			if distance < closestDistances[index] {
-				closestDistances[index] = distance
-			}
-		}
-		for index := range selected {
+		center = flat[nextIndex*dim : (nextIndex+1)*dim]
+		for index := 0; index < rows; index++ {
 			if selected[index] {
 				closestDistances[index] = 0
+				continue
+			}
+			row := flat[index*dim : (index+1)*dim]
+			distance := max(1-dotProduct(row, center), 0)
+			if distance < closestDistances[index] {
+				closestDistances[index] = distance
 			}
 		}
 	}
@@ -401,10 +597,9 @@ func firstUnselectedVector(selected []bool) int {
 	return 0
 }
 
-// expressionVectorChoice 对齐 numpy rng.choice(n, p=probabilities)
+// expressionVectorChoiceInto 对齐 numpy rng.choice(n, p=probabilities)
 // cdf 按 float32 顺序累加并归一化，u 为 float64
-func expressionVectorChoice(rng *expressionVectorPCG64, probabilities []float32) int {
-	cdf := make([]float32, len(probabilities))
+func expressionVectorChoiceInto(rng *expressionVectorPCG64, probabilities, cdf []float32) int {
 	var sum float32
 	for index, probability := range probabilities {
 		sum += probability
@@ -425,12 +620,21 @@ func expressionVectorChoice(rng *expressionVectorPCG64, probabilities []float32)
 
 func assignClusterLabels(vectors [][]float32, norms []float32, centers [][]float32) []int {
 	labels := make([]int, len(vectors))
+	if len(vectors) == 0 {
+		return labels
+	}
+	rowBuf := make([]float32, len(vectors[0]))
 	for index, vector := range vectors {
 		norm := norms[index]
+		row := vector
+		if norm != 0 && norm != 1 {
+			normalizeRowInto(rowBuf, vector, norm)
+			row = rowBuf
+		}
 		bestCluster := 0
 		bestScore := float32(math.Inf(-1))
 		for clusterID, center := range centers {
-			score := dotProductNormalizedRow(vector, norm, center)
+			score := dotProduct(row, center)
 			if score > bestScore {
 				bestScore = score
 				bestCluster = clusterID
@@ -439,6 +643,22 @@ func assignClusterLabels(vectors [][]float32, norms []float32, centers [][]float
 		labels[index] = bestCluster
 	}
 	return labels
+}
+
+func assignClusterLabelsNormalized(flat []float32, rows, dim int, centers [][]float32, dst []int) {
+	for index := 0; index < rows; index++ {
+		row := flat[index*dim : (index+1)*dim]
+		bestCluster := 0
+		bestScore := float32(math.Inf(-1))
+		for clusterID, center := range centers {
+			score := dotProduct(row, center)
+			if score > bestScore {
+				bestScore = score
+				bestCluster = clusterID
+			}
+		}
+		dst[index] = bestCluster
+	}
 }
 
 func repairEmptyClusterLabels(labels []int, vectors [][]float32, norms []float32, centers [][]float32) {
@@ -473,41 +693,131 @@ func repairEmptyClusterLabels(labels []int, vectors [][]float32, norms []float32
 	}
 }
 
-func buildClusterCenters(vectors [][]float32, norms []float32, labels []int, previous [][]float32) [][]float32 {
-	centers := make([][]float32, len(previous))
+func repairEmptyClusterLabelsNormalized(labels []int, flat []float32, rows, dim int, centers [][]float32) {
+	counts := make([]int, len(centers))
+	for _, label := range labels {
+		if label >= 0 && label < len(counts) {
+			counts[label]++
+		}
+	}
 	for clusterID := range centers {
-		center := make([]float32, len(vectors[0]))
-		members := 0
-		for index, label := range labels {
-			if label != clusterID {
+		if counts[clusterID] > 0 {
+			continue
+		}
+		donorIndex := -1
+		donorScore := float32(math.Inf(1))
+		for index := 0; index < rows; index++ {
+			label := labels[index]
+			if counts[label] <= 1 {
 				continue
 			}
-			members++
-			norm := norms[index]
-			if norm != 0 {
-				for dimension, value := range vectors[index] {
-					center[dimension] += value / norm
-				}
-			} else {
-				for dimension, value := range vectors[index] {
-					center[dimension] += value
-				}
+			score := dotProduct(flat[index*dim:(index+1)*dim], centers[label])
+			if score < donorScore {
+				donorScore = score
+				donorIndex = index
 			}
 		}
-		if members == 0 {
+		if donorIndex < 0 {
+			continue
+		}
+		counts[labels[donorIndex]]--
+		labels[donorIndex] = clusterID
+		counts[clusterID]++
+	}
+}
+
+func buildClusterCenters(vectors [][]float32, norms []float32, labels []int, previous [][]float32) [][]float32 {
+	clusterCount := len(previous)
+	centers := make([][]float32, clusterCount)
+	if len(vectors) == 0 {
+		for clusterID := range centers {
+			centers[clusterID] = append([]float32(nil), previous[clusterID]...)
+		}
+		return centers
+	}
+	members := make([]int, clusterCount)
+	dim := len(vectors[0])
+	for index, label := range labels {
+		if label < 0 || label >= clusterCount {
+			continue
+		}
+		center := centers[label]
+		if center == nil {
+			center = make([]float32, dim)
+			centers[label] = center
+		}
+		members[label]++
+		norm := norms[index]
+		if norm != 0 && norm != 1 {
+			for dimension, value := range vectors[index] {
+				center[dimension] += value / norm
+			}
+		} else {
+			for dimension, value := range vectors[index] {
+				center[dimension] += value
+			}
+		}
+	}
+	for clusterID := range centers {
+		if members[clusterID] == 0 {
 			centers[clusterID] = append([]float32(nil), previous[clusterID]...)
 			continue
 		}
+		center := centers[clusterID]
+		invCount := float32(members[clusterID])
 		for dimension := range center {
-			center[dimension] /= float32(members)
+			center[dimension] /= invCount
 		}
-		centers[clusterID] = normalizeVectorCenter(center)
+		if norm := pythonCenterL2Norm(center); norm != 0 {
+			for dimension, value := range center {
+				center[dimension] = value / norm
+			}
+		}
+	}
+	return centers
+}
+
+func buildClusterCentersNormalized(flat []float32, rows, dim int, labels []int, previous [][]float32) [][]float32 {
+	clusterCount := len(previous)
+	centers := make([][]float32, clusterCount)
+	members := make([]int, clusterCount)
+	for index := 0; index < rows; index++ {
+		label := labels[index]
+		if label < 0 || label >= clusterCount {
+			continue
+		}
+		center := centers[label]
+		if center == nil {
+			center = make([]float32, dim)
+			centers[label] = center
+		}
+		members[label]++
+		row := flat[index*dim : (index+1)*dim]
+		for dimension, value := range row {
+			center[dimension] += value
+		}
+	}
+	for clusterID := range centers {
+		if members[clusterID] == 0 {
+			centers[clusterID] = append([]float32(nil), previous[clusterID]...)
+			continue
+		}
+		center := centers[clusterID]
+		count := float32(members[clusterID])
+		for dimension := range center {
+			center[dimension] /= count
+		}
+		if norm := pythonCenterL2Norm(center); norm != 0 {
+			for dimension, value := range center {
+				center[dimension] = value / norm
+			}
+		}
 	}
 	return centers
 }
 
 func dotProductNormalizedRow(row []float32, norm float32, unit []float32) float32 {
-	if norm == 0 {
+	if norm == 0 || norm == 1 {
 		return dotProduct(row, unit)
 	}
 	var sum float32
@@ -518,7 +828,7 @@ func dotProductNormalizedRow(row []float32, norm float32, unit []float32) float3
 }
 
 func normalizeRowInto(dst, row []float32, norm float32) {
-	if norm == 0 {
+	if norm == 0 || norm == 1 {
 		copy(dst, row)
 		return
 	}

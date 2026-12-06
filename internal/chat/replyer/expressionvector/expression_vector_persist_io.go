@@ -85,20 +85,30 @@ func (s *PersistentExpressionVectorStore) loadLocked() error {
 	s.forceClusterRebuild = false
 	s.persistedMetadata = [32]byte{}
 	s.persistedVectors = [32]byte{}
+	s.hasPersistedMetadata = false
+	s.hasPersistedVectors = false
+	s.persistedMetaCompact = false
+	s.persistedUpdatedAt = ""
+	s.persistedVectorsFile = ""
+	s.persistedArrayShapes = nil
+	s.metaDirty = true
+	s.vectorsDirty = true
 	if !legacyInline && payload.Version == expressionVectorIndexFileVersion && payload.VectorsFile != "" {
-		arrays := make(map[string]expressionVectorArray, len(s.profiles)*2)
+		shapes := make(map[string][2]int, len(s.profiles)*2)
 		for _, profile := range s.profiles {
-			arrays[profile.metadata.VectorsKey] = profile.vectors
-			arrays[profile.metadata.ClusterCentersKey] = profile.clusterCenters
+			shapes[profile.metadata.VectorsKey] = [2]int{profile.vectors.rows, profile.vectors.cols}
+			shapes[profile.metadata.ClusterCentersKey] = [2]int{profile.clusterCenters.rows, profile.clusterCenters.cols}
 		}
 		s.persistedMetadata, err = expressionVectorMetadataDigest(payload)
 		if err != nil {
 			return err
 		}
-		s.persistedVectors, err = expressionVectorArraysDigest(arrays)
-		if err != nil {
-			return err
-		}
+		s.persistedArrayShapes = shapes
+		s.hasPersistedMetadata = true
+		s.hasPersistedVectors = true
+		s.persistedMetaCompact = true
+		s.metaDirty = false
+		s.vectorsDirty = false
 	}
 	if err := s.loadEmbeddingFailuresFileLocked(); err != nil {
 		return err
@@ -122,6 +132,14 @@ func (s *PersistentExpressionVectorStore) resetLocked() {
 	s.vectorViews.Unlock()
 	s.persistedMetadata = [32]byte{}
 	s.persistedVectors = [32]byte{}
+	s.hasPersistedMetadata = false
+	s.hasPersistedVectors = false
+	s.persistedMetaCompact = false
+	s.persistedUpdatedAt = ""
+	s.persistedVectorsFile = ""
+	s.persistedArrayShapes = nil
+	s.metaDirty = true
+	s.vectorsDirty = true
 	s.generatedAt = ""
 	s.activeMarker = ""
 	s.profiles = make(map[string]*expressionVectorProfileState)
@@ -439,6 +457,7 @@ func firstNonEmptyExpressionVectorText(values ...string) string {
 
 func normalizeExpressionVectorArray(array expressionVectorArray, label string) (expressionVectorArray, error) {
 	out := expressionVectorArray{rows: array.rows, cols: array.cols, data: make([][]float32, array.rows)}
+	slab := make([]float32, array.rows*array.cols)
 	for row := 0; row < array.rows; row++ {
 		vector := array.row(row)
 		norm := float64(0)
@@ -449,7 +468,8 @@ func normalizeExpressionVectorArray(array expressionVectorArray, label string) (
 		if norm <= 0 {
 			return expressionVectorArray{}, fmt.Errorf("表达向量索引 %s 包含零向量，无法用于余弦检索", label)
 		}
-		normalized := make([]float32, array.cols)
+		start := row * array.cols
+		normalized := slab[start : start+array.cols : start+array.cols]
 		for column, value := range vector {
 			normalized[column] = float32(float64(value) / norm)
 		}
@@ -539,7 +559,8 @@ func (s *PersistentExpressionVectorStore) saveLocked() error {
 	}
 	activeProfile.clusterCenters = expressionVectorArray{rows: len(centers), cols: dimension, data: centers}
 	activeProfile.expressions = items
-	if err := s.writeExpressionVectorIndexLocked(activeMarker, now); err != nil {
+	vectorsDirty := s.vectorsDirty || len(changed) > 0 || rebuildReason != "" || s.forceClusterRebuild || !s.hasPersistedVectors
+	if err := s.writeExpressionVectorIndexLocked(activeMarker, now, vectorsDirty); err != nil {
 		return err
 	}
 	s.mem.SetClusterState(labels, centers, dimension)
@@ -598,7 +619,7 @@ func (s *PersistentExpressionVectorStore) ensureActiveMarker(dimension int) stri
 	return marker
 }
 
-func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activeMarker, now string) error {
+func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activeMarker, now string, vectorsDirty bool) error {
 	markers := make([]string, 0, len(s.profiles))
 	for marker := range s.profiles {
 		markers = append(markers, marker)
@@ -660,33 +681,41 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		ClusterMaintenance:      s.clusterMaintenance,
 		EmbeddingProfile:        s.embeddingProfile,
 	}
-	metadataDigest, err := expressionVectorMetadataDigest(payload)
-	if err != nil {
-		return err
+	shapes := make(map[string][2]int, len(arrays))
+	for key, arr := range arrays {
+		shapes[key] = [2]int{arr.rows, arr.cols}
 	}
-	vectorsDigest, err := expressionVectorArraysDigest(arrays)
-	if err != nil {
-		return err
+	if !s.hasPersistedVectors || !expressionVectorArrayShapesEqual(shapes, s.persistedArrayShapes) {
+		vectorsDirty = true
 	}
 	_, vectorsErr := os.Stat(s.vectorsFile)
-	reuseVectors := vectorsErr == nil && vectorsDigest == s.persistedVectors
-	if reuseVectors && metadataDigest == s.persistedMetadata {
+	reuseVectors := !vectorsDirty && s.vectorsFile != "" && vectorsErr == nil
+	if reuseVectors && !s.metaDirty && s.hasPersistedMetadata {
 		if _, err := os.Stat(s.path); err == nil {
-			s.removeEmbeddingFailuresFileLocked()
-			return nil
+			unchanged, err := s.isPersistedMetadataUnchangedLocked(payload, activeMarker)
+			if err != nil {
+				return err
+			}
+			if unchanged {
+				s.removeEmbeddingFailuresFileLocked()
+				return nil
+			}
 		}
 	}
 	nextVectorsPath := s.vectorsFile
+	nextVectorsDigest := s.persistedVectors
 	var backing *expressionVectorMapping
 	var mappedVectors map[string]expressionVectorArray
 	var mappingErr error
 	committed := false
 	if !reuseVectors {
+		var err error
 		nextVectorsPath, err = expressionVectorVersionedVectorsPath(s.path)
 		if err != nil {
 			return err
 		}
-		if err := writeExpressionVectorNPZ(nextVectorsPath, arrays); err != nil {
+		nextVectorsDigest, err = writeExpressionVectorNPZWithDigest(nextVectorsPath, arrays)
+		if err != nil {
 			return err
 		}
 		backing, mappedVectors, mappingErr = mapWrittenExpressionVectors(nextVectorsPath, s.profiles)
@@ -699,6 +728,7 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 	}
 	payload.VectorsFile = filepath.Base(nextVectorsPath)
 	if filepath.Clean(filepath.Dir(nextVectorsPath)) != filepath.Clean(filepath.Dir(s.path)) {
+		var err error
 		payload.VectorsFile, err = filepath.Abs(nextVectorsPath)
 		if err != nil {
 			return err
@@ -712,8 +742,16 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 		return err
 	}
 	committed = true
-	s.persistedMetadata = metadataDigest
-	s.persistedVectors = vectorsDigest
+	s.persistedMetadata = sha256.Sum256(encoded)
+	s.persistedVectors = nextVectorsDigest
+	s.persistedUpdatedAt = now
+	s.persistedVectorsFile = payload.VectorsFile
+	s.persistedArrayShapes = shapes
+	s.persistedMetaCompact = false
+	s.hasPersistedMetadata = true
+	s.hasPersistedVectors = true
+	s.metaDirty = false
+	s.vectorsDirty = false
 	if !reuseVectors && mappingErr == nil {
 		s.vectorViews.Lock()
 		for marker, vectors := range mappedVectors {
@@ -725,6 +763,9 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 			entry, ok := s.mem.entries[item.ID]
 			if ok {
 				entry.vector = active.vectors.row(item.VectorIndex)
+				if entry.invNorm == 0 {
+					entry.invNorm = vectorInvNorm(entry.vector)
+				}
 				s.mem.entries[item.ID] = entry
 			}
 		}
@@ -744,6 +785,44 @@ func (s *PersistentExpressionVectorStore) writeExpressionVectorIndexLocked(activ
 	return nil
 }
 
+func expressionVectorArrayShapesEqual(left, right map[string][2]int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for key, shape := range left {
+		if other, ok := right[key]; !ok || other != shape {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *PersistentExpressionVectorStore) isPersistedMetadataUnchangedLocked(payload persistentExpressionVectorFile, activeMarker string) (bool, error) {
+	if s.persistedMetaCompact {
+		digest, err := expressionVectorMetadataDigest(payload)
+		if err != nil {
+			return false, err
+		}
+		return digest == s.persistedMetadata, nil
+	}
+	checkPayload := payload
+	checkPayload.UpdatedAt = s.persistedUpdatedAt
+	checkPayload.VectorsFile = s.persistedVectorsFile
+	checkProfiles := slices.Clone(payload.EmbeddingProfiles)
+	for i := range checkProfiles {
+		if checkProfiles[i].Marker == activeMarker {
+			checkProfiles[i].UpdatedAt = s.persistedUpdatedAt
+			checkProfiles[i].LastUsedAt = s.persistedUpdatedAt
+		}
+	}
+	checkPayload.EmbeddingProfiles = checkProfiles
+	encoded, err := sonic.ConfigStd.MarshalIndent(checkPayload, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	return sha256.Sum256(encoded) == s.persistedMetadata, nil
+}
+
 // Timestamps assigned by Save and the NPZ filename do not describe index contents.
 func expressionVectorMetadataDigest(payload persistentExpressionVectorFile) ([32]byte, error) {
 	payload.UpdatedAt = ""
@@ -758,21 +837,4 @@ func expressionVectorMetadataDigest(payload persistentExpressionVectorFile) ([32
 		return [32]byte{}, err
 	}
 	return sha256.Sum256(encoded), nil
-}
-
-func expressionVectorArraysDigest(arrays map[string]expressionVectorArray) ([32]byte, error) {
-	hash := sha256.New()
-	keys := make([]string, 0, len(arrays))
-	for key := range arrays {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	buffer := make([]byte, 32*1024)
-	for _, key := range keys {
-		_, _ = fmt.Fprintf(hash, "%d:%s", len(key), key)
-		if err := writeExpressionVectorNPY(hash, arrays[key], buffer); err != nil {
-			return [32]byte{}, err
-		}
-	}
-	return [32]byte(hash.Sum(nil)), nil
 }

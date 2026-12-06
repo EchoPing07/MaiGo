@@ -8,7 +8,10 @@ import (
 	"unicode/utf8"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+const highFrequencyUpsertBatchSize = 200
 
 // MergeHighFrequencyTerms 对齐 _merge_high_frequency_terms：
 // 同一聊天内按规范化词条合并计数，重排后裁剪到 maxTerms
@@ -30,8 +33,10 @@ func (s *GORMStore) MergeHighFrequencyTerms(ctx context.Context, chatID string, 
 			return err
 		}
 		records := make([]*HighFrequencyTerm, 0, len(rows)+len(terms))
+		origByID := make(map[uint]HighFrequencyTerm, len(rows))
 		for index := range rows {
 			row := rows[index]
+			origByID[row.ID] = row
 			records = append(records, &row)
 		}
 		byTerm := make(map[string]int, len(records))
@@ -63,26 +68,6 @@ func (s *GORMStore) MergeHighFrequencyTerms(ctx context.Context, chatID string, 
 			merged++
 		}
 		kept, removed := rerankHighFrequencyRecords(records, maxTerms)
-		totalOccurrence := 0
-		totalMessage := 0
-		for _, record := range kept {
-			totalOccurrence += record.OccurrenceCount
-			totalMessage += record.MessageCount
-		}
-		for index, record := range kept {
-			record.Rank = index + 1
-			record.Frequency = ratio(record.OccurrenceCount, totalOccurrence)
-			record.MessageFrequency = ratio(record.MessageCount, totalMessage)
-			if record.ID == 0 {
-				if err := tx.Create(record).Error; err != nil {
-					return err
-				}
-				continue
-			}
-			if err := tx.Save(record).Error; err != nil {
-				return err
-			}
-		}
 		removedIDs := make([]uint, 0, len(removed))
 		for _, record := range removed {
 			if record.ID != 0 {
@@ -90,7 +75,46 @@ func (s *GORMStore) MergeHighFrequencyTerms(ctx context.Context, chatID string, 
 			}
 		}
 		if len(removedIDs) > 0 {
-			if err := tx.Delete(&HighFrequencyTerm{}, removedIDs).Error; err != nil {
+			for start := 0; start < len(removedIDs); start += highFrequencyUpsertBatchSize {
+				end := min(start+highFrequencyUpsertBatchSize, len(removedIDs))
+				if err := tx.Delete(&HighFrequencyTerm{}, removedIDs[start:end]).Error; err != nil {
+					return err
+				}
+			}
+		}
+		totalOccurrence := 0
+		totalMessage := 0
+		for _, record := range kept {
+			totalOccurrence += record.OccurrenceCount
+			totalMessage += record.MessageCount
+		}
+		toCreate := make([]*HighFrequencyTerm, 0)
+		toUpdate := make([]*HighFrequencyTerm, 0, len(kept))
+		for index, record := range kept {
+			record.Rank = index + 1
+			record.Frequency = ratio(record.OccurrenceCount, totalOccurrence)
+			record.MessageFrequency = ratio(record.MessageCount, totalMessage)
+			if record.ID == 0 {
+				toCreate = append(toCreate, record)
+				continue
+			}
+			if orig, exists := origByID[record.ID]; !exists || highFrequencyRecordChanged(orig, *record) {
+				toUpdate = append(toUpdate, record)
+			}
+		}
+		if len(toCreate) > 0 {
+			if err := tx.CreateInBatches(toCreate, highFrequencyUpsertBatchSize).Error; err != nil {
+				return err
+			}
+		}
+		if len(toUpdate) > 0 {
+			if err := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "id"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"term", "rank", "occurrence_count", "message_count",
+					"frequency", "message_frequency", "updated_at",
+				}),
+			}).CreateInBatches(toUpdate, highFrequencyUpsertBatchSize).Error; err != nil {
 				return err
 			}
 		}
@@ -100,6 +124,16 @@ func (s *GORMStore) MergeHighFrequencyTerms(ctx context.Context, chatID string, 
 		return 0, err
 	}
 	return merged, nil
+}
+
+func highFrequencyRecordChanged(orig, cur HighFrequencyTerm) bool {
+	return orig.Term != cur.Term ||
+		orig.Rank != cur.Rank ||
+		orig.OccurrenceCount != cur.OccurrenceCount ||
+		orig.MessageCount != cur.MessageCount ||
+		orig.Frequency != cur.Frequency ||
+		orig.MessageFrequency != cur.MessageFrequency ||
+		!orig.UpdatedAt.Equal(cur.UpdatedAt)
 }
 
 // rerankHighFrequencyRecords 对齐 _rerank_high_frequency_records 的排序与裁剪

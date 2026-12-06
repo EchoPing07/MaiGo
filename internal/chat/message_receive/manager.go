@@ -11,6 +11,8 @@ import (
 	"MaiGo/internal/chat/session"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // SessionContext 对齐 MaiBot SessionContext
@@ -473,7 +475,7 @@ func (m *ChatManager) ResolveSessionsByTarget(ctx context.Context, platform, tar
 	}
 	m.mu.RUnlock()
 	if m.repo != nil {
-		rows, err := m.repo.LoadAll(ctx)
+		rows, err := m.loadSessionsByTarget(ctx, platform, targetID, chatType)
 		if err != nil {
 			zap.L().Error("按目标解析聊天流失败",
 				zap.String("platform", platform),
@@ -482,6 +484,7 @@ func (m *ChatManager) ResolveSessionsByTarget(ctx context.Context, platform, tar
 				zap.Error(err))
 			return nil, err
 		}
+		var newlyLoaded []*BotChatSession
 		for index := range rows {
 			row := rows[index]
 			if strings.TrimSpace(row.Platform) != platform || !recordMatchesTarget(&row, targetID, chatType) {
@@ -491,13 +494,18 @@ func (m *ChatManager) ResolveSessionsByTarget(ctx context.Context, platform, tar
 				continue
 			}
 			session := sessionFromRecord(row)
+			newlyLoaded = append(newlyLoaded, session)
+			matched[session.SessionID()] = session
+		}
+		if len(newlyLoaded) > 0 {
 			m.mu.Lock()
-			m.sessions[session.SessionID()] = session
-			if last := m.lastMessages[session.SessionID()]; last != nil {
-				session.SetContext(last)
+			for _, session := range newlyLoaded {
+				m.sessions[session.SessionID()] = session
+				if last := m.lastMessages[session.SessionID()]; last != nil {
+					session.SetContext(last)
+				}
 			}
 			m.mu.Unlock()
-			matched[session.SessionID()] = session
 		}
 	}
 	out := make([]*BotChatSession, 0, len(matched))
@@ -506,6 +514,29 @@ func (m *ChatManager) ResolveSessionsByTarget(ctx context.Context, platform, tar
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].SessionID() < out[j].SessionID() })
 	return out, nil
+}
+
+func (m *ChatManager) loadSessionsByTarget(ctx context.Context, platform, targetID, chatType string) ([]chatsession.Record, error) {
+	if gormRepo, ok := m.repo.(*GormSessionRepository); ok {
+		if gormRepo == nil || gormRepo.db == nil {
+			return nil, nil
+		}
+		var rows []chatsession.Record
+		q := gormRepo.db.WithContext(ctx).Where("platform = ?", platform)
+		switch chatType {
+		case "group":
+			q = q.Where("group_id = ?", targetID)
+		case "private":
+			q = q.Where("user_id = ? AND trim(coalesce(group_id, '')) = ''", targetID)
+		default:
+			return nil, nil
+		}
+		if err := q.Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		return rows, nil
+	}
+	return m.repo.LoadAll(ctx)
 }
 
 // ResolveSessionIDsByTarget 返回目标对应的 session_id 集合
@@ -521,22 +552,48 @@ func (m *ChatManager) ResolveSessionIDsByTarget(ctx context.Context, platform, t
 	return out, nil
 }
 
+const sessionSaveBatchSize = 200
+
 // SaveAllSessions 保存全部内存会话
 func (m *ChatManager) SaveAllSessions(ctx context.Context) error {
-	if m == nil {
+	if m == nil || m.repo == nil {
 		return nil
 	}
 	m.mu.RLock()
-	sessions := make([]*BotChatSession, 0, len(m.sessions))
+	records := make([]chatsession.Record, 0, len(m.sessions))
 	for _, session := range m.sessions {
-		sessions = append(sessions, session)
+		if session == nil {
+			continue
+		}
+		record := session.Record
+		record.ID = 0
+		records = append(records, record)
 	}
 	m.mu.RUnlock()
-	for _, session := range sessions {
-		m.mu.Lock()
-		err := m.saveLocked(ctx, session)
-		m.mu.Unlock()
+	if len(records) == 0 {
+		return nil
+	}
+	if gormRepo, ok := m.repo.(*GormSessionRepository); ok {
+		if gormRepo == nil || gormRepo.db == nil {
+			return nil
+		}
+		err := gormRepo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return tx.Omit("id").Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "session_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"last_active_timestamp", "user_id", "user_nickname", "user_cardname",
+					"group_id", "group_name", "account_id", "scope",
+				}),
+			}).CreateInBatches(records, sessionSaveBatchSize).Error
+		})
 		if err != nil {
+			zap.L().Error("保存会话记录到数据库时发生错误", zap.Error(err))
+			return err
+		}
+		return nil
+	}
+	for i := range records {
+		if err := m.repo.Save(ctx, &records[i]); err != nil {
 			zap.L().Error("保存会话记录到数据库时发生错误", zap.Error(err))
 			return err
 		}

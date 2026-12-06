@@ -4,20 +4,32 @@ import "strings"
 
 // levenshteinDistance 对齐 MaiBot person_info 内编辑距离实现
 func levenshteinDistance(a, b string) int {
-	left := []rune(a)
-	right := []rune(b)
+	return levenshteinRunes([]rune(a), []rune(b))
+}
+
+func levenshteinRunes(left, right []rune) int {
 	if len(left) < len(right) {
 		left, right = right, left
 	}
-	if len(right) == 0 {
+	n := len(right)
+	if n == 0 {
 		return len(left)
 	}
-	prev := make([]int, len(right)+1)
-	for j := range prev {
+	rowLen := n + 1
+	var prevStack, curStack [64]int
+	var prev, cur []int
+	if rowLen <= len(prevStack) {
+		prev = prevStack[:rowLen]
+		cur = curStack[:rowLen]
+	} else {
+		buf := make([]int, rowLen*2)
+		prev = buf[:rowLen]
+		cur = buf[rowLen:]
+	}
+	for j := 0; j < rowLen; j++ {
 		prev[j] = j
 	}
 	for i, c1 := range left {
-		cur := make([]int, len(right)+1)
 		cur[0] = i + 1
 		for j, c2 := range right {
 			cost := 1
@@ -29,9 +41,9 @@ func levenshteinDistance(a, b string) int {
 			sub := prev[j] + cost
 			cur[j+1] = min3(ins, del, sub)
 		}
-		prev = cur
+		prev, cur = cur, prev
 	}
-	return prev[len(right)]
+	return prev[n]
 }
 
 func min3(a, b, c int) int {
@@ -54,10 +66,12 @@ func emotionSimilarity(label, candidate string) float64 {
 	if label == candidate {
 		return 1
 	}
-	dist := levenshteinDistance(label, candidate)
-	maxLen := len([]rune(label))
-	if n := len([]rune(candidate)); n > maxLen {
-		maxLen = n
+	left := []rune(label)
+	right := []rune(candidate)
+	dist := levenshteinRunes(left, right)
+	maxLen := len(left)
+	if len(right) > maxLen {
+		maxLen = len(right)
 	}
 	if maxLen == 0 {
 		return 0

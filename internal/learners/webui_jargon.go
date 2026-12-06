@@ -105,12 +105,21 @@ func normalizeJargonCreatedBy(createdBy JargonCreatedBy) JargonCreatedBy {
 	}
 }
 
-func (s *gormWebUIStore) jargonRow(ctx context.Context, row Jargon) JargonWebUIRow {
-	order, _, _ := parseSessionCountsOrdered(row.SessionIDDict)
-	names := s.ChatNames(ctx, order)
+func sharingGroupNameMap(ctx context.Context) map[string]string {
+	groups := services.ListSharingGroups(ctx)
+	names := make(map[string]string, len(groups))
+	for _, group := range groups {
+		if _, exists := names[group.ID]; !exists {
+			names[group.ID] = group.Name
+		}
+	}
+	return names
+}
+
+func buildJargonRow(row Jargon, order []string, chatNamesByID, groupNames map[string]string) JargonWebUIRow {
 	chatNames := make([]string, 0, len(order))
 	for _, id := range order {
-		if name := names[id]; name != "" {
+		if name := chatNamesByID[id]; name != "" {
 			chatNames = append(chatNames, name)
 		} else {
 			chatNames = append(chatNames, truncateSessionID(id))
@@ -139,14 +148,18 @@ func (s *gormWebUIStore) jargonRow(ctx context.Context, row Jargon) JargonWebUIR
 	}
 	switch row.ScopeKind {
 	case "chat":
-		item.ScopeName = s.ChatName(ctx, row.ScopeID)
-	case "group":
-		item.ScopeName = "已删除共享组"
-		for _, group := range services.ListSharingGroups(ctx) {
-			if group.ID == row.ScopeID {
-				item.ScopeName = group.Name
-				break
+		if scopeID := strings.TrimSpace(row.ScopeID); scopeID != "" {
+			if name := chatNamesByID[scopeID]; name != "" {
+				item.ScopeName = name
+			} else {
+				item.ScopeName = truncateSessionID(scopeID)
 			}
+		}
+	case "group":
+		if name, ok := groupNames[row.ScopeID]; ok {
+			item.ScopeName = name
+		} else {
+			item.ScopeName = "已删除共享组"
 		}
 	case "global":
 		item.ScopeName = "通用词库"
@@ -164,6 +177,22 @@ func (s *gormWebUIStore) jargonRow(ctx context.Context, row Jargon) JargonWebUIR
 		item.IsJargon = &value
 	}
 	return item
+}
+
+func (s *gormWebUIStore) jargonRow(ctx context.Context, row Jargon) JargonWebUIRow {
+	order, _, _ := parseSessionCountsOrdered(row.SessionIDDict)
+	sessionIDs := order
+	if row.ScopeKind == "chat" && strings.TrimSpace(row.ScopeID) != "" {
+		sessionIDs = make([]string, 0, len(order)+1)
+		sessionIDs = append(sessionIDs, order...)
+		sessionIDs = append(sessionIDs, row.ScopeID)
+	}
+	names := s.ChatNames(ctx, sessionIDs)
+	var groupNames map[string]string
+	if row.ScopeKind == "group" {
+		groupNames = sharingGroupNameMap(ctx)
+	}
+	return buildJargonRow(row, order, names, groupNames)
 }
 
 func jargonStatus(row Jargon) string {
@@ -334,26 +363,52 @@ func (s *gormWebUIStore) ListJargonRows(ctx context.Context, q JargonWebUIQuery)
 		if err := query.Find(&allRows).Error; err != nil {
 			return nil, 0, err
 		}
-		versions := s.jargonRows(ctx, allRows)
-		grouped := make([]JargonWebUIRow, 0, len(versions))
-		indices := make(map[string]int, len(versions))
-		for _, row := range versions {
+		rawGroups := make([][]Jargon, 0, len(allRows))
+		indices := make(map[string]int, len(allRows))
+		for _, row := range allRows {
 			key := strings.ToLower(strings.TrimSpace(row.Content))
 			if index, exists := indices[key]; exists {
-				grouped[index].ScopeIDs = append(grouped[index].ScopeIDs, row.ID)
-				grouped[index].ScopeVersions = append(grouped[index].ScopeVersions, row)
-				grouped[index].MeaningCount++
+				rawGroups[index] = append(rawGroups[index], row)
 				continue
 			}
-			indices[key] = len(grouped)
-			row.ScopeIDs = []int64{row.ID}
-			row.ScopeVersions = []JargonWebUIRow{row}
-			row.MeaningCount = 1
-			grouped = append(grouped, row)
+			indices[key] = len(rawGroups)
+			rawGroups = append(rawGroups, []Jargon{row})
 		}
-		start := min((page-1)*size, len(grouped))
-		end := min(start+size, len(grouped))
-		return grouped[start:end], len(grouped), nil
+		totalGroups := len(rawGroups)
+		start := min((page-1)*size, totalGroups)
+		end := min(start+size, totalGroups)
+		pageGroups := rawGroups[start:end]
+		pageRowCount := 0
+		for _, group := range pageGroups {
+			pageRowCount += len(group)
+		}
+		pageRawRows := make([]Jargon, 0, pageRowCount)
+		for _, group := range pageGroups {
+			pageRawRows = append(pageRawRows, group...)
+		}
+		enriched := s.jargonRows(ctx, pageRawRows)
+		grouped := make([]JargonWebUIRow, 0, len(pageGroups))
+		offset := 0
+		for _, group := range pageGroups {
+			groupRows := enriched[offset : offset+len(group)]
+			offset += len(group)
+			head := groupRows[0]
+			firstVersion := head
+			firstVersion.ScopeIDs = []int64{head.ID}
+			scopeIDs := make([]int64, len(groupRows))
+			scopeVersions := make([]JargonWebUIRow, len(groupRows))
+			scopeIDs[0] = head.ID
+			scopeVersions[0] = firstVersion
+			for i := 1; i < len(groupRows); i++ {
+				scopeIDs[i] = groupRows[i].ID
+				scopeVersions[i] = groupRows[i]
+			}
+			head.ScopeIDs = scopeIDs
+			head.ScopeVersions = scopeVersions
+			head.MeaningCount = len(groupRows)
+			grouped = append(grouped, head)
+		}
+		return grouped, totalGroups, nil
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
@@ -367,29 +422,29 @@ func (s *gormWebUIStore) ListJargonRows(ctx context.Context, q JargonWebUIQuery)
 }
 
 func (s *gormWebUIStore) jargonRows(ctx context.Context, rows []Jargon) []JargonWebUIRow {
+	if len(rows) == 0 {
+		return []JargonWebUIRow{}
+	}
 	sessionIDs := make([]string, 0, len(rows))
 	orderedIDs := make([][]string, len(rows))
+	hasGroupScope := false
 	for index, row := range rows {
 		orderedIDs[index], _, _ = parseSessionCountsOrdered(row.SessionIDDict)
 		sessionIDs = append(sessionIDs, orderedIDs[index]...)
+		if row.ScopeKind == "chat" && strings.TrimSpace(row.ScopeID) != "" {
+			sessionIDs = append(sessionIDs, row.ScopeID)
+		} else if row.ScopeKind == "group" {
+			hasGroupScope = true
+		}
 	}
 	names := s.ChatNames(ctx, sessionIDs)
-	items := make([]JargonWebUIRow, 0, len(rows))
+	var groupNames map[string]string
+	if hasGroupScope {
+		groupNames = sharingGroupNameMap(ctx)
+	}
+	items := make([]JargonWebUIRow, len(rows))
 	for index, row := range rows {
-		item := s.jargonRow(ctx, row)
-		item.SessionIDs = orderedIDs[index]
-		item.ChatNames = make([]string, 0, len(item.SessionIDs))
-		for _, id := range item.SessionIDs {
-			if name := names[id]; name != "" {
-				item.ChatNames = append(item.ChatNames, name)
-			} else {
-				item.ChatNames = append(item.ChatNames, truncateSessionID(id))
-			}
-		}
-		if len(item.ChatNames) > 0 {
-			item.ChatName = item.ChatNames[0]
-		}
-		items = append(items, item)
+		items[index] = buildJargonRow(row, orderedIDs[index], names, groupNames)
 	}
 	return items
 }

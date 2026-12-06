@@ -107,12 +107,20 @@ const (
 // Go 侧以 Python 兼容的 npz 数据层提供同一检索语义，索引文件路径来自
 // expression.expression_vector_index_path
 type PersistentExpressionVectorStore struct {
-	persistedMetadata [32]byte
-	persistedVectors  [32]byte
-	mem               *InMemoryExpressionVectorStore
-	path              string
-	generatedAt       string
-	mu                sync.Mutex
+	persistedMetadata    [32]byte
+	persistedVectors     [32]byte
+	hasPersistedMetadata bool
+	hasPersistedVectors  bool
+	persistedMetaCompact bool
+	metaDirty            bool
+	vectorsDirty         bool
+	persistedUpdatedAt   string
+	persistedVectorsFile string
+	persistedArrayShapes map[string][2]int
+	mem                  *InMemoryExpressionVectorStore
+	path                 string
+	generatedAt          string
+	mu                   sync.Mutex
 	// vectorViews keeps the current mapped rows valid during a query.
 	vectorViews        sync.RWMutex
 	activeMarker       string
@@ -195,13 +203,18 @@ func (s *PersistentExpressionVectorStore) UpsertExpression(meta ExpressionVector
 	s.upsertExpressions([]ExpressionBackfillSuccess{{Meta: meta, Vector: vector}}, nil)
 }
 
+// UpsertMany 批量写入带表达元数据的向量并只落盘一次
+func (s *PersistentExpressionVectorStore) UpsertMany(batch []ExpressionBackfillSuccess) {
+	s.upsertExpressions(batch, nil)
+}
+
 func (s *PersistentExpressionVectorStore) upsertExpressions(batch []ExpressionBackfillSuccess, refresh func(*ExpressionVectorMetadata) bool) {
 	if s == nil || len(batch) == 0 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	valid := make([]ExpressionBackfillSuccess, 0, len(batch))
 	for _, item := range batch {
 		if item.Meta.ID == 0 || len(item.Vector) == 0 {
 			continue
@@ -209,13 +222,17 @@ func (s *PersistentExpressionVectorStore) upsertExpressions(batch []ExpressionBa
 		if refresh != nil && !refresh(&item.Meta) {
 			continue
 		}
-		s.mem.UpsertExpression(item.Meta, item.Vector)
-		s.markClusterChangeLocked(item.Meta.ID)
-		changed = true
+		valid = append(valid, item)
 	}
-	if !changed {
+	if len(valid) == 0 {
 		return
 	}
+	s.mem.UpsertMany(valid)
+	for _, item := range valid {
+		s.markClusterChangeLocked(item.Meta.ID)
+	}
+	s.metaDirty = true
+	s.vectorsDirty = true
 	if err := s.saveLocked(); err != nil {
 		zap.L().Warn("表达向量索引落盘失败",
 			zap.String("path", s.path),
@@ -250,11 +267,13 @@ func (s *PersistentExpressionVectorStore) RemoveMany(ids []uint) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.mem.RemoveMany(unique)
 	for _, id := range unique {
-		s.mem.Remove(id)
 		s.removeExpressionStateLocked(id)
 		s.markClusterChangeLocked(id)
 	}
+	s.metaDirty = true
+	s.vectorsDirty = true
 	if err := s.saveLocked(); err != nil {
 		zap.L().Warn("表达向量索引落盘失败",
 			zap.String("path", s.path),
@@ -296,8 +315,12 @@ func (s *PersistentExpressionVectorStore) Scored(query []float32, filter Express
 		return nil
 	}
 	s.vectorViews.RLock()
-	defer s.vectorViews.RUnlock()
-	return s.mem.Scored(query, filter)
+	hits := s.mem.Scored(query, filter)
+	if s.vectorBacking != nil {
+		detachExpressionVectorHits(hits)
+	}
+	s.vectorViews.RUnlock()
+	return hits
 }
 
 // ClusterScored 委托内存索引的聚类召回
@@ -306,8 +329,12 @@ func (s *PersistentExpressionVectorStore) ClusterScored(query []float32, filter 
 		return nil
 	}
 	s.vectorViews.RLock()
-	defer s.vectorViews.RUnlock()
-	return s.mem.ClusterScored(query, filter, clusterPoolSize, limit)
+	hits := s.mem.ClusterScored(query, filter, clusterPoolSize, limit)
+	if s.vectorBacking != nil {
+		detachExpressionVectorHits(hits)
+	}
+	s.vectorViews.RUnlock()
+	return hits
 }
 
 // expressionVectorFingerprint 对齐 expression_vector_index.expression_fingerprint
@@ -370,6 +397,8 @@ func persistentExpressionClusters(items []persistentExpressionVector) []persiste
 
 var _ ExpressionVectorStore = (*PersistentExpressionVectorStore)(nil)
 var _ expressionVectorMetadataStore = (*PersistentExpressionVectorStore)(nil)
+var _ expressionVectorBatchUpserter = (*PersistentExpressionVectorStore)(nil)
+var _ expressionVectorBatchUpserter = (*InMemoryExpressionVectorStore)(nil)
 
 // ExpressionVectorIndexStatus WebUI 需要的索引状态快照
 type ExpressionVectorIndexStatus struct {
@@ -419,6 +448,7 @@ func BackfillExpressionVectorIndex(ctx context.Context, reg Port) (written int, 
 		if err != nil {
 			return written, err
 		}
+		batch := make([]ExpressionBackfillSuccess, 0, len(rows))
 		for _, rec := range rows {
 			if rec.ID == 0 {
 				continue
@@ -437,17 +467,22 @@ func BackfillExpressionVectorIndex(ctx context.Context, reg Port) (written int, 
 			if err != nil || len(vector) == 0 {
 				continue
 			}
-			modifiedBy := rec.ModifiedBy
-			UpsertExpressionVector(reg.ExpressionVectors(), ExpressionVectorMetadata{
-				ID:         rec.ID,
-				SessionID:  rec.SessionID,
-				Situation:  situation,
-				Style:      style,
-				Count:      rec.Count,
-				Checked:    rec.Checked,
-				ModifiedBy: modifiedBy,
-			}, vector)
-			written++
+			batch = append(batch, ExpressionBackfillSuccess{
+				Meta: ExpressionVectorMetadata{
+					ID:         rec.ID,
+					SessionID:  rec.SessionID,
+					Situation:  situation,
+					Style:      style,
+					Count:      rec.Count,
+					Checked:    rec.Checked,
+					ModifiedBy: rec.ModifiedBy,
+				},
+				Vector: vector,
+			})
+		}
+		if len(batch) > 0 {
+			UpsertExpressionVectors(reg.ExpressionVectors(), batch)
+			written += len(batch)
 		}
 		if page*pageSize >= total || len(rows) == 0 {
 			break

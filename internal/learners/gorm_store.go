@@ -36,7 +36,13 @@ func (s *GORMStore) UpsertExpression(ctx context.Context, rec ExpressionRecord) 
 
 	// 同 session 找 style+situation 完全一致项，对齐 expression_learner._find_similar_expression
 	var rows []Expression
-	if err := s.db.WithContext(ctx).Where("session_id IS NOT DISTINCT FROM ?", nullableSessionID(sessionKey)).Find(&rows).Error; err != nil {
+	query := s.db.WithContext(ctx).Where("style IN ?", []string{normalizedStyle, "使用" + normalizedStyle})
+	if sessionKey == "" {
+		query = query.Where("session_id IS NULL")
+	} else {
+		query = query.Where("session_id = ?", sessionKey)
+	}
+	if err := query.Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {

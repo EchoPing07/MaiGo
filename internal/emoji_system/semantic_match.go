@@ -31,6 +31,10 @@ import (
 const (
 	emojiSemanticIndexRelativePath = "data/emoji_semantic_index.sqlite3"
 	emojiSemanticBackfillBatch     = 4
+	emojiSemanticMaxDBs            = 4
+	emojiSemanticMaxAxisLabels     = 8
+	emojiSemanticMaxVectorMatrices = 4
+	emojiSemanticMaxVectorBytes    = 64 << 20
 )
 
 var (
@@ -41,6 +45,11 @@ var (
 	emojiSemanticPendingMu         sync.Mutex
 	emojiSemanticBackfillCursor    int
 	emojiSemanticBackfillMu        sync.Mutex
+
+	emojiSemanticStoresMu sync.Mutex
+	emojiSemanticStores   = map[string]*emojiSemanticStore{}
+	emojiSemanticStoreUse = map[string]uint64{}
+	emojiSemanticStoreSeq uint64
 )
 
 // EmojiTags 表情包的情绪标签与画面标签
@@ -109,127 +118,383 @@ func emojiSemanticIndexPath() string {
 	return filepath.FromSlash(emojiSemanticIndexRelativePath)
 }
 
-func openEmojiSemanticIndex() (*sql.DB, error) {
-	path := emojiSemanticIndexPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
+type cachedEmojiTag struct {
+	tags         EmojiTags
+	contentLabel string
+	emotionLabel string
+	hasContent   bool
+	hasEmotion   bool
+}
+
+func makeCachedEmojiTag(tags EmojiTags) cachedEmojiTag {
+	entry := cachedEmojiTag{
+		tags:       tags,
+		hasContent: len(tags.ContentTags) > 0,
+		hasEmotion: len(tags.EmotionTags) > 0,
 	}
-	db, err := sqlite.Open(path)
+	if entry.hasContent {
+		entry.contentLabel = strings.Join(tags.ContentTags, "、")
+	}
+	if entry.hasEmotion {
+		entry.emotionLabel = strings.Join(tags.EmotionTags, "、")
+	}
+	return entry
+}
+
+func (c cachedEmojiTag) labelForAxis(axis string) string {
+	switch axis {
+	case "content":
+		return c.contentLabel
+	case "emotion":
+		return c.emotionLabel
+	default:
+		return ""
+	}
+}
+
+func cloneEmojiTags(tags EmojiTags) EmojiTags {
+	var out EmojiTags
+	if tags.EmotionTags != nil {
+		out.EmotionTags = make([]string, len(tags.EmotionTags))
+		copy(out.EmotionTags, tags.EmotionTags)
+	}
+	if tags.ContentTags != nil {
+		out.ContentTags = make([]string, len(tags.ContentTags))
+		copy(out.ContentTags, tags.ContentTags)
+	}
+	return out
+}
+
+type emojiVectorMatrixKey struct {
+	axisKey  string
+	modelKey string
+}
+
+type emojiVectorMatrix struct {
+	labels        []string
+	labelIdx      map[string]int
+	dim           int
+	vectors       []float64
+	extra         map[string][]float64
+	invalidLabels map[string]struct{}
+	bytes         int64
+}
+
+type emojiMatrixCacheEntry struct {
+	key      emojiVectorMatrixKey
+	matrix   *emojiVectorMatrix
+	lastUsed uint64
+}
+
+type emojiLabelsCacheEntry struct {
+	axisKey  string
+	labels   map[string]struct{}
+	lastUsed uint64
+}
+
+type emojiSemanticStore struct {
+	mu          sync.Mutex
+	path        string
+	db          *sql.DB
+	fileInfo    os.FileInfo
+	dataVersion int64
+	writeGen    uint64
+	accessSeq   uint64
+
+	tagsValid bool
+	tags      map[string]cachedEmojiTag
+
+	labelsCache   map[string]*emojiLabelsCacheEntry
+	matricesCache map[emojiVectorMatrixKey]*emojiMatrixCacheEntry
+	matrixBytes   int64
+}
+
+func currentEmojiSemanticStore() *emojiSemanticStore {
+	cleanPath := filepath.Clean(emojiSemanticIndexPath())
+	emojiSemanticStoresMu.Lock()
+	store, ok := emojiSemanticStores[cleanPath]
+	var evicted []*emojiSemanticStore
+	if !ok {
+		store = &emojiSemanticStore{
+			path:          cleanPath,
+			labelsCache:   map[string]*emojiLabelsCacheEntry{},
+			matricesCache: map[emojiVectorMatrixKey]*emojiMatrixCacheEntry{},
+		}
+		emojiSemanticStores[cleanPath] = store
+		for len(emojiSemanticStores) > emojiSemanticMaxDBs {
+			var oldestPath string
+			var oldestSeq uint64
+			first := true
+			for p := range emojiSemanticStores {
+				if p == cleanPath {
+					continue
+				}
+				seq := emojiSemanticStoreUse[p]
+				if first || seq < oldestSeq {
+					oldestPath = p
+					oldestSeq = seq
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			evicted = append(evicted, emojiSemanticStores[oldestPath])
+			delete(emojiSemanticStores, oldestPath)
+			delete(emojiSemanticStoreUse, oldestPath)
+		}
+	}
+	emojiSemanticStoreSeq++
+	emojiSemanticStoreUse[cleanPath] = emojiSemanticStoreSeq
+	emojiSemanticStoresMu.Unlock()
+
+	for _, old := range evicted {
+		old.mu.Lock()
+		old.closeLocked()
+		old.mu.Unlock()
+	}
+	return store
+}
+
+func (s *emojiSemanticStore) invalidateCachesLocked() {
+	s.tagsValid = false
+	s.tags = nil
+	s.labelsCache = map[string]*emojiLabelsCacheEntry{}
+	s.matricesCache = map[emojiVectorMatrixKey]*emojiMatrixCacheEntry{}
+	s.matrixBytes = 0
+}
+
+func (s *emojiSemanticStore) closeLocked() {
+	if s.db != nil {
+		_ = s.db.Close()
+		s.db = nil
+	}
+	s.fileInfo = nil
+	s.dataVersion = 0
+	s.invalidateCachesLocked()
+}
+
+func (s *emojiSemanticStore) ensureOpenLocked(createIfMissing bool) (bool, error) {
+	info, statErr := os.Stat(s.path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			if s.db != nil {
+				s.closeLocked()
+			}
+			if !createIfMissing {
+				return false, nil
+			}
+		} else {
+			return false, statErr
+		}
+	} else if s.db != nil {
+		if s.fileInfo != nil && os.SameFile(s.fileInfo, info) {
+			var dv int64
+			if err := s.db.QueryRow(`PRAGMA data_version`).Scan(&dv); err == nil {
+				if dv != s.dataVersion {
+					s.invalidateCachesLocked()
+					s.dataVersion = dv
+				}
+				return true, nil
+			}
+		}
+		s.closeLocked()
+	}
+
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return false, err
+	}
+	db, err := sqlite.Open(s.path, "cache_size=-2048", "temp_store=MEMORY", "busy_timeout=5000")
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS vectors (
 		config TEXT, description TEXT, space TEXT, vector TEXT,
 		PRIMARY KEY (config, description, space)
 	)`); err != nil {
-		db.Close()
-		return nil, err
+		_ = db.Close()
+		return false, err
 	}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS emoji_tags (
 		image_hash TEXT PRIMARY KEY, tags TEXT NOT NULL
 	)`); err != nil {
-		db.Close()
-		return nil, err
+		_ = db.Close()
+		return false, err
 	}
-	return db, nil
+	var dv int64
+	if err := db.QueryRow(`PRAGMA data_version`).Scan(&dv); err != nil {
+		_ = db.Close()
+		return false, err
+	}
+	fileInfo, err := os.Stat(s.path)
+	if err != nil {
+		_ = db.Close()
+		return false, err
+	}
+	s.db = db
+	s.fileInfo = fileInfo
+	s.dataVersion = dv
+	s.invalidateCachesLocked()
+	return true, nil
 }
 
-func readEmojiSemanticIndex(configKey, space string) (map[string][]float64, error) {
-	path := emojiSemanticIndexPath()
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			return map[string][]float64{}, nil
+func (s *emojiSemanticStore) putLabelsLocked(axisKey string, labels map[string]struct{}) {
+	s.accessSeq++
+	s.labelsCache[axisKey] = &emojiLabelsCacheEntry{
+		axisKey:  axisKey,
+		labels:   labels,
+		lastUsed: s.accessSeq,
+	}
+	for len(s.labelsCache) > emojiSemanticMaxAxisLabels {
+		var oldestKey string
+		var oldestSeq uint64
+		first := true
+		for k, entry := range s.labelsCache {
+			if k == axisKey {
+				continue
+			}
+			if first || entry.lastUsed < oldestSeq {
+				oldestKey = k
+				oldestSeq = entry.lastUsed
+				first = false
+			}
 		}
-		return nil, err
+		if first {
+			break
+		}
+		delete(s.labelsCache, oldestKey)
 	}
-	db, err := openEmojiSemanticIndex()
-	if err != nil {
-		return nil, err
+}
+
+func (s *emojiSemanticStore) putMatrixLocked(key emojiVectorMatrixKey, mat *emojiVectorMatrix) {
+	if prev, ok := s.matricesCache[key]; ok {
+		s.matrixBytes -= prev.matrix.bytes
+		delete(s.matricesCache, key)
 	}
-	defer db.Close()
-	query := `SELECT description, vector FROM vectors WHERE config = ? AND space = ?`
-	args := []any{configKey, space}
-	if space == "" {
-		query = `SELECT DISTINCT description, '[]' FROM vectors WHERE config = ?`
-		args = []any{configKey}
+	s.accessSeq++
+	s.matricesCache[key] = &emojiMatrixCacheEntry{
+		key:      key,
+		matrix:   mat,
+		lastUsed: s.accessSeq,
 	}
-	rows, err := db.Query(query, args...)
+	s.matrixBytes += mat.bytes
+
+	for len(s.matricesCache) > emojiSemanticMaxVectorMatrices ||
+		(s.matrixBytes > emojiSemanticMaxVectorBytes && len(s.matricesCache) > 1) {
+		var oldestKey emojiVectorMatrixKey
+		var oldestSeq uint64
+		first := true
+		for k, entry := range s.matricesCache {
+			if k == key {
+				continue
+			}
+			if first || entry.lastUsed < oldestSeq {
+				oldestKey = k
+				oldestSeq = entry.lastUsed
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		s.matrixBytes -= s.matricesCache[oldestKey].matrix.bytes
+		delete(s.matricesCache, oldestKey)
+	}
+}
+
+func (s *emojiSemanticStore) loadMatrixLocked(key emojiVectorMatrixKey) (*emojiVectorMatrix, error) {
+	rows, err := s.db.Query(`SELECT description, vector FROM vectors WHERE config = ? AND space = ?`,
+		key.axisKey, key.modelKey)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string][]float64{}
+
+	mat := &emojiVectorMatrix{
+		labelIdx: map[string]int{},
+	}
+	var scratch []float64
 	for rows.Next() {
 		var label, encoded string
 		if err := rows.Scan(&label, &encoded); err != nil {
 			return nil, err
 		}
-		if space == "" {
-			out[label] = nil
+		scratch = scratch[:0]
+		if err := json.Unmarshal([]byte(encoded), &scratch); err != nil {
 			continue
 		}
-		var vector []float64
-		if err := json.Unmarshal([]byte(encoded), &vector); err != nil {
+		norm := vectorNorm(scratch)
+		if len(scratch) == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) || norm == 0 {
+			if mat.invalidLabels == nil {
+				mat.invalidLabels = map[string]struct{}{}
+			}
+			mat.invalidLabels[label] = struct{}{}
 			continue
 		}
-		out[label] = vector
-	}
-	return out, rows.Err()
-}
-
-func readEmojiSemanticIndexLabels(axisKey string) (map[string]struct{}, error) {
-	values, err := readEmojiSemanticIndex(axisKey, "")
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]struct{}, len(values))
-	for label := range values {
-		out[label] = struct{}{}
-	}
-	return out, nil
-}
-
-func saveEmojiSemanticVector(configKey, label, space string, vector []float64) error {
-	db, err := openEmojiSemanticIndex()
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	encoded, err := json.Marshal(vector)
-	if err != nil {
-		return err
-	}
-	_, err = db.Exec(`INSERT OR REPLACE INTO vectors(config, description, space, vector) VALUES(?,?,?,?)`,
-		configKey, label, space, string(encoded))
-	return err
-}
-
-func readEmojiTagsMap(emojiHash string) (map[string]EmojiTags, error) {
-	path := emojiSemanticIndexPath()
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			return map[string]EmojiTags{}, nil
+		if mat.dim == 0 {
+			mat.dim = len(scratch)
 		}
+		if len(scratch) != mat.dim {
+			if mat.extra == nil {
+				mat.extra = map[string][]float64{}
+			}
+			unit := make([]float64, len(scratch))
+			for i, v := range scratch {
+				unit[i] = v / norm
+			}
+			mat.extra[label] = unit
+			mat.bytes += int64(len(unit))*8 + int64(len(label)) + 48
+			continue
+		}
+		rowIdx := len(mat.labels)
+		mat.labels = append(mat.labels, label)
+		mat.labelIdx[label] = rowIdx
+		offset := len(mat.vectors)
+		need := offset + mat.dim
+		if cap(mat.vectors) < need {
+			newCap := cap(mat.vectors) * 2
+			if newCap < need {
+				newCap = need
+			}
+			grown := make([]float64, need, newCap)
+			copy(grown, mat.vectors)
+			mat.vectors = grown
+		} else {
+			mat.vectors = mat.vectors[:need]
+		}
+		dst := mat.vectors[offset:need]
+		for i, v := range scratch {
+			dst[i] = v / norm
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	db, err := openEmojiSemanticIndex()
+	mat.bytes += int64(cap(mat.vectors))*8 + int64(len(mat.labels))*64
+	return mat, nil
+}
+
+func (s *emojiSemanticStore) getTags() (map[string]cachedEmojiTag, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exists, err := s.ensureOpenLocked(false)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	query := `SELECT image_hash, tags FROM emoji_tags`
-	args := []any{}
-	if strings.TrimSpace(emojiHash) != "" {
-		query += ` WHERE image_hash = ?`
-		args = append(args, emojiHash)
+	if !exists {
+		return map[string]cachedEmojiTag{}, nil
 	}
-	rows, err := db.Query(query, args...)
+	if s.tagsValid {
+		return s.tags, nil
+	}
+	rows, err := s.db.Query(`SELECT image_hash, tags FROM emoji_tags`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]EmojiTags{}
+	out := map[string]cachedEmojiTag{}
 	for rows.Next() {
 		var hash, raw string
 		if err := rows.Scan(&hash, &raw); err != nil {
@@ -239,33 +504,169 @@ func readEmojiTagsMap(emojiHash string) (map[string]EmojiTags, error) {
 		if err := json.Unmarshal([]byte(raw), &tags); err != nil {
 			continue
 		}
-		out[hash] = tags
+		out[hash] = makeCachedEmojiTag(tags)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.tags = out
+	s.tagsValid = true
+	return out, nil
 }
 
-// GetEmojiTags 读取表情包的分组标签；未索引时返回 false
-func GetEmojiTags(emojiHash string) (EmojiTags, bool) {
-	tags, err := readEmojiTagsMap(strings.TrimSpace(emojiHash))
-	if err != nil {
-		return EmojiTags{}, false
-	}
-	value, ok := tags[strings.TrimSpace(emojiHash)]
-	return value, ok
-}
-
-func saveEmojiTags(emojiHash string, tags EmojiTags) error {
-	db, err := openEmojiSemanticIndex()
-	if err != nil {
+func (s *emojiSemanticStore) saveTags(emojiHash string, tags EmojiTags) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.ensureOpenLocked(true); err != nil {
 		return err
 	}
-	defer db.Close()
 	encoded, err := json.Marshal(tags)
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT OR REPLACE INTO emoji_tags(image_hash, tags) VALUES(?,?)`, emojiHash, string(encoded))
-	return err
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO emoji_tags(image_hash, tags) VALUES(?,?)`,
+		emojiHash, string(encoded)); err != nil {
+		return err
+	}
+	s.writeGen++
+	if s.tagsValid {
+		next := make(map[string]cachedEmojiTag, len(s.tags)+1)
+		for k, v := range s.tags {
+			next[k] = v
+		}
+		next[emojiHash] = makeCachedEmojiTag(cloneEmojiTags(tags))
+		s.tags = next
+	}
+	return nil
+}
+
+func (s *emojiSemanticStore) getAxisLabels(axisKey string) (map[string]struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exists, err := s.ensureOpenLocked(false)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return map[string]struct{}{}, nil
+	}
+	if entry, ok := s.labelsCache[axisKey]; ok {
+		s.accessSeq++
+		entry.lastUsed = s.accessSeq
+		return entry.labels, nil
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT description FROM vectors WHERE config = ?`, axisKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	labels := map[string]struct{}{}
+	for rows.Next() {
+		var label string
+		if err := rows.Scan(&label); err != nil {
+			return nil, err
+		}
+		labels[label] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.putLabelsLocked(axisKey, labels)
+	return labels, nil
+}
+
+func (s *emojiSemanticStore) getVectorMatrix(axisKey, modelKey string) (*emojiVectorMatrix, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exists, err := s.ensureOpenLocked(false)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return &emojiVectorMatrix{}, nil
+	}
+	key := emojiVectorMatrixKey{axisKey: axisKey, modelKey: modelKey}
+	if entry, ok := s.matricesCache[key]; ok {
+		s.accessSeq++
+		entry.lastUsed = s.accessSeq
+		return entry.matrix, nil
+	}
+	mat, err := s.loadMatrixLocked(key)
+	if err != nil {
+		return nil, err
+	}
+	if mat.bytes <= emojiSemanticMaxVectorBytes {
+		s.putMatrixLocked(key, mat)
+	}
+	return mat, nil
+}
+
+func (s *emojiSemanticStore) saveVector(axisKey, label, modelKey string, vector []float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.ensureOpenLocked(true); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(vector)
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO vectors(config, description, space, vector) VALUES(?,?,?,?)`,
+		axisKey, label, modelKey, string(encoded)); err != nil {
+		return err
+	}
+	s.writeGen++
+	if entry, ok := s.labelsCache[axisKey]; ok {
+		if _, exists := entry.labels[label]; !exists {
+			next := make(map[string]struct{}, len(entry.labels)+1)
+			for k := range entry.labels {
+				next[k] = struct{}{}
+			}
+			next[label] = struct{}{}
+			s.accessSeq++
+			entry.labels = next
+			entry.lastUsed = s.accessSeq
+		}
+	}
+	matKey := emojiVectorMatrixKey{axisKey: axisKey, modelKey: modelKey}
+	if prev, ok := s.matricesCache[matKey]; ok {
+		s.matrixBytes -= prev.matrix.bytes
+		delete(s.matricesCache, matKey)
+	}
+	return nil
+}
+
+func readEmojiSemanticIndexLabels(axisKey string) (map[string]struct{}, error) {
+	return currentEmojiSemanticStore().getAxisLabels(axisKey)
+}
+
+func readEmojiSemanticMatrix(axisKey, modelKey string) (*emojiVectorMatrix, error) {
+	return currentEmojiSemanticStore().getVectorMatrix(axisKey, modelKey)
+}
+
+func saveEmojiSemanticVector(configKey, label, space string, vector []float64) error {
+	return currentEmojiSemanticStore().saveVector(configKey, label, space, vector)
+}
+
+func getCachedEmojiTags() (map[string]cachedEmojiTag, error) {
+	return currentEmojiSemanticStore().getTags()
+}
+
+// GetEmojiTags 读取表情包的分组标签；未索引时返回 false
+func GetEmojiTags(emojiHash string) (EmojiTags, bool) {
+	tagsByHash, err := getCachedEmojiTags()
+	if err != nil {
+		return EmojiTags{}, false
+	}
+	entry, ok := tagsByHash[strings.TrimSpace(emojiHash)]
+	if !ok {
+		return EmojiTags{}, false
+	}
+	return cloneEmojiTags(entry.tags), true
+}
+
+func saveEmojiTags(emojiHash string, tags EmojiTags) error {
+	return currentEmojiSemanticStore().saveTags(emojiHash, tags)
 }
 
 type emojiSemanticEmbedding struct {
@@ -479,7 +880,7 @@ func BackfillEmojiIndex() {
 	if !canTag && configKey == "" {
 		return
 	}
-	tagsByHash, err := readEmojiTagsMap("")
+	tagsByHash, err := getCachedEmojiTags()
 	if err != nil {
 		zap.L().Warn("读取表情包分组标签失败", zap.Error(err))
 		return
@@ -510,13 +911,17 @@ func BackfillEmojiIndex() {
 	for offset := 0; offset < len(emojis); offset++ {
 		index := (cursor + offset) % len(emojis)
 		emoji := emojis[index]
-		tags, hasTags := tagsByHash[emoji.FileHash]
+		tagEntry, hasTags := tagsByHash[emoji.FileHash]
 		needsVectors := false
 		if hasTags && configKey != "" {
-			for axis, label := range tags.embeddingTexts() {
-				if _, ok := indexed[axis][label]; !ok {
+			if tagEntry.hasContent {
+				if _, ok := indexed["content"][tagEntry.contentLabel]; !ok {
 					needsVectors = true
-					break
+				}
+			}
+			if !needsVectors && tagEntry.hasEmotion {
+				if _, ok := indexed["emotion"][tagEntry.emotionLabel]; !ok {
+					needsVectors = true
 				}
 			}
 		}
@@ -555,7 +960,7 @@ func MatchEmojiDescription(ctx context.Context, emotion, sessionID, content stri
 	if configKey == "" {
 		return "", fmt.Errorf("未配置表情语义匹配所需的 Embedding 模型")
 	}
-	tagsByHash, err := readEmojiTagsMap("")
+	tagsByHash, err := getCachedEmojiTags()
 	if err != nil {
 		return "", err
 	}
@@ -563,15 +968,16 @@ func MatchEmojiDescription(ctx context.Context, emotion, sessionID, content stri
 	if mgr == nil {
 		return "", fmt.Errorf("表情包管理器未初始化")
 	}
-	candidates := map[string]map[string]string{}
-	emojisByHash := map[string]Emoji{}
-	for _, emoji := range mgr.pool() {
+	pool := mgr.pool()
+	candidates := make(map[string]cachedEmojiTag, len(pool))
+	emojisByHash := make(map[string]Emoji, len(pool))
+	for _, emoji := range pool {
 		emojisByHash[emoji.FileHash] = emoji
-		tags, ok := tagsByHash[emoji.FileHash]
+		tagEntry, ok := tagsByHash[emoji.FileHash]
 		if !ok {
 			continue
 		}
-		candidates[emoji.FileHash] = tags.embeddingTexts()
+		candidates[emoji.FileHash] = tagEntry
 	}
 	axes := make([]string, 0, len(queries))
 	for axis := range queries {
@@ -583,9 +989,8 @@ func MatchEmojiDescription(ctx context.Context, emotion, sessionID, content stri
 		if err != nil {
 			return "", err
 		}
-		for hash, values := range candidates {
-			label := values[axis]
-			if _, ok := labels[label]; !ok {
+		for hash, tagEntry := range candidates {
+			if _, ok := labels[tagEntry.labelForAxis(axis)]; !ok {
 				delete(candidates, hash)
 			}
 		}
@@ -615,23 +1020,14 @@ func MatchEmojiDescription(ctx context.Context, emotion, sessionID, content stri
 	for _, query := range results {
 		modelKey := semanticModelKey(embedding.resolved, query.result.Embedding, query.result.Model,
 			query.result.ModelIdentifier, query.result.APIProvider)
-		vectors, err := readEmojiSemanticIndex(emojiSemanticAxisKey(configKey, query.axis), modelKey)
+		mat, err := readEmojiSemanticMatrix(emojiSemanticAxisKey(configKey, query.axis), modelKey)
 		if err != nil {
 			return "", err
 		}
-		entries := make([][2]any, 0, len(totals))
-		for hash := range totals {
-			label := candidates[hash][query.axis]
-			vector, ok := vectors[label]
-			if !ok {
-				continue
-			}
-			entries = append(entries, [2]any{hash, vector})
-		}
-		if len(entries) == 0 {
+		scores, matchedCount, err := scoreEmojiCandidatesFromMatrix(query.result.Embedding, totals, candidates, query.axis, mat)
+		if matchedCount == 0 {
 			return "", fmt.Errorf("当前 Embedding 模型空间中没有已索引的可用表情包")
 		}
-		scores, err := scoreEmojiCandidates(query.result.Embedding, entries)
 		if err != nil {
 			return "", err
 		}
@@ -727,35 +1123,112 @@ func weightedEmojiIndex(weights []float64) int {
 	return 0
 }
 
-func scoreEmojiCandidates(query []float64, entries [][2]any) (map[string]float64, error) {
-	queryNorm := vectorNorm(query)
-	if math.IsNaN(queryNorm) || math.IsInf(queryNorm, 0) || queryNorm == 0 {
-		return nil, fmt.Errorf("表情包语义匹配没有有效向量")
+func scoreEmojiCandidatesFromMatrix(
+	query []float64,
+	totals map[string]float64,
+	candidates map[string]cachedEmojiTag,
+	axis string,
+	mat *emojiVectorMatrix,
+) (map[string]float64, int, error) {
+	if mat == nil {
+		return nil, 0, nil
 	}
-	scores := map[string]float64{}
-	for _, entry := range entries {
-		hash, _ := entry[0].(string)
-		vector, _ := entry[1].([]float64)
-		norm := vectorNorm(vector)
-		if len(vector) != len(query) || math.IsNaN(norm) || math.IsInf(norm, 0) || norm == 0 {
+	queryUnit, queryOK := normalizeVector(query)
+	scores := make(map[string]float64, len(totals))
+	matchedCount := 0
+	queryDim := len(queryUnit)
+	for hash := range totals {
+		label := candidates[hash].labelForAxis(axis)
+		if rowIdx, ok := mat.labelIdx[label]; ok {
+			matchedCount++
+			if queryOK && mat.dim == queryDim {
+				off := rowIdx * mat.dim
+				scores[hash] = dotProductFloat64(queryUnit, mat.vectors[off:off+mat.dim])
+			}
 			continue
 		}
-		var dot float64
-		for i := range query {
-			dot += query[i] * vector[i]
+		if mat.extra != nil {
+			if vec, ok := mat.extra[label]; ok {
+				matchedCount++
+				if queryOK && len(vec) == queryDim {
+					scores[hash] = dotProductFloat64(queryUnit, vec)
+				}
+				continue
+			}
 		}
-		scores[hash] = dot / (queryNorm * norm)
+		if mat.invalidLabels != nil {
+			if _, ok := mat.invalidLabels[label]; ok {
+				matchedCount++
+			}
+		}
 	}
-	if len(scores) == 0 {
-		return nil, fmt.Errorf("表情包语义匹配没有有效向量")
+	if matchedCount == 0 {
+		return nil, 0, nil
 	}
-	return scores, nil
+	if !queryOK || len(scores) == 0 {
+		return nil, matchedCount, fmt.Errorf("表情包语义匹配没有有效向量")
+	}
+	return scores, matchedCount, nil
+}
+
+func normalizeVector(vector []float64) ([]float64, bool) {
+	if len(vector) == 0 {
+		return nil, false
+	}
+	norm := vectorNorm(vector)
+	if math.IsNaN(norm) || math.IsInf(norm, 0) || norm == 0 {
+		return nil, false
+	}
+	unit := make([]float64, len(vector))
+	for i, value := range vector {
+		unit[i] = value / norm
+	}
+	return unit, true
+}
+
+func dotProductFloat64(a, b []float64) float64 {
+	n := len(a)
+	if n == 0 || len(b) < n {
+		return 0
+	}
+	_ = b[n-1]
+	var s0, s1, s2, s3, s4, s5, s6, s7 float64
+	i := 0
+	for ; i+7 < n; i += 8 {
+		s0 += a[i] * b[i]
+		s1 += a[i+1] * b[i+1]
+		s2 += a[i+2] * b[i+2]
+		s3 += a[i+3] * b[i+3]
+		s4 += a[i+4] * b[i+4]
+		s5 += a[i+5] * b[i+5]
+		s6 += a[i+6] * b[i+6]
+		s7 += a[i+7] * b[i+7]
+	}
+	sum := ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+	for ; i < n; i++ {
+		sum += a[i] * b[i]
+	}
+	return sum
 }
 
 func vectorNorm(vector []float64) float64 {
-	var sum float64
-	for _, value := range vector {
-		sum += value * value
+	n := len(vector)
+	if n == 0 {
+		return 0
+	}
+	var s0, s1, s2, s3 float64
+	i := 0
+	for ; i+3 < n; i += 4 {
+		v0, v1, v2, v3 := vector[i], vector[i+1], vector[i+2], vector[i+3]
+		s0 += v0 * v0
+		s1 += v1 * v1
+		s2 += v2 * v2
+		s3 += v3 * v3
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		v := vector[i]
+		sum += v * v
 	}
 	return math.Sqrt(sum)
 }

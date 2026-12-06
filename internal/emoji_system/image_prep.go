@@ -151,12 +151,23 @@ func imageToRGBA(src image.Image) *image.RGBA {
 // rgbaToGray 提取灰度像素，用于 MSE 比较
 func rgbaToGray(rgba *image.RGBA) []uint8 {
 	bounds := rgba.Bounds()
-	gray := make([]uint8, 0, bounds.Dx()*bounds.Dy())
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			r, g, b, _ := rgba.At(x, y).RGBA()
-			// 对齐 PIL 的 convert("RGB") 后按通道均值近似
-			gray = append(gray, uint8((r+g+b)/3>>8))
+	w := bounds.Dx()
+	h := bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return make([]uint8, 0)
+	}
+	gray := make([]uint8, w*h)
+	pix := rgba.Pix
+	stride := rgba.Stride
+	rowBytes := w * 4
+	for y := 0; y < h; y++ {
+		srcRow := pix[y*stride : y*stride+rowBytes]
+		dstRow := gray[y*w : (y+1)*w]
+		for x := 0; x < w; x++ {
+			off := x * 4
+			// 对齐 PIL 的 convert("RGB") 后按通道均值近似，与 color.RGBA.RGBA() 16 位扩展口径一致
+			sum := uint32(srcRow[off]) + uint32(srcRow[off+1]) + uint32(srcRow[off+2])
+			dstRow[x] = uint8((sum * 0x101 / 3) >> 8)
 		}
 	}
 	return gray
@@ -184,14 +195,51 @@ func resizeBilinear(src *image.RGBA, width, height int) *image.RGBA {
 	srcBounds := src.Bounds()
 	srcWidth := srcBounds.Dx()
 	srcHeight := srcBounds.Dy()
-	if srcWidth == 0 || srcHeight == 0 {
+	if srcWidth <= 0 || srcHeight <= 0 {
 		return dst
 	}
+	var xStack [512]int
+	var xOffsets []int
+	if width <= len(xStack) {
+		xOffsets = xStack[:width]
+	} else {
+		xOffsets = make([]int, width)
+	}
+	srcWidthF := float64(srcWidth)
+	widthF := float64(width)
+	for x := 0; x < width; x++ {
+		sx := int(float64(x) * srcWidthF / widthF)
+		if sx < 0 || sx >= srcWidth {
+			xOffsets[x] = -1
+		} else {
+			xOffsets[x] = sx * 4
+		}
+	}
+	srcHeightF := float64(srcHeight)
+	heightF := float64(height)
+	srcPix := src.Pix
+	dstPix := dst.Pix
+	srcStride := src.Stride
+	dstStride := dst.Stride
+	srcRowBytes := srcWidth * 4
+	dstRowBytes := width * 4
 	for y := 0; y < height; y++ {
-		srcY := float64(y) * float64(srcHeight) / float64(height)
+		sy := int(float64(y) * srcHeightF / heightF)
+		if sy < 0 || sy >= srcHeight {
+			continue
+		}
+		srcRow := srcPix[sy*srcStride : sy*srcStride+srcRowBytes]
+		dstRow := dstPix[y*dstStride : y*dstStride+dstRowBytes]
 		for x := 0; x < width; x++ {
-			srcX := float64(x) * float64(srcWidth) / float64(width)
-			dst.Set(x, y, src.At(srcBounds.Min.X+int(srcX), srcBounds.Min.Y+int(srcY)))
+			so := xOffsets[x]
+			if so < 0 {
+				continue
+			}
+			do := x * 4
+			dstRow[do] = srcRow[so]
+			dstRow[do+1] = srcRow[so+1]
+			dstRow[do+2] = srcRow[so+2]
+			dstRow[do+3] = srcRow[so+3]
 		}
 	}
 	return dst
