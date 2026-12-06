@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 )
 
 // ThresholdMethod 阈值计算方法
@@ -71,6 +72,7 @@ func (c ThresholdConfig) Validate() error {
 // DynamicThresholdFilter 动态阈值过滤器
 type DynamicThresholdFilter struct {
 	config ThresholdConfig
+	mu     sync.RWMutex
 
 	totalFiltered    int
 	totalProcessed   int
@@ -99,7 +101,9 @@ func (f *DynamicThresholdFilter) FilterWithThreshold(results []RetrievalResult) 
 	if len(results) == 0 {
 		return []RetrievalResult{}, 0.0
 	}
+	f.mu.Lock()
 	f.totalProcessed += len(results)
+	f.mu.Unlock()
 
 	scores := make([]float64, 0, len(results))
 	for _, result := range results {
@@ -129,6 +133,7 @@ func (f *DynamicThresholdFilter) FilterWithThreshold(results []RetrievalResult) 
 		}
 	}
 
+	f.mu.Lock()
 	f.thresholdCount++
 	f.thresholdSum += threshold
 	if f.minThresholdUsed == nil || threshold < *f.minThresholdUsed {
@@ -140,6 +145,7 @@ func (f *DynamicThresholdFilter) FilterWithThreshold(results []RetrievalResult) 
 		f.maxThresholdUsed = &value
 	}
 	f.totalFiltered += len(results) - len(filtered)
+	f.mu.Unlock()
 	return filtered, threshold
 }
 
@@ -240,7 +246,7 @@ func (f *DynamicThresholdFilter) FilterByConfidence(results []RetrievalResult, m
 
 // FilterByDiversity 对齐 filter_by_diversity：按 hash 前 8 位贪心去重
 func (f *DynamicThresholdFilter) FilterByDiversity(results []RetrievalResult, similarityThreshold float64, topK int) []RetrievalResult {
-	if len(results) == 0 {
+	if len(results) == 0 || topK <= 0 {
 		return []RetrievalResult{}
 	}
 	sorted := append([]RetrievalResult(nil), results...)
@@ -277,13 +283,22 @@ func (f *DynamicThresholdFilter) FilterByDiversity(results []RetrievalResult, si
 
 // GetStatistics 对齐 get_statistics 的返回结构
 func (f *DynamicThresholdFilter) GetStatistics() map[string]any {
+	f.mu.RLock()
+	totalProcessed := f.totalProcessed
+	totalFiltered := f.totalFiltered
+	thresholdCount := f.thresholdCount
+	thresholdSum := f.thresholdSum
+	minThresholdUsed := f.minThresholdUsed
+	maxThresholdUsed := f.maxThresholdUsed
+	f.mu.RUnlock()
+
 	filterRate := 0.0
-	if f.totalProcessed > 0 {
-		filterRate = float64(f.totalFiltered) / float64(f.totalProcessed)
+	if totalProcessed > 0 {
+		filterRate = float64(totalFiltered) / float64(totalProcessed)
 	}
 	avgThreshold := 0.0
-	if f.thresholdCount > 0 {
-		avgThreshold = f.thresholdSum / float64(f.thresholdCount)
+	if thresholdCount > 0 {
+		avgThreshold = thresholdSum / float64(thresholdCount)
 	}
 	statistics := map[string]any{
 		"config": map[string]any{
@@ -295,21 +310,21 @@ func (f *DynamicThresholdFilter) GetStatistics() map[string]any {
 			"min_results":    f.config.MinResults,
 		},
 		"statistics": map[string]any{
-			"total_processed": f.totalProcessed,
-			"total_filtered":  f.totalFiltered,
+			"total_processed": totalProcessed,
+			"total_filtered":  totalFiltered,
 			"filter_rate":     filterRate,
 			"avg_threshold":   avgThreshold,
-			"threshold_count": f.thresholdCount,
+			"threshold_count": thresholdCount,
 		},
 	}
-	if f.thresholdCount > 0 {
+	if thresholdCount > 0 {
 		inner := statistics["statistics"].(map[string]any)
 		minUsed, maxUsed := 0.0, 0.0
-		if f.minThresholdUsed != nil {
-			minUsed = *f.minThresholdUsed
+		if minThresholdUsed != nil {
+			minUsed = *minThresholdUsed
 		}
-		if f.maxThresholdUsed != nil {
-			maxUsed = *f.maxThresholdUsed
+		if maxThresholdUsed != nil {
+			maxUsed = *maxThresholdUsed
 		}
 		inner["min_threshold_used"] = minUsed
 		inner["max_threshold_used"] = maxUsed
@@ -319,6 +334,8 @@ func (f *DynamicThresholdFilter) GetStatistics() map[string]any {
 
 // ResetStatistics 重置统计信息
 func (f *DynamicThresholdFilter) ResetStatistics() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.totalFiltered = 0
 	f.totalProcessed = 0
 	f.thresholdCount = 0
@@ -329,8 +346,12 @@ func (f *DynamicThresholdFilter) ResetStatistics() {
 
 // String 对齐 __repr__ 的主要信息
 func (f *DynamicThresholdFilter) String() string {
+	f.mu.RLock()
+	totalFiltered := f.totalFiltered
+	totalProcessed := f.totalProcessed
+	f.mu.RUnlock()
 	return fmt.Sprintf("DynamicThresholdFilter(method=%s, min_threshold=%v, filtered=%d/%d)",
-		f.config.Method, f.config.MinThreshold, f.totalFiltered, f.totalProcessed)
+		f.config.Method, f.config.MinThreshold, totalFiltered, totalProcessed)
 }
 
 // percentileLinear 复刻 numpy.percentile 的 linear 插值
@@ -363,8 +384,16 @@ func numericValue(value any) (float64, bool) {
 	switch typed := value.(type) {
 	case float64:
 		return typed, true
+	case *float64:
+		if typed != nil {
+			return *typed, true
+		}
 	case float32:
 		return float64(typed), true
+	case *float32:
+		if typed != nil {
+			return float64(*typed), true
+		}
 	case int:
 		return float64(typed), true
 	case int64:

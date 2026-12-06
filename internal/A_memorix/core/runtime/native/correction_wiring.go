@@ -63,10 +63,11 @@ func (r *Runtime) correctionAdminOptions() services.CorrectionAdminOptions {
 			r.kernel.InvalidateEffectiveFilterCache()
 		},
 		ResolvePersonID: func(ctx context.Context, identifier string) (string, error) {
-			if r.personProfile == nil {
+			svc := r.personProfileService()
+			if svc == nil {
 				return "", fmt.Errorf("人物画像服务未初始化，无法解析 person_id")
 			}
-			return r.personProfile.ResolvePersonID(ctx, identifier)
+			return svc.ResolvePersonID(ctx, identifier)
 		},
 	}
 }

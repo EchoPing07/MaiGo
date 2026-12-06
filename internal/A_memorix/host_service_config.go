@@ -38,15 +38,18 @@ func (s *AMemorixHostService) GetSchemaPath() string {
 	return s.schemaPath()
 }
 
-// GetConfigSchema 对齐 get_config_schema；schema 缺失时返回内置空结构
+// GetConfigSchema 对齐 get_config_schema；优先读磁盘 schema，缺失时回退内置上游 schema
 func (s *AMemorixHostService) GetConfigSchema() (map[string]any, error) {
 	path := s.GetSchemaPath()
 	data, err := s.fileOps.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return defaultAMemorixSchema(), nil
+		if !os.IsNotExist(err) {
+			return nil, err
 		}
-		return nil, err
+		data = embeddedConfigSchemaJSON
+	}
+	if len(data) == 0 {
+		return defaultAMemorixSchema(), nil
 	}
 	var schema map[string]any
 	if err := sonic.Unmarshal(data, &schema); err != nil {

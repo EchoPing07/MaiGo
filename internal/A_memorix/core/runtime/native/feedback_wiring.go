@@ -33,10 +33,11 @@ func (r *Runtime) feedbackServiceDeps(target *memruntime.KernelServices) service
 		GraphAdmin:         concreteService[*services.GraphAdminService](target.GraphAdmin),
 		SearchHit:          concreteService[*services.SearchHitService](target.SearchHit),
 		ResolvePersonID: func(ctx context.Context, identifier string) (string, error) {
-			if r.personProfile == nil {
+			svc := r.personProfileService()
+			if svc == nil {
 				return "", fmt.Errorf("人物画像服务未初始化，无法解析 person_id")
 			}
-			return r.personProfile.ResolvePersonID(ctx, identifier)
+			return svc.ResolvePersonID(ctx, identifier)
 		},
 		Messages: func(ctx context.Context, chatID string, startTime float64, endTime float64, limit int, limitMode string) ([]utils.SessionMessage, error) {
 			if r.messageSource == nil {

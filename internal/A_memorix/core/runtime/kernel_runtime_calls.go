@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"MaiGo/internal/A_memorix/core/utils"
 )
@@ -406,20 +407,34 @@ func (k *Kernel) EffectiveFilterCache() map[string]any {
 	if k == nil {
 		return nil
 	}
+	k.effectiveFilterCacheMu.Lock()
+	defer k.effectiveFilterCacheMu.Unlock()
 	if k.effectiveFilterCache == nil {
 		k.effectiveFilterCache = map[string]any{"checked_at": 0.0, "needed": false}
 	}
 	return k.effectiveFilterCache
 }
 
+// EffectiveFilterCacheMu 返回有效过滤缓存互斥锁，供调用方保护并发读写
+func (k *Kernel) EffectiveFilterCacheMu() *sync.Mutex {
+	if k == nil {
+		return nil
+	}
+	return &k.effectiveFilterCacheMu
+}
+
 // InvalidateEffectiveFilterCache 对齐 correction 成功后强制 needed=True
 func (k *Kernel) InvalidateEffectiveFilterCache() {
-	cache := k.EffectiveFilterCache()
-	if cache == nil {
+	if k == nil {
 		return
 	}
-	cache["checked_at"] = 0.0
-	cache["needed"] = true
+	k.effectiveFilterCacheMu.Lock()
+	defer k.effectiveFilterCacheMu.Unlock()
+	if k.effectiveFilterCache == nil {
+		k.effectiveFilterCache = map[string]any{}
+	}
+	k.effectiveFilterCache["checked_at"] = 0.0
+	k.effectiveFilterCache["needed"] = true
 }
 
 // HasPendingPersonProfileRefresh 对齐 _has_pending_person_profile_refresh

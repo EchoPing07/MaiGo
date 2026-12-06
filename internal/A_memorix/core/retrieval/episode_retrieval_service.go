@@ -87,7 +87,7 @@ func (s *EpisodeRetrievalService) Query(
 		limit = candidateK
 	}
 	var allowed []string
-	if scope != nil && len(scope.EpisodeIDs) > 0 {
+	if scope != nil {
 		allowed = make([]string, 0, len(scope.EpisodeIDs))
 		for episodeID := range scope.EpisodeIDs {
 			allowed = append(allowed, episodeID)

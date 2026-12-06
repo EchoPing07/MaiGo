@@ -25,12 +25,12 @@ func computeParagraphConeShift(paragraphVectors *denseMatrix, paragraphHasVector
 	return pConeShift
 }
 
-func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix, softResponsibilities *denseMatrix, paragraphHashes []string, paragraphVectors *denseMatrix, paraAccStore topicGraphDeconedAccStore, precomputedPConeShift []float32, paragraphHasVector []bool, paragraphFreshness []float32, smoothedParaVecs *denseMatrix, nodeNames []string, nodeVectors *denseMatrix, nodeHasVector []bool, contextualNodeVecs *denseMatrix, nodeIDF []float32, relationEndpoints [][2]int32, relationWeights []float32, relationVectors *denseMatrix, relationHasVector []bool, paragraphNodeMatrix *csrMatrix, paragraphRelationMatrix *csrMatrix, colStochastic *csrMatrix, danglingMask []bool, queryConeShift []float32, dimension int) ([]float32, *denseMatrix, *denseMatrix, *denseMatrix, []TopicClusterSummary) {
+func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix, softResponsibilities *denseMatrix, paragraphHashes []string, paragraphVectors *denseMatrix, paraAccStore topicGraphDeconedAccStore, precomputedPConeShift []float32, paragraphHasVector []bool, paragraphFreshness []float32, smoothedParaVecs *denseMatrix, nodeNames []string, nodeVectors *denseMatrix, nodeHasVector []bool, contextualNodeVecs *denseMatrix, nodeIDF []float32, relationEndpoints [][2]int32, relationWeights []float32, relationVectors *denseMatrix, relationHasVector []bool, paragraphNodeMatrix *csrMatrix, paragraphRelationMatrix *csrMatrix, colStochastic *csrMatrix, danglingMask []bool, queryConeShift []float32, dimension int) ([]float32, *denseMatrix, *denseMatrix, *denseMatrix, []TopicClusterSummary, error) {
 	numParagraphs := len(paragraphHashes)
 	numNodes := len(nodeNames)
 	topicCount := topicCentroids.rows
 	if topicCount == 0 || numParagraphs == 0 {
-		return make([]float32, numNodes), newDenseMatrix(numNodes, 0), newDenseMatrix(numParagraphs, 0), newDenseMatrix(0, dimension), nil
+		return make([]float32, numNodes), newDenseMatrix(numNodes, 0), newDenseMatrix(numParagraphs, 0), newDenseMatrix(0, dimension), nil, nil
 	}
 	var globalPR []float32
 	nodeTopicImportance := newDenseMatrix(numNodes, topicCount)
@@ -235,9 +235,10 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 			pConeShift,
 			paraTopicAcc.data,
 			topicWeightSum,
-		); err == nil {
-			streamed = true
+		); err != nil {
+			return nil, nil, nil, nil, nil, err
 		}
+		streamed = true
 	}
 	if !streamed && paragraphVectors != nil {
 		hasPConeShift := false
@@ -516,7 +517,7 @@ func (s *TopicImportanceSolver) solveTopicImportance(topicCentroids *denseMatrix
 			TopEntities: topEntities, TopParagraphHashes: topParagraphs,
 		})
 	}
-	return globalPR, nodeTopicImportance, combined, topicQueryCentroids, summaries
+	return globalPR, nodeTopicImportance, combined, topicQueryCentroids, summaries, nil
 }
 
 func addDense(target, source *denseMatrix) {

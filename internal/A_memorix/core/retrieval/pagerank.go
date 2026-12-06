@@ -66,6 +66,7 @@ type PersonalizedPageRank struct {
 	graphStore PageRankGraph
 	config     PageRankConfig
 
+	statsMu            sync.Mutex
 	totalComputations  int
 	totalIterations    int
 	convergenceHistory []int
@@ -129,7 +130,9 @@ func (p *PersonalizedPageRank) Compute(personalization map[string]float64, alpha
 			scores = normalized
 		}
 	}
+	p.statsMu.Lock()
 	p.totalComputations++
+	p.statsMu.Unlock()
 	return scores, nil
 }
 
@@ -189,7 +192,12 @@ func (p *PersonalizedPageRank) RankNodes(scores map[string]float64, topK int, mi
 			filtered = append(filtered, PageRankNodeScore{Node: node, Score: score})
 		}
 	}
-	sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].Score > filtered[j].Score })
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if filtered[i].Score != filtered[j].Score {
+			return filtered[i].Score > filtered[j].Score
+		}
+		return filtered[i].Node < filtered[j].Node
+	})
 	if topK >= 0 && len(filtered) > topK {
 		filtered = filtered[:topK]
 	}
@@ -280,9 +288,15 @@ func (p *PersonalizedPageRank) CompareScores(scores1, scores2 map[string]float64
 
 // GetStatistics 对齐 get_statistics
 func (p *PersonalizedPageRank) GetStatistics() map[string]any {
+	p.statsMu.Lock()
+	totalComputations := p.totalComputations
+	totalIterations := p.totalIterations
+	history := append([]int(nil), p.convergenceHistory...)
+	p.statsMu.Unlock()
+
 	avgIterations := 0.0
-	if p.totalComputations > 0 {
-		avgIterations = float64(p.totalIterations) / float64(p.totalComputations)
+	if totalComputations > 0 {
+		avgIterations = float64(totalIterations) / float64(totalComputations)
 	}
 	return map[string]any{
 		"config": map[string]any{
@@ -290,8 +304,8 @@ func (p *PersonalizedPageRank) GetStatistics() map[string]any {
 			"normalize": p.config.Normalize, "min_iterations": p.config.MinIterations,
 		},
 		"statistics": map[string]any{
-			"total_computations": p.totalComputations, "total_iterations": p.totalIterations,
-			"avg_iterations": avgIterations, "convergence_history": append([]int(nil), p.convergenceHistory...),
+			"total_computations": totalComputations, "total_iterations": totalIterations,
+			"avg_iterations": avgIterations, "convergence_history": history,
 		},
 		"graph": map[string]any{"num_nodes": p.graphStore.NumNodes(), "num_edges": p.graphStore.NumEdges()},
 	}
@@ -299,16 +313,24 @@ func (p *PersonalizedPageRank) GetStatistics() map[string]any {
 
 // ResetStatistics 重置统计
 func (p *PersonalizedPageRank) ResetStatistics() {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
 	p.totalComputations = 0
 	p.totalIterations = 0
 	p.convergenceHistory = nil
 }
 
 // NumComputations 对齐 num_computations 属性
-func (p *PersonalizedPageRank) NumComputations() int { return p.totalComputations }
+func (p *PersonalizedPageRank) NumComputations() int {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	return p.totalComputations
+}
 
 // AvgIterations 对齐 avg_iterations 属性
 func (p *PersonalizedPageRank) AvgIterations() float64 {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
 	if p.totalComputations == 0 {
 		return 0.0
 	}
@@ -317,7 +339,7 @@ func (p *PersonalizedPageRank) AvgIterations() float64 {
 
 // String 对齐 __repr__
 func (p *PersonalizedPageRank) String() string {
-	return fmt.Sprintf("PersonalizedPageRank(alpha=%v, computations=%d)", p.config.Alpha, p.totalComputations)
+	return fmt.Sprintf("PersonalizedPageRank(alpha=%v, computations=%d)", p.config.Alpha, p.NumComputations())
 }
 
 // CreatePageRankFromGraph 对齐 create_ppr_from_graph

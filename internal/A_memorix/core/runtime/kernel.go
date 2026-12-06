@@ -97,6 +97,7 @@ type Kernel struct {
 	runtimeCapabilities       map[string]bool
 	vectorHealth              map[string]any
 	legacyVectorView          any
+	effectiveFilterCacheMu    sync.Mutex
 	effectiveFilterCache      map[string]any
 	feedbackClassifier        any
 	fuzzyModifyPlanner        any
@@ -218,6 +219,8 @@ func (k *Kernel) RuntimeFacade() *KernelRuntimeFacade { return k.runtimeFacade }
 
 // Cfg 对齐 _cfg：顶层键直取，其余按点号逐层取值
 func (k *Kernel) Cfg(key string, defaultValue any) any {
+	k.stateMu.RLock()
+	defer k.stateMu.RUnlock()
 	if _, ok := kernelTopLevelConfigKeys[key]; ok && k.config != nil {
 		value, exists := k.config[key]
 		if !exists {
@@ -230,6 +233,8 @@ func (k *Kernel) Cfg(key string, defaultValue any) any {
 
 // SetCfg 对齐 _set_cfg：按点号建字典后写入
 func (k *Kernel) SetCfg(key string, value any) {
+	k.stateMu.Lock()
+	defer k.stateMu.Unlock()
 	if k.config == nil {
 		k.config = map[string]any{}
 	}

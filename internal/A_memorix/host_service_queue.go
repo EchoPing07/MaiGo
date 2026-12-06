@@ -248,6 +248,9 @@ func (s *AMemorixHostService) replayStartupWriteQueue(ctx context.Context, kerne
 			}
 		}
 		if dispatchErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			message := dispatchErr.Error()
 			if _, seen := failures[message]; !seen {
 				order = append(order, message)

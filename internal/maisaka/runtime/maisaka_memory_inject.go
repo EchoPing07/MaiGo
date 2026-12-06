@@ -166,6 +166,15 @@ func (s *agentHeuristicMemoryService) SearchRelatedMemory(ctx context.Context, i
 		ChatID:        sessionIDForSession(s.session),
 		RespectFilter: true,
 	}
+	if s.session != nil && s.session.targetID != 0 {
+		targetID := strconv.FormatInt(s.session.targetID, 10)
+		switch s.session.kind {
+		case memory.ConversationKindPrivate:
+			request.UserID = targetID
+		case memory.ConversationKindGroup:
+			request.GroupID = targetID
+		}
+	}
 	if crossChat {
 		request.ChatID = ""
 		request.RespectFilter = false

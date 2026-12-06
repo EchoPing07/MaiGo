@@ -321,6 +321,7 @@ func (r *Runtime) searchHitDeps() services.SearchHitDeps {
 		EffectiveFilterCache: func() map[string]any {
 			return r.kernel.EffectiveFilterCache()
 		},
+		EffectiveFilterMu: r.kernel.EffectiveFilterCacheMu(),
 	}
 }
 

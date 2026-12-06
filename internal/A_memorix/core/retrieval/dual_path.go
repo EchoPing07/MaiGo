@@ -48,7 +48,8 @@ type DualPathRetriever struct {
 	pprCacheTTLSeconds float64
 	pprCacheMaxEntries int
 
-	posteriorGateDecision map[string]any
+	posteriorGateDecisionMu sync.RWMutex
+	posteriorGateDecision   map[string]any
 }
 
 // DualPathRetrieverOptions 构造参数，字段与 Python __init__ 一一对应
@@ -430,23 +431,42 @@ func (r *DualPathRetriever) normalizeScoresMinmax(results []RetrievalResult) {
 	if len(results) == 0 {
 		return
 	}
-	low := results[0].Score
-	high := results[0].Score
-	for _, item := range results[1:] {
-		if item.Score < low {
+	low := math.Inf(1)
+	high := math.Inf(-1)
+	hasFinite := false
+	for _, item := range results {
+		if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) {
+			continue
+		}
+		if !hasFinite || item.Score < low {
 			low = item.Score
 		}
-		if item.Score > high {
+		if !hasFinite || item.Score > high {
 			high = item.Score
 		}
+		hasFinite = true
+	}
+	if !hasFinite {
+		for index := range results {
+			results[index].Score = 0.0
+		}
+		return
 	}
 	if high-low < 1e-12 {
 		for index := range results {
-			results[index].Score = 1.0
+			if math.IsNaN(results[index].Score) || math.IsInf(results[index].Score, 0) {
+				results[index].Score = 0.0
+			} else {
+				results[index].Score = 1.0
+			}
 		}
 		return
 	}
 	for index := range results {
+		if math.IsNaN(results[index].Score) || math.IsInf(results[index].Score, 0) {
+			results[index].Score = 0.0
+			continue
+		}
 		results[index].Score = (results[index].Score - low) / (high - low)
 	}
 }
@@ -456,24 +476,43 @@ func (r *DualPathRetriever) buildMinmaxScoreMap(results []RetrievalResult) map[s
 	if len(results) == 0 {
 		return map[string]float64{}
 	}
-	low := results[0].Score
-	high := results[0].Score
-	for _, item := range results[1:] {
-		if item.Score < low {
+	low := math.Inf(1)
+	high := math.Inf(-1)
+	hasFinite := false
+	for _, item := range results {
+		if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) {
+			continue
+		}
+		if !hasFinite || item.Score < low {
 			low = item.Score
 		}
-		if item.Score > high {
+		if !hasFinite || item.Score > high {
 			high = item.Score
 		}
+		hasFinite = true
 	}
 	scoreMap := make(map[string]float64, len(results))
+	if !hasFinite {
+		for _, item := range results {
+			scoreMap[item.HashValue] = 0.0
+		}
+		return scoreMap
+	}
 	if high-low < 1e-12 {
 		for _, item := range results {
-			scoreMap[item.HashValue] = 1.0
+			if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) {
+				scoreMap[item.HashValue] = 0.0
+			} else {
+				scoreMap[item.HashValue] = 1.0
+			}
 		}
 		return scoreMap
 	}
 	for _, item := range results {
+		if math.IsNaN(item.Score) || math.IsInf(item.Score, 0) {
+			scoreMap[item.HashValue] = 0.0
+			continue
+		}
 		scoreMap[item.HashValue] = (item.Score - low) / (high - low)
 	}
 	return scoreMap
@@ -530,11 +569,15 @@ func (r *DualPathRetriever) MetadataQuery(sql string, params ...any) ([]map[stri
 
 // SetPosteriorGraphGateLastDecision 记录最近一次后验图门控判定
 func (r *DualPathRetriever) SetPosteriorGraphGateLastDecision(decision map[string]any) {
+	r.posteriorGateDecisionMu.Lock()
 	r.posteriorGateDecision = decision
+	r.posteriorGateDecisionMu.Unlock()
 }
 
 // PosteriorGraphGateLastDecision 返回最近一次后验图门控判定
 func (r *DualPathRetriever) PosteriorGraphGateLastDecision() map[string]any {
+	r.posteriorGateDecisionMu.RLock()
+	defer r.posteriorGateDecisionMu.RUnlock()
 	return r.posteriorGateDecision
 }
 

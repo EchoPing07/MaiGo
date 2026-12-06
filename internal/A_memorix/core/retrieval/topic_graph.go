@@ -216,7 +216,11 @@ func (r *TopicGraphRetriever) RetrieveFromMessages(ctx context.Context, messages
 	}
 	var allowed map[string]struct{}
 	if scope != nil {
-		allowed = scope.ParagraphIDs
+		if scope.ParagraphIDs == nil {
+			allowed = map[string]struct{}{}
+		} else {
+			allowed = scope.ParagraphIDs
+		}
 	}
 	return r.retrieveSync(ctx, cleaned, msgMatrix, topK, allowed)
 }

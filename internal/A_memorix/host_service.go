@@ -235,6 +235,19 @@ func (s *AMemorixHostService) startupKernelTask(ctx context.Context) {
 		return
 	}
 
+	if err := s.replayStartupWriteQueue(ctx, kernel); err != nil {
+		if ctx.Err() != nil {
+			s.cancelStartup(kernel)
+			return
+		}
+		s.failStartup(kernel, "startup", err)
+		return
+	}
+	if ctx.Err() != nil {
+		s.cancelStartup(kernel)
+		return
+	}
+
 	s.mu.Lock()
 	s.kernel = kernel
 	s.state = hostStateReady
@@ -242,21 +255,9 @@ func (s *AMemorixHostService) startupKernelTask(ctx context.Context) {
 	s.startupStage = ""
 	finished := nowUnixFloat()
 	s.startupFinishAt = &finished
-	s.mu.Unlock()
-	s.setRuntimeKernel(kernel)
-
-	if err := s.replayStartupWriteQueue(ctx, kernel); err != nil {
-		s.failStartup(kernel, "startup", err)
-		return
-	}
-
-	s.mu.Lock()
-	if s.kernel != nil && s.state == hostStateReady {
-		finished = nowUnixFloat()
-		s.startupFinishAt = &finished
-	}
 	s.startupRunning = false
 	s.mu.Unlock()
+	s.setRuntimeKernel(kernel)
 }
 
 func (s *AMemorixHostService) failStartup(kernel HostKernel, stage string, cause error) {

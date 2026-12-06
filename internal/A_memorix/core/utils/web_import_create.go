@@ -565,6 +565,9 @@ func (m *WebImportManager) markTaskCancelledLocked(task *WebImportTaskRecord, re
 func (m *WebImportManager) Shutdown(ctx context.Context) {
 	m.mu.Lock()
 	m.stopping = true
+	cancel := m.workerCancel
+	done := m.workerDone
+	m.workerCancel = nil
 	for _, task := range m.tasks {
 		switch task.Status {
 		case WebImportTaskQueued, WebImportTaskPreparing, WebImportTaskRunning, WebImportTaskCancelRequested:
@@ -576,5 +579,18 @@ func (m *WebImportManager) Shutdown(ctx context.Context) {
 	}
 	m.queue = nil
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		if ctx == nil {
+			<-done
+		} else {
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
+		}
+	}
 	m.cleanupTempRoot()
 }

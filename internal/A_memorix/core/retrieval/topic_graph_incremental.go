@@ -88,9 +88,13 @@ func (s *TopicImportanceSolver) ProjectIncremental(existing *TopicImportanceInde
 	nodeHashToIdx := make(map[string]int, numNodes)
 	copy(nodeHashes, existing.NodeHashes)
 	for i, name := range nodeNames {
-		nodeNameToIdx[name] = i
+		canon := strings.ToLower(strings.TrimSpace(name))
+		nodeNameToIdx[canon] = i
+		if name != canon {
+			nodeNameToIdx[name] = i
+		}
 		if i >= oldNodeCount {
-			hash, hashErr := utils.ComputeHash(name)
+			hash, hashErr := utils.ComputeHash(canon)
 			if hashErr != nil {
 				return nil, hashErr
 			}

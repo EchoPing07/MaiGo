@@ -965,8 +965,12 @@ func (r *Runtime) updateRebuildStage(ctx context.Context, stage string, progress
 
 func (r *Runtime) activateSingleVectorBuild(buildRoot string, fingerprint map[string]any) error {
 	root := r.kernel.VectorsRoot()
-	if err := r.vectorStore.Save(buildRoot, fingerprint); err != nil {
-		return err
+	if r.vectorStore != nil {
+		if err := r.vectorStore.Save(buildRoot, fingerprint); err != nil {
+			return err
+		}
+		// 释放 buildRoot 上的 mmap 句柄，避免 Windows 下重命名/删除临时目录失败
+		r.setVectorStore(nil)
 	}
 	for _, filename := range []string{"vectors.bin", "vectors_ids.bin"} {
 		path := filepath.Join(buildRoot, filename)
@@ -999,19 +1003,32 @@ func (r *Runtime) activateSingleVectorBuild(buildRoot string, fingerprint map[st
 	return nil
 }
 
+func (r *Runtime) closeReplacedVectorStore(prev *storage.VectorStore) {
+	if prev == nil || prev == r.vectorStore || prev == r.paragraphVectorStore || prev == r.graphVectorStore {
+		return
+	}
+	_ = prev.Close()
+}
+
 func (r *Runtime) setVectorStore(store *storage.VectorStore) {
+	prev := r.vectorStore
 	r.vectorStore = store
 	r.kernel.SetVectorStore(store)
+	r.closeReplacedVectorStore(prev)
 }
 
 func (r *Runtime) setParagraphVectorStore(store *storage.VectorStore) {
+	prev := r.paragraphVectorStore
 	r.paragraphVectorStore = store
 	r.kernel.SetParagraphVectorStore(store)
+	r.closeReplacedVectorStore(prev)
 }
 
 func (r *Runtime) setGraphVectorStore(store *storage.VectorStore) {
+	prev := r.graphVectorStore
 	r.graphVectorStore = store
 	r.kernel.SetGraphVectorStore(store)
+	r.closeReplacedVectorStore(prev)
 }
 
 func (r *Runtime) rebuildParagraphItems(ctx context.Context) []rebuildItem {

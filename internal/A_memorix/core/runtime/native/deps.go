@@ -283,12 +283,13 @@ func (r *Runtime) runtimeConfigDeps() services.RuntimeConfigDeps {
 // runtimeDependencyDeps 绑定持久化回调
 func (r *Runtime) runtimeDependencyDeps() services.RuntimeDependencyDeps {
 	return services.RuntimeDependencyDeps{
-		MetadataStore:          storeRef(r.metadataStore),
-		VectorStore:            storeRef(r.vectorStore),
-		ParagraphVectorStore:   storeRef(r.paragraphVectorStore),
-		GraphVectorStore:       storeRef(r.graphVectorStore),
-		GraphStore:             storeRef(r.graphStore),
-		DualVectorPoolsEnabled: func() bool { return r.kernel.DualVectorPoolsEnabled() },
+		MetadataStoreGetter:          func() any { return storeRef(r.metadataStore) },
+		VectorStoreGetter:            func() any { return storeRef(r.vectorStore) },
+		ParagraphVectorStoreGetter:   func() any { return storeRef(r.paragraphVectorStore) },
+		GraphVectorStoreGetter:       func() any { return storeRef(r.graphVectorStore) },
+		GraphStoreGetter:             func() any { return storeRef(r.graphStore) },
+		GraphProjectionLock:          &r.graphProjectionMu,
+		DualVectorPoolsEnabled:       func() bool { return r.kernel.DualVectorPoolsEnabled() },
 		BuildRelationWriteService: func() any {
 			return r.relationWriteService
 		},
@@ -340,7 +341,7 @@ func (r *Runtime) runtimeDependencyDeps() services.RuntimeDependencyDeps {
 		},
 		ImageRuntimePersist: func() {
 			if runtime := r.imageRuntime; runtime != nil {
-				if store := runtime.VectorStore(); store != nil && store.HasData() {
+				if store := runtime.VectorStore(); store != nil && (store.HasData() || store.NumVectors() > 0) {
 					if err := store.Save(store.DataDir(), runtime.Fingerprint()); err != nil {
 						r.logger.Warning(fmt.Sprintf("[native] 持久化图片向量库失败: %v", err))
 					}

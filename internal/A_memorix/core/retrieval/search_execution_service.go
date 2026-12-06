@@ -386,6 +386,7 @@ func ExecuteSearch(
 			fallbackThreshold := searchConfigFloat(pluginConfig, "retrieval.search.smart_fallback.threshold", 0.6)
 			var allowedRelationIDs []string
 			if request.Scope != nil {
+				allowedRelationIDs = make([]string, 0, len(request.Scope.RelationIDs))
 				for key := range request.Scope.RelationIDs {
 					allowedRelationIDs = append(allowedRelationIDs, key)
 				}

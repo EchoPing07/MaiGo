@@ -319,34 +319,8 @@ func (r *Runtime) newTuningManager() *utils.RetrievalTuningManager {
 	})
 }
 
-// startTaskWorkers 启动导入与调优后台消费协程
+// startTaskWorkers 启动调优后台消费协程（Web 导入由 WebImportManager 自身单 worker 驱动）
 func (r *Runtime) startTaskWorkers() {
-	if r.importManager != nil && r.importCancel == nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		r.importCancel = cancel
-		r.importDone = make(chan struct{})
-		done := r.importDone
-		go func() {
-			defer close(done)
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				if r.importManager.ProcessNext(ctx) {
-					continue
-				}
-				timer := time.NewTimer(500 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-			}
-		}()
-	}
 	if r.tuningManager != nil {
 		r.tuningManager.StartWorker(context.Background())
 	}
@@ -354,16 +328,6 @@ func (r *Runtime) startTaskWorkers() {
 
 // shutdownImportManager 停止导入消费协程并关闭管理器
 func (r *Runtime) shutdownImportManager(ctx context.Context) error {
-	if r.importDone != nil || r.importCancel != nil {
-		task := utils.StoppableTask{Name: "web_import_worker", Cancel: r.importCancel, Done: r.importDone}
-		if err := utils.CancelAndWaitForTasks(ctx, "关闭 Web 导入任务", []utils.StoppableTask{task}, func(message string) {
-			r.logger.Error(message)
-		}); err != nil {
-			return err
-		}
-		r.importCancel = nil
-		r.importDone = nil
-	}
 	if r.importManager != nil {
 		r.importManager.Shutdown(ctx)
 	}

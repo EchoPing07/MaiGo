@@ -271,9 +271,6 @@ func postprocessFindPathsBetweenEntities(
 			v := pathNodes[index+1]
 
 			cacheKey := u + "\x00" + v
-			if v < u {
-				cacheKey = v + "\x00" + u
-			}
 			info, cached := edgeCache[cacheKey]
 			if !cached {
 				info = edgeInfo{predicate: "related", direction: "->"}

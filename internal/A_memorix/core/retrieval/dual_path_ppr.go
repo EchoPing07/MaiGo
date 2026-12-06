@@ -110,8 +110,8 @@ func (r *DualPathRetriever) getCachedPPRScores(entities map[string]float64, time
 		return scores, nil
 	}
 	r.acquirePPRSemaphore()
-	defer r.releasePPRSemaphore()
 	if scores, ok := r.loadPPRCache(key); ok {
+		r.releasePPRSemaphore()
 		return scores, nil
 	}
 
@@ -121,6 +121,7 @@ func (r *DualPathRetriever) getCachedPPRScores(entities map[string]float64, time
 	}
 	resultCh := make(chan pprComputeResult, 1)
 	go func() {
+		defer r.releasePPRSemaphore()
 		scores, err := r.computePPRScores(entities)
 		resultCh <- pprComputeResult{Scores: scores, Err: err}
 	}()

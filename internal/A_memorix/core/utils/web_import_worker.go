@@ -27,8 +27,15 @@ func (m *WebImportManager) ensureWorkerLocked() {
 	if m.workerActive || m.stopping {
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.workerCancel = cancel
+	m.workerDone = done
 	m.workerActive = true
-	go m.workerLoop(context.Background())
+	go func() {
+		defer close(done)
+		m.workerLoop(ctx)
+	}()
 }
 
 // workerLoop 对齐 _worker_loop
@@ -37,11 +44,12 @@ func (m *WebImportManager) workerLoop(ctx context.Context) {
 	defer func() {
 		m.mu.Lock()
 		m.workerActive = false
+		m.workerCancel = nil
 		m.mu.Unlock()
 	}()
 	for {
 		m.mu.Lock()
-		if m.stopping {
+		if m.stopping || ctx.Err() != nil {
 			m.mu.Unlock()
 			break
 		}
@@ -59,10 +67,13 @@ func (m *WebImportManager) workerLoop(ctx context.Context) {
 		}
 		m.mu.Unlock()
 		if taskID == "" {
+			timer := time.NewTimer(200 * time.Millisecond)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
+				m.deps.Logger.Info("Web 导入任务 worker 已停止")
 				return
-			case <-time.After(200 * time.Millisecond):
+			case <-timer.C:
 			}
 			continue
 		}
@@ -94,7 +105,7 @@ func (m *WebImportManager) IsWriteBlocked() bool {
 // ProcessNext 同步执行一个排队任务，供测试和单次驱动使用
 func (m *WebImportManager) ProcessNext(ctx context.Context) bool {
 	m.mu.Lock()
-	if len(m.queue) == 0 {
+	if m.stopping || m.workerActive || m.activeTaskID != "" || len(m.queue) == 0 {
 		m.mu.Unlock()
 		return false
 	}

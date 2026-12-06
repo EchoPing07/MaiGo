@@ -230,6 +230,8 @@ func (g *GraphStore) Decay(factor float64, minActiveWeight float64) {
 		}
 	}
 	g.adjacencyDirty = true
+	g.saliencyCache = nil
+	g.prTransition = nil
 	if graphChanged {
 		g.recordGraphChange(false)
 	}

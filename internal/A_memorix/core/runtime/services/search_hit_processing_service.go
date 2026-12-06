@@ -34,12 +34,14 @@ type SearchHitDeps struct {
 	Now                        func() float64
 	// EffectiveFilterCache 对齐内核 _current_effective_filter_cache（共享可变 map）
 	EffectiveFilterCache func() map[string]any
+	EffectiveFilterMu    *sync.Mutex
 }
 
 // SearchHitService 检索命中处理服务
 type SearchHitService struct {
 	*Base
-	deps SearchHitDeps
+	deps          SearchHitDeps
+	filterCacheMu sync.Mutex
 }
 
 // NewSearchHitService 构造检索命中处理服务
@@ -443,22 +445,31 @@ func (s *SearchHitService) CurrentEffectiveFilterStoreCheckNeeded(ctx context.Co
 			return true, nil
 		}
 	}
+	cacheMu := s.deps.EffectiveFilterMu
+	if cacheMu == nil {
+		cacheMu = &s.filterCacheMu
+	}
+	now := s.now()
+	cacheMu.Lock()
 	cache := map[string]any{}
 	if s.deps.EffectiveFilterCache != nil {
 		if shared := s.deps.EffectiveFilterCache(); shared != nil {
 			cache = shared
 		}
 	}
-	now := s.now()
 	checkedAt, _ := asFloat(cache["checked_at"])
+	cachedNeeded := pyTruthy(cache["needed"])
+	cacheMu.Unlock()
 	if now-checkedAt < 60.0 {
-		return pyTruthy(cache["needed"]), nil
+		return cachedNeeded, nil
 	}
 	needed := false
 	store := s.store()
 	if store == nil {
+		cacheMu.Lock()
 		cache["checked_at"] = now
 		cache["needed"] = false
+		cacheMu.Unlock()
 		return false, nil
 	}
 	plans, err := store.ListFuzzyModifyPlans(1, []string{"executing", "executed", "rolled_back", "rollback_failed"}, "")
@@ -468,8 +479,10 @@ func (s *SearchHitService) CurrentEffectiveFilterStoreCheckNeeded(ctx context.Co
 	} else {
 		needed = len(plans) > 0
 	}
+	cacheMu.Lock()
 	cache["checked_at"] = now
 	cache["needed"] = needed
+	cacheMu.Unlock()
 	return needed, nil
 }
 
@@ -710,6 +723,14 @@ func scopeCacheForStore(store *storage.Store) *retrievalScopeCacheBucket {
 	bucket := &retrievalScopeCacheBucket{entries: make(map[string]*RetrievalScope, 4)}
 	actual, _ := retrievalScopeCaches.LoadOrStore(store, bucket)
 	return actual.(*retrievalScopeCacheBucket)
+}
+
+// InvalidateRetrievalScopeCache 移除已关闭存储对应的全局作用域缓存，防止长期运行后内存累积。
+func InvalidateRetrievalScopeCache(store *storage.Store) {
+	if store == nil {
+		return
+	}
+	retrievalScopeCaches.Delete(store)
 }
 
 func (b *retrievalScopeCacheBucket) get(version uint64, cacheKey string) (*RetrievalScope, bool) {

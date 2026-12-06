@@ -16,6 +16,7 @@ import (
 	imagememory "MaiGo/internal/A_memorix/core/image"
 	"MaiGo/internal/A_memorix/core/retrieval"
 	memruntime "MaiGo/internal/A_memorix/core/runtime"
+	"MaiGo/internal/A_memorix/core/runtime/services"
 	"MaiGo/internal/A_memorix/core/storage"
 	"MaiGo/internal/A_memorix/core/utils"
 	"MaiGo/internal/A_memorix/core/write"
@@ -561,16 +562,41 @@ func (r *Runtime) closeRuntime() error {
 	saveVectorStore("主向量库", r.vectorStore, filepath.Join(r.kernel.DataDir(), "vectors"))
 	saveVectorStore("段向量库", r.paragraphVectorStore, filepath.Join(r.kernel.DataDir(), "vectors", "paragraph"))
 	saveVectorStore("图向量库", r.graphVectorStore, filepath.Join(r.kernel.DataDir(), "vectors", "graph"))
+	if r.imageRuntime != nil {
+		if store := r.imageRuntime.VectorStore(); store != nil {
+			if store.HasData() || store.NumVectors() > 0 {
+				if err := store.Save(store.DataDir(), r.imageRuntime.Fingerprint()); err != nil {
+					failures = append(failures, fmt.Errorf("保存图片向量库失败: %w", err))
+				}
+			}
+			_ = store.Close()
+		}
+	}
 	// 对齐 Python _persist 中 _save_inputs 的位置：向量提交后立即持久化输入映射
 	if err := r.kernel.SaveVectorSpaceInputs(); err != nil {
 		failures = append(failures, fmt.Errorf("保存向量空间输入映射失败: %w", err))
 	}
 	if r.graphStore != nil && (r.graphStore.HasData() || r.graphStore.NumNodes() > 0) {
-		if err := r.graphStore.Save(filepath.Join(r.kernel.DataDir(), "graph")); err != nil {
-			failures = append(failures, fmt.Errorf("保存图存储失败: %w", err))
+		r.graphProjectionMu.Lock()
+		saveGraphErr := r.graphStore.Save(filepath.Join(r.kernel.DataDir(), "graph"))
+		r.graphProjectionMu.Unlock()
+		if saveGraphErr != nil {
+			failures = append(failures, fmt.Errorf("保存图存储失败: %w", saveGraphErr))
 		}
 	}
+	closedStores := make(map[*storage.VectorStore]struct{}, 3)
+	for _, store := range []*storage.VectorStore{r.vectorStore, r.paragraphVectorStore, r.graphVectorStore} {
+		if store == nil {
+			continue
+		}
+		if _, seen := closedStores[store]; seen {
+			continue
+		}
+		closedStores[store] = struct{}{}
+		_ = store.Close()
+	}
 	if r.metadataStore != nil {
+		services.InvalidateRetrievalScopeCache(r.metadataStore)
 		if err := r.metadataStore.Close(); err != nil {
 			failures = append(failures, fmt.Errorf("关闭元数据存储失败: %w", err))
 		}

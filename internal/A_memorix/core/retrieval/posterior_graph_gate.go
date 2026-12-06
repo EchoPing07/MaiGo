@@ -400,7 +400,6 @@ func posteriorCompetitionMerge(retriever PosteriorGraphRetriever, query string, 
 		}
 		score, breakdown := scorer(item, queryProfile, coreProfile, cfg)
 		item.Metadata = posteriorCompetitionMetadata(item, breakdown)
-		ranked[index] = item
 		scoredCandidates = append(scoredCandidates, posteriorScoredCandidate{result: item, score: score})
 	}
 	for index := range filteredGraphResults {

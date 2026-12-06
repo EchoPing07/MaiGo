@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -26,6 +27,7 @@ const (
 
 // HeuristicMemoryRecallState 单个聊天流的启发式记忆运行时状态
 type HeuristicMemoryRecallState struct {
+	mu                   sync.Mutex
 	LastRecallAt         float64
 	MessageCountAtRecall int
 	LastReference        string
@@ -65,6 +67,7 @@ type HeuristicRecentGroupMemorySearchService interface {
 
 // HeuristicMemoryInjector 根据当前聊天流印象自然拉起长期记忆
 type HeuristicMemoryInjector struct {
+	mu      sync.Mutex
 	Service HeuristicMemorySearchService
 	States  map[string]*HeuristicMemoryRecallState
 
@@ -101,8 +104,17 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 	if i == nil || i.Service == nil || len(messages) == 0 {
 		return ""
 	}
-	i.SessionID = strings.TrimSpace(sessionID)
-	state := i.stateFor(sessionID)
+	cleanSessionID := strings.TrimSpace(sessionID)
+	i.mu.Lock()
+	if cleanSessionID == "" {
+		cleanSessionID = strings.TrimSpace(i.SessionID)
+	} else {
+		i.SessionID = cleanSessionID
+	}
+	i.mu.Unlock()
+	state := i.stateFor(cleanSessionID)
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	now := float64(time.Now().UnixNano()) / 1e9
 	if state.LastReference != "" && state.CacheExpiresAt > now {
 		return state.LastReference
@@ -163,7 +175,7 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 		if strings.TrimSpace(hit.Content) == "" {
 			continue
 		}
-		if !i.hitAllowed(hit, resolved[hit.Hash], activePersons) {
+		if !i.hitAllowed(cleanSessionID, hit, resolved[hit.Hash], activePersons) {
 			continue
 		}
 		dedupKey := strings.TrimSpace(hit.Hash)
@@ -187,7 +199,7 @@ func (i *HeuristicMemoryInjector) BuildInjectionMessage(ctx context.Context, ses
 		return ""
 	}
 	state.LastRecallAt = now
-	state.MessageCountAtRecall = len(messages)
+	state.MessageCountAtRecall = len(filtered)
 	state.LastReference = reference
 	if i.CacheTTLSeconds > 0 {
 		state.CacheExpiresAt = now + float64(i.CacheTTLSeconds)
@@ -202,9 +214,15 @@ func (i *HeuristicMemoryInjector) ClearSessionReference(sessionID string) {
 	if i == nil {
 		return
 	}
-	if state, ok := i.States[sessionID]; ok {
+	cleanSessionID := strings.TrimSpace(sessionID)
+	i.mu.Lock()
+	state := i.States[cleanSessionID]
+	i.mu.Unlock()
+	if state != nil {
+		state.mu.Lock()
 		state.LastReference = ""
 		state.CacheExpiresAt = 0
+		state.mu.Unlock()
 	}
 }
 
@@ -223,6 +241,8 @@ func (i *HeuristicMemoryInjector) CanTrigger(state *HeuristicMemoryRecallState, 
 }
 
 func (i *HeuristicMemoryInjector) stateFor(sessionID string) *HeuristicMemoryRecallState {
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	if i.States == nil {
 		i.States = map[string]*HeuristicMemoryRecallState{}
 	}
@@ -271,7 +291,7 @@ func ResolveSourceSessionID(source, chatID string) string {
 	return ""
 }
 
-func (i *HeuristicMemoryInjector) hitAllowed(hit MemoryHit, resolvedSource string, activePersons map[string]struct{}) bool {
+func (i *HeuristicMemoryInjector) hitAllowed(sessionID string, hit MemoryHit, resolvedSource string, activePersons map[string]struct{}) bool {
 	metadata := hit.Metadata
 	source := metadataString(metadata, "source")
 	if source == "" {
@@ -290,7 +310,7 @@ func (i *HeuristicMemoryInjector) hitAllowed(hit MemoryHit, resolvedSource strin
 		personID = strings.TrimSpace(strings.TrimPrefix(source, SourcePersonFactPrefix))
 	}
 	if hit.Type == "episode" {
-		return metadataString(metadata, "source") == SourceChatSummaryPrefix+i.SessionID
+		return metadataString(metadata, "source") == SourceChatSummaryPrefix+sessionID
 	}
 	if sourceType == "person_fact" || strings.HasPrefix(source, SourcePersonFactPrefix) {
 		if personID == "" {
@@ -300,20 +320,20 @@ func (i *HeuristicMemoryInjector) hitAllowed(hit MemoryHit, resolvedSource strin
 		return active
 	}
 	if sourceType == "chat_summary" || strings.HasPrefix(source, SourceChatSummaryPrefix) {
-		return i.chatAllowed(ResolveSourceSessionID(source, chatID))
+		return i.chatAllowed(sessionID, ResolveSourceSessionID(source, chatID))
 	}
 	if chatID != "" {
-		return i.chatAllowed(chatID)
+		return i.chatAllowed(sessionID, chatID)
 	}
 	return false
 }
 
-func (i *HeuristicMemoryInjector) chatAllowed(sourceSessionID string) bool {
+func (i *HeuristicMemoryInjector) chatAllowed(currentSessionID string, sourceSessionID string) bool {
 	clean := strings.TrimSpace(sourceSessionID)
 	if clean == "" {
 		return false
 	}
-	if clean == i.SessionID {
+	if clean == currentSessionID {
 		return true
 	}
 	if !i.CrossChatEnabled || i.SessionLookup == nil {
@@ -334,13 +354,35 @@ func (i *HeuristicMemoryInjector) chatAllowed(sourceSessionID string) bool {
 
 func activePersonIDs(messages []maisaka.ContextMessage) map[string]struct{} {
 	personIDs := make(map[string]struct{})
-	for _, message := range messages {
-		platform := strings.TrimSpace(message.Platform)
-		userID := strings.TrimSpace(message.UserID)
+	addUser := func(platform string, rawUserID string) {
+		userID := strings.TrimSpace(rawUserID)
 		if platform == "" || userID == "" {
-			continue
+			return
 		}
 		personIDs[personinfo.PersonID(platform, userID)] = struct{}{}
+	}
+	for _, message := range messages {
+		platform := strings.TrimSpace(message.Platform)
+		if platform == "" {
+			continue
+		}
+		addUser(platform, message.UserID)
+		addUser(platform, message.MetadataString("external_user_id"))
+		if message.Metadata != nil {
+			switch ids := message.Metadata["at_user_ids"].(type) {
+			case []string:
+				for _, id := range ids {
+					addUser(platform, id)
+				}
+			case []any:
+				for _, value := range ids {
+					if value != nil {
+						addUser(platform, fmt.Sprint(value))
+					}
+				}
+			}
+		}
+		addUser(platform, message.MetadataString("quote_sender_id"))
 	}
 	return personIDs
 }

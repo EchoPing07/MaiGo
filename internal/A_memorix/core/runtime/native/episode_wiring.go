@@ -15,33 +15,36 @@ import (
 
 // ensureEpisodeService 惰性构造 Episode 服务；存储未就绪时返回 nil
 func (r *Runtime) ensureEpisodeService() *utils.EpisodeService {
-	r.episodeOnce.Do(func() {
-		store := r.metadataStore
-		if store == nil || r.kernel == nil {
-			return
-		}
-		pluginConfig := r.kernel.Config()
-		segmentation := utils.NewEpisodeSegmentationService(pluginConfig, r.llmGateway, r.logger)
-		// 对齐 Python：feedback_correction_paragraph_hard_filter_enabled 默认 true
-		hardFilter := memruntime.PyTruthy(
-			r.kernel.Cfg("integration.feedback_correction_paragraph_hard_filter_enabled", true),
-		)
-		r.episodeSvc = utils.NewEpisodeService(utils.EpisodeStoreDeps{
-			GetParagraphEntitiesByHashes: store.GetParagraphEntitiesByHashes,
-			GetLiveParagraphsBySource: func(source string, excludeStale bool) ([]map[string]any, error) {
-				return store.GetLiveParagraphsBySource(source, excludeStale, nil)
-			},
-			GetEpisodesBySource: func(source string) ([]map[string]any, error) {
-				return store.GetEpisodesBySource(source, nil)
-			},
-			GetEpisodeEmptyGroupFingerprints: func(source string) ([]string, error) {
-				return store.GetEpisodeEmptyGroupFingerprints(source, nil)
-			},
-			ReplaceEpisodesForSource: func(source string, payloads []map[string]any, emptyGroupFingerprints []string) (map[string]any, error) {
-				return store.ReplaceEpisodesForSource(source, payloads, emptyGroupFingerprints, nil)
-			},
-		}, pluginConfig, segmentation, hardFilter, r.logger)
-	})
+	r.episodeMu.Lock()
+	defer r.episodeMu.Unlock()
+	if r.episodeSvc != nil {
+		return r.episodeSvc
+	}
+	store := r.metadataStore
+	if store == nil || r.kernel == nil {
+		return nil
+	}
+	pluginConfig := r.kernel.Config()
+	segmentation := utils.NewEpisodeSegmentationService(pluginConfig, r.llmGateway, r.logger)
+	// 对齐 Python：feedback_correction_paragraph_hard_filter_enabled 默认 true
+	hardFilter := memruntime.PyTruthy(
+		r.kernel.Cfg("integration.feedback_correction_paragraph_hard_filter_enabled", true),
+	)
+	r.episodeSvc = utils.NewEpisodeService(utils.EpisodeStoreDeps{
+		GetParagraphEntitiesByHashes: store.GetParagraphEntitiesByHashes,
+		GetLiveParagraphsBySource: func(source string, excludeStale bool) ([]map[string]any, error) {
+			return store.GetLiveParagraphsBySource(source, excludeStale, nil)
+		},
+		GetEpisodesBySource: func(source string) ([]map[string]any, error) {
+			return store.GetEpisodesBySource(source, nil)
+		},
+		GetEpisodeEmptyGroupFingerprints: func(source string) ([]string, error) {
+			return store.GetEpisodeEmptyGroupFingerprints(source, nil)
+		},
+		ReplaceEpisodesForSource: func(source string, payloads []map[string]any, emptyGroupFingerprints []string) (map[string]any, error) {
+			return store.ReplaceEpisodesForSource(source, payloads, emptyGroupFingerprints, nil)
+		},
+	}, pluginConfig, segmentation, hardFilter, r.logger)
 	return r.episodeSvc
 }
 

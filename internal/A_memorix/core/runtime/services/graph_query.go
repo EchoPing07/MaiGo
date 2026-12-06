@@ -767,12 +767,20 @@ func (s *GraphAdminService) buildEvidenceGraph(focusEntities []string, relationR
 				relationRowsForParagraph = loaded
 			}
 		}
+		relationCount := 0
 		for _, relationRow := range relationRowsForParagraph {
-			relationHash := rowString(relationRow, "relation_hash")
+			relationHash := rowString(relationRow, "hash")
+			if relationHash == "" {
+				relationHash = rowString(relationRow, "relation_hash")
+			}
 			if _, ok := relationHashSet[relationHash]; !ok {
 				continue
 			}
+			relationCount++
 			addEdge(id, evidenceRelationNodeID(relationHash), "supports", "支撑", 1, nil)
+		}
+		if meta, ok := nodes[id]["metadata"].(map[string]any); ok {
+			meta["relation_count"] = relationCount
 		}
 	}
 

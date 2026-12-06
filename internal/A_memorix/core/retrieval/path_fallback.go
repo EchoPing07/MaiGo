@@ -6,7 +6,6 @@ package retrieval
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"sort"
 	"strings"
 )
 
@@ -121,9 +120,7 @@ func FindPathsBetweenEntities(
 		for index := 0; index+1 < len(pathNodes); index++ {
 			u := pathNodes[index]
 			v := pathNodes[index+1]
-			cacheKeyParts := []string{u, v}
-			sort.Strings(cacheKeyParts)
-			cacheKey := strings.Join(cacheKeyParts, "\x00")
+			cacheKey := u + "\x00" + v
 
 			info, cached := edgeCache[cacheKey]
 			if !cached {

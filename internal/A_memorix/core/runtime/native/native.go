@@ -118,8 +118,6 @@ type Runtime struct {
 	legacyVectorView     *storage.ReadOnlyVectorStoreView
 
 	importManager *utils.WebImportManager
-	importCancel  context.CancelFunc
-	importDone    chan struct{}
 	tuningManager *utils.RetrievalTuningManager
 
 	retriever           *retrieval.DualPathRetriever
@@ -149,8 +147,8 @@ type Runtime struct {
 	migrationStatus map[string]any
 	dualMigration   *services.DualVectorMigrationService
 
-	episodeOnce sync.Once
-	episodeSvc  *utils.EpisodeService
+	episodeMu  sync.Mutex
+	episodeSvc *utils.EpisodeService
 
 	mu       sync.RWMutex
 	services memruntime.KernelServices

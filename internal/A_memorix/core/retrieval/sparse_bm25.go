@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -199,6 +200,7 @@ func (b *ExperimentalExternalInvertedIndexBackend) Stats(*storage.Conn) map[stri
 
 // SparseBM25Index 对齐 Python SparseBM25Index
 type SparseBM25Index struct {
+	mu            sync.Mutex
 	store         *storage.Store
 	config        SparseBM25Config
 	manager       *storage.Manager
@@ -228,22 +230,40 @@ func (i *SparseBM25Index) Config() SparseBM25Config { return i.config }
 
 // SetSegmenter 注入 jieba 分词器；对齐运行时替换 JIEBA_MODULE
 func (i *SparseBM25Index) SetSegmenter(segmenter storage.Segmenter) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	i.segmenter = segmenter
 	i.hasJieba = segmenter != nil
 }
 
 // Loaded 返回索引是否已加载
-func (i *SparseBM25Index) Loaded() bool { return i.loaded && i.conn != nil }
+func (i *SparseBM25Index) Loaded() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.loadedLocked()
+}
+
+func (i *SparseBM25Index) loadedLocked() bool { return i.loaded && i.conn != nil }
 
 // LastLoadError 返回最近一次加载失败原因
-func (i *SparseBM25Index) LastLoadError() string { return i.lastLoadError }
+func (i *SparseBM25Index) LastLoadError() string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.lastLoadError
+}
 
 // EnsureLoaded 按需加载独立 FTS 连接与索引
 func (i *SparseBM25Index) EnsureLoaded() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.ensureLoadedLocked()
+}
+
+func (i *SparseBM25Index) ensureLoadedLocked() bool {
 	if !i.config.Enabled {
 		return false
 	}
-	if i.Loaded() {
+	if i.loadedLocked() {
 		return true
 	}
 	dbPath, err := i.store.DBPath()
@@ -277,6 +297,8 @@ func (i *SparseBM25Index) EnsureLoaded() bool {
 
 // Warmup 预热索引与首轮查询，返回结构化指标
 func (i *SparseBM25Index) Warmup(sampleQueries []string, relationQuery string) map[string]any {
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	started := time.Now()
 	summary := map[string]any{
 		"ok": false, "enabled": i.config.Enabled, "backend": i.config.Backend,
@@ -290,7 +312,7 @@ func (i *SparseBM25Index) Warmup(sampleQueries []string, relationQuery string) m
 	if !i.config.Enabled {
 		return summary
 	}
-	if !i.EnsureLoaded() {
+	if !i.ensureLoadedLocked() {
 		errorText := i.lastLoadError
 		if errorText == "" {
 			errorText = "ensure_loaded_failed"
@@ -309,23 +331,23 @@ func (i *SparseBM25Index) Warmup(sampleQueries []string, relationQuery string) m
 		}
 	}
 	for _, probe := range probes {
-		i.Tokenize(probe)
+		i.tokenizeLocked(probe)
 	}
 	paragraphQuery := "记忆"
 	if len(probes) > 0 {
 		paragraphQuery = probes[0]
 	}
-	paragraphHits := i.Search(paragraphQuery, 1, nil)
+	paragraphHits := i.searchLocked(paragraphQuery, 1, nil)
 	relationHits := []map[string]any{}
 	if i.config.EnableRelationSparseFallback {
 		relProbe := strings.TrimSpace(relationQuery)
 		if relProbe == "" {
 			relProbe = paragraphQuery
 		}
-		relationHits = i.SearchRelations(relProbe, 1, nil)
+		relationHits = i.searchRelationsLocked(relProbe, 1, nil)
 	}
 	summary["ok"] = true
-	summary["loaded"] = i.Loaded()
+	summary["loaded"] = i.loadedLocked()
 	summary["doc_count"] = i.store.FtsDocCount(i.conn)
 	summary["tokenized_query_count"] = len(probes)
 	summary["paragraph_probe_count"] = len(paragraphHits)
@@ -363,6 +385,12 @@ func (i *SparseBM25Index) prepareTokenizer() {
 
 // Tokenize 对齐 Python _tokenize
 func (i *SparseBM25Index) Tokenize(text string) []string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.tokenizeLocked(text)
+}
+
+func (i *SparseBM25Index) tokenizeLocked(text string) []string {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
@@ -481,18 +509,24 @@ func BuildMatchQuery(tokens []string) string {
 
 // Search 执行段落 BM25 检索，对齐 Python SparseBM25Index.search
 func (i *SparseBM25Index) Search(query string, k int, allowedIDs []string) []map[string]any {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.searchLocked(query, k, allowedIDs)
+}
+
+func (i *SparseBM25Index) searchLocked(query string, k int, allowedIDs []string) []map[string]any {
 	if !i.config.Enabled {
 		return nil
 	}
-	if i.config.LazyLoad && !i.Loaded() {
-		if !i.EnsureLoaded() {
+	if i.config.LazyLoad && !i.loadedLocked() {
+		if !i.ensureLoadedLocked() {
 			return nil
 		}
 	}
-	if !i.Loaded() {
+	if !i.loadedLocked() {
 		return nil
 	}
-	tokens := i.Tokenize(query)
+	tokens := i.tokenizeLocked(query)
 	matchTokens := MatchTokens(tokens)
 	matchQuery := BuildMatchQuery(matchTokens)
 	if matchQuery == "" {
@@ -539,16 +573,22 @@ func (i *SparseBM25Index) Search(query string, k int, allowedIDs []string) []map
 
 // SearchRelations 执行关系稀疏检索
 func (i *SparseBM25Index) SearchRelations(query string, k int, allowedIDs []string) []map[string]any {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.searchRelationsLocked(query, k, allowedIDs)
+}
+
+func (i *SparseBM25Index) searchRelationsLocked(query string, k int, allowedIDs []string) []map[string]any {
 	if !i.config.Enabled || !i.config.EnableRelationSparseFallback {
 		return nil
 	}
-	if i.config.LazyLoad && !i.Loaded() && !i.EnsureLoaded() {
+	if i.config.LazyLoad && !i.loadedLocked() && !i.ensureLoadedLocked() {
 		return nil
 	}
-	if !i.Loaded() {
+	if !i.loadedLocked() {
 		return nil
 	}
-	matchQuery := BuildMatchQuery(MatchTokens(i.Tokenize(query)))
+	matchQuery := BuildMatchQuery(MatchTokens(i.tokenizeLocked(query)))
 	if matchQuery == "" {
 		return nil
 	}
@@ -671,7 +711,9 @@ func (i *SparseBM25Index) fallbackSubstringSearch(tokens []string, limit int, al
 
 // UpsertParagraph 同步单段落 FTS 索引
 func (i *SparseBM25Index) UpsertParagraph(paragraphHash string) bool {
-	if !i.Loaded() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.loadedLocked() {
 		return false
 	}
 	ok := i.store.FtsUpsertParagraph(paragraphHash, i.conn)
@@ -683,7 +725,9 @@ func (i *SparseBM25Index) UpsertParagraph(paragraphHash string) bool {
 
 // DeleteParagraph 删除单段落 FTS 索引
 func (i *SparseBM25Index) DeleteParagraph(paragraphHash string) bool {
-	if !i.Loaded() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.loadedLocked() {
 		return false
 	}
 	ok := i.store.FtsDeleteParagraph(paragraphHash, i.conn)
@@ -695,6 +739,7 @@ func (i *SparseBM25Index) DeleteParagraph(paragraphHash string) bool {
 
 // Unload 关闭独立连接并尽量释放 SQLite 内存
 func (i *SparseBM25Index) Unload() {
+	i.mu.Lock()
 	manager := i.manager
 	conn := i.conn
 	if conn != nil && i.config.ShrinkMemoryOnUnload {
@@ -706,13 +751,17 @@ func (i *SparseBM25Index) Unload() {
 	i.manager = nil
 	i.conn = nil
 	i.loaded = false
+	i.mu.Unlock()
 	zap.L().Info("SparseBM25Index unloaded")
 }
 
 // Stats 返回稀疏检索统计
 func (i *SparseBM25Index) Stats() map[string]any {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	loaded := i.loadedLocked()
 	var backendStats map[string]any
-	if i.Loaded() {
+	if loaded {
 		backendStats = i.backend.Stats(i.conn)
 	} else {
 		backendStats = i.backend.Stats(nil)
@@ -730,7 +779,7 @@ func (i *SparseBM25Index) Stats() map[string]any {
 		"enable_ngram_fallback_index":     i.config.EnableNgramFallbackIndex,
 		"enable_like_fallback":            i.config.EnableLikeFallback,
 		"enable_relation_sparse_fallback": i.config.EnableRelationSparseFallback,
-		"loaded":                          i.Loaded(),
+		"loaded":                          loaded,
 		"has_jieba":                       i.hasJieba,
 		"doc_count":                       docCount,
 	}

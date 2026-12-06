@@ -112,6 +112,8 @@ type WebImportManager struct {
 	activeTaskID string
 	stopping     bool
 	workerActive bool
+	workerCancel context.CancelFunc
+	workerDone   chan struct{}
 
 	importRoot     string
 	tempRoot       string

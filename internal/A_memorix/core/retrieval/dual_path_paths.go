@@ -81,6 +81,9 @@ func scopeParagraphIDs(scope *RetrievalScope) map[string]struct{} {
 	if scope == nil {
 		return nil
 	}
+	if scope.ParagraphIDs == nil {
+		return map[string]struct{}{}
+	}
 	return scope.ParagraphIDs
 }
 
@@ -89,6 +92,9 @@ func scopeRelationIDs(scope *RetrievalScope) map[string]struct{} {
 	if scope == nil {
 		return nil
 	}
+	if scope.RelationIDs == nil {
+		return map[string]struct{}{}
+	}
 	return scope.RelationIDs
 }
 
@@ -96,6 +102,9 @@ func scopeRelationIDs(scope *RetrievalScope) map[string]struct{} {
 func scopeEntityIDs(scope *RetrievalScope) map[string]struct{} {
 	if scope == nil {
 		return nil
+	}
+	if scope.EntityIDs == nil {
+		return map[string]struct{}{}
 	}
 	return scope.EntityIDs
 }

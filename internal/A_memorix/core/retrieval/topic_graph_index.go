@@ -190,9 +190,13 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 	nodeHashes := make([]string, numNodes)
 	nodeHashToIdx := make(map[string]int, numNodes)
 	for i, name := range nodeNames {
-		nodeNamesLower[i] = strings.ToLower(name)
-		nodeNameToIdx[name] = i
-		hash, hashErr := utils.ComputeHash(name)
+		canon := strings.ToLower(strings.TrimSpace(name))
+		nodeNamesLower[i] = canon
+		nodeNameToIdx[canon] = i
+		if name != canon {
+			nodeNameToIdx[name] = i
+		}
+		hash, hashErr := utils.ComputeHash(canon)
 		if hashErr != nil {
 			return nil, hashErr
 		}
@@ -494,11 +498,14 @@ func (s *TopicImportanceSolver) BuildIndex(paragraphVectorStore, graphVectorStor
 	topicCentroids, softResponsibilities := s.discoverSoftTopics(smoothedParaVecs, paragraphHasVector)
 	topicCount := topicCentroids.rows
 
-	globalPR, nodeTopicImportance, paragraphTopicImportance, topicQueryCentroids, summaries := s.solveTopicImportance(
+	globalPR, nodeTopicImportance, paragraphTopicImportance, topicQueryCentroids, summaries, solveErr := s.solveTopicImportance(
 		topicCentroids, softResponsibilities, paragraphHashes, paragraphVectors, accStore, precomputedPConeShift, paragraphHasVector,
 		paragraphFreshness, smoothedParaVecs, nodeNames, nodeVectors, nodeHasVector, contextualNodeVecs,
 		nodeIDF, relationEndpoints, relationWeights, relationVectors, relationHasVector,
 		paragraphNodeMatrix, paragraphRelationMatrix, colStochastic, danglingMask, queryConeShift, dimension)
+	if solveErr != nil {
+		return nil, solveErr
+	}
 
 	return &TopicImportanceIndex{
 		CacheKey: cacheKey, BuiltAt: float64(time.Now().UnixNano()) / 1e9, Dimension: dimension,
