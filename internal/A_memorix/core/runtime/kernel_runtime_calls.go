@@ -402,13 +402,13 @@ func (k *Kernel) EnqueuePersonProfileRefresh(personID string, reason string) boo
 	return k.services.ProfileAdmin.EnqueuePersonProfileRefresh(k.context(), personID, reason)
 }
 
-// EffectiveFilterCache 返回共享的有效过滤缓存
+// EffectiveFilterCache 返回共享的有效过滤缓存（只负责惰性创建指针，不与 EffectiveFilterCacheMu 重入）
 func (k *Kernel) EffectiveFilterCache() map[string]any {
 	if k == nil {
 		return nil
 	}
-	k.effectiveFilterCacheMu.Lock()
-	defer k.effectiveFilterCacheMu.Unlock()
+	k.stateMu.Lock()
+	defer k.stateMu.Unlock()
 	if k.effectiveFilterCache == nil {
 		k.effectiveFilterCache = map[string]any{"checked_at": 0.0, "needed": false}
 	}
@@ -425,16 +425,14 @@ func (k *Kernel) EffectiveFilterCacheMu() *sync.Mutex {
 
 // InvalidateEffectiveFilterCache 对齐 correction 成功后强制 needed=True
 func (k *Kernel) InvalidateEffectiveFilterCache() {
-	if k == nil {
+	cache := k.EffectiveFilterCache()
+	if cache == nil {
 		return
 	}
 	k.effectiveFilterCacheMu.Lock()
-	defer k.effectiveFilterCacheMu.Unlock()
-	if k.effectiveFilterCache == nil {
-		k.effectiveFilterCache = map[string]any{}
-	}
-	k.effectiveFilterCache["checked_at"] = 0.0
-	k.effectiveFilterCache["needed"] = true
+	cache["checked_at"] = 0.0
+	cache["needed"] = true
+	k.effectiveFilterCacheMu.Unlock()
 }
 
 // HasPendingPersonProfileRefresh 对齐 _has_pending_person_profile_refresh

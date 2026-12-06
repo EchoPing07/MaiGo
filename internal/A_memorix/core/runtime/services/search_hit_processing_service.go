@@ -449,14 +449,15 @@ func (s *SearchHitService) CurrentEffectiveFilterStoreCheckNeeded(ctx context.Co
 	if cacheMu == nil {
 		cacheMu = &s.filterCacheMu
 	}
+	var cache map[string]any
+	if s.deps.EffectiveFilterCache != nil {
+		cache = s.deps.EffectiveFilterCache()
+	}
+	if cache == nil {
+		cache = map[string]any{}
+	}
 	now := s.now()
 	cacheMu.Lock()
-	cache := map[string]any{}
-	if s.deps.EffectiveFilterCache != nil {
-		if shared := s.deps.EffectiveFilterCache(); shared != nil {
-			cache = shared
-		}
-	}
 	checkedAt, _ := asFloat(cache["checked_at"])
 	cachedNeeded := pyTruthy(cache["needed"])
 	cacheMu.Unlock()
