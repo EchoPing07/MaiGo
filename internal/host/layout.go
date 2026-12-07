@@ -352,14 +352,19 @@ func seedBundledPlugins(pluginsDir string) error {
 				pluginID = strings.TrimSpace(id)
 			}
 		}
-		if pluginID == "" {
+		if !isValidBundledPluginID(pluginID) {
 			continue
 		}
 		destName := strings.ReplaceAll(pluginID, ".", "_")
 		dest := filepath.Join(pluginsDir, destName)
-		seed := filepath.Join(pluginsDir, ".bundled", destName)
-		if _, err := os.Stat(seed); err == nil {
-			continue
+		binInfo, binErr := os.Stat(filepath.Join(src, "bin"))
+		hasBin := binErr == nil && binInfo.IsDir()
+		seed := ""
+		if hasBin {
+			seed = filepath.Join(pluginsDir, ".bundled", destName)
+			if _, err := os.Stat(seed); err == nil {
+				continue
+			}
 		}
 		if _, err := os.Stat(dest); err == nil {
 			continue
@@ -367,14 +372,30 @@ func seedBundledPlugins(pluginsDir string) error {
 		if err := copyCloneTree(src, dest); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(seed), 0o777); err != nil {
-			return err
-		}
-		if err := os.WriteFile(seed, nil, 0o666); err != nil {
-			return err
+		if seed != "" {
+			if err := os.MkdirAll(filepath.Dir(seed), 0o777); err != nil {
+				return err
+			}
+			if err := os.WriteFile(seed, nil, 0o666); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func isValidBundledPluginID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // ValidateWorkspaceBot 校验 Bot 目录是否已初始化配置
