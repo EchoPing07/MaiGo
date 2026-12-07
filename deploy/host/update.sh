@@ -26,6 +26,12 @@ die() { printf '[update] 错误: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "需要 root 运行"
 command -v python3 >/dev/null || die "需要 python3 解析 Release JSON"
 
+case "$(uname -m)" in
+    x86_64|amd64) ARCH_SUFFIX="linux-amd64" ;;
+    aarch64|arm64) ARCH_SUFFIX="linux-arm64" ;;
+    *) die "不支持的系统架构: $(uname -m)" ;;
+esac
+
 api_base="https://api.github.com/repos/${REPO}"
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
@@ -83,20 +89,21 @@ case "$code" in
 esac
 
 # 输出：tag / 资产名 / 资产地址 / 大小 / sha256 / Release 记录的提交
-parsed="$(python3 - "$body" <<'PY'
+parsed="$(python3 - "$body" "$ARCH_SUFFIX" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
     release = json.load(handle)
+arch_suffix = sys.argv[2]
 tag = release.get("tag_name") or ""
 asset = next(
     (a for a in release.get("assets", [])
-     if a.get("name", "").endswith("-linux-amd64.tar.gz")),
+     if a.get("name", "").endswith(f"-{arch_suffix}.tar.gz")),
     None,
 )
 if not tag:
     sys.exit("tag_name 缺失")
 if asset is None:
-    sys.exit(f"{tag} 中没有 linux-amd64 发布包")
+    sys.exit(f"{tag} 中没有 {arch_suffix} 发布包")
 digest = (asset.get("digest") or "").removeprefix("sha256:")
 commit = ""
 for line in (release.get("body") or "").splitlines():

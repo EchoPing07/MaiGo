@@ -28,10 +28,22 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    outputs:
-      package: ${{ steps.package.outputs.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: arm64
+            platform: linux/arm64
     steps:
       - uses: actions/checkout@v4
+
+      - name: 配置 QEMU
+        if: matrix.arch != 'amd64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
 
       - name: 解析版本
         id: version
@@ -51,26 +63,38 @@ jobs:
       # 与 Dockerfile 的 build 阶段同源：alpine + libwebp-static，产物是纯静态二进制
       - name: 编译静态二进制
         run: |
-          docker run --rm \
+          docker run --rm --platform "${{ matrix.platform }}" \
             -v "$PWD":/src -w /src \
-            -e VERSION="${{ steps.version.outputs.version }}" -e GITHUB_SHA \
-            golang:${GO_VERSION}-alpine sh -ec '
+            -e VERSION="${{ steps.version.outputs.version }}" \
+            -e GITHUB_SHA \
+            -e TARGETOS=linux \
+            -e TARGETARCH="${{ matrix.arch }}" \
+            "golang:${GO_VERSION}-alpine" sh -ec '
               apk add --no-cache build-base libwebp-dev libwebp-static curl meson ninja
               sh deploy/build-rlottie.sh
               go mod download
-              CGO_ENABLED=1 CGO_LDFLAGS="-static -lwebp -lsharpyuv -lm" \
+              CGO_ENABLED=1 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+                CGO_LDFLAGS="-static -lwebp -lsharpyuv -lm" \
                 go build -tags="rlottie sqlite_fts5 sqlite_stat4 sqlite_math_functions sqlite_dbstat" -trimpath \
                 -ldflags="-s -w -X MaiGo/internal/common/version.Build=${VERSION} -X MaiGo/internal/common/version.revision=${GITHUB_SHA}" \
                 -o dist/maigo .
-              CGO_ENABLED=0 \
+              CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
                 sh plugins/snowluma_adapter/build.sh dist/bundled-plugins/maibot-team_snowluma-adapter
               cp -a /usr/local/share/licenses/rlottie dist/rlottie-licenses
             '
 
       - name: 验证二进制
         run: |
-          file dist/maigo
-          dist/maigo --version
+          info="$(file dist/maigo)"
+          echo "$info"
+          case "${{ matrix.arch }}" in
+            amd64) echo "$info" | grep -q "x86-64" ;;
+            arm64) echo "$info" | grep -q "ARM aarch64" ;;
+          esac
+          file "dist/bundled-plugins/maibot-team_snowluma-adapter/bin/linux-${{ matrix.arch }}/plugin"
+          docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$PWD":/src -w /src \
+            "golang:${GO_VERSION}-alpine" ./dist/maigo --version
 
       - uses: actions/setup-python@v5
         with:
@@ -80,6 +104,7 @@ jobs:
         id: package
         run: |
           version="${{ steps.version.outputs.version }}"
+          arch="${{ matrix.arch }}"
           stage="stage"
           mkdir -p "$stage"
 
@@ -142,10 +167,10 @@ jobs:
             cp "deploy/host/$script" "$stage/host-scripts/$script"
             chmod +x "$stage/host-scripts/$script"
           done
-          name="maigo-${version}-linux-amd64"
+          name="maigo-${version}-linux-${arch}"
           adapter="$stage/bundled-plugins/maibot-team_snowluma-adapter"
           adapter_version="$(jq -r .version "$adapter/_manifest.json")"
-          (cd "$adapter" && python -m zipfile -c "$GITHUB_WORKSPACE/maigo-onebot-${adapter_version}-linux-amd64.zip" \
+          (cd "$adapter" && python -m zipfile -c "$GITHUB_WORKSPACE/maigo-onebot-${adapter_version}-linux-${arch}.zip" \
             _manifest.json config.toml README.md assets bin)
           tar -C "$stage" -czf "$name.tar.gz" .
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -154,21 +179,54 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: maigo-release
+          name: maigo-release-linux-${{ matrix.arch }}
           path: |
             maigo-*.tar.gz
             maigo-*.tar.gz.sha256
             maigo-onebot-*.zip
+          if-no-files-found: error
           retention-days: 14
+
+  # 汇总多架构产物后再一次性创建/更新同一个 Release
+  release:
+    needs: build
+    if: github.ref_type == 'tag' || github.ref_name == 'main' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 解析版本
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="dev"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: maigo-release-*
+          path: dist-release
+          merge-multiple: true
 
       # main 推送每次出独立 rolling-<短提交> 预发布，下载 URL 随之变化，镜像无法命中旧包；
       # 版本 tag 出正式 Release 供归档
       - name: 发布 GitHub Release
-        if: github.ref_type == 'tag' || github.ref_name == 'main' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        working-directory: dist-release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          for arch in amd64 arm64; do
+            test -f "maigo-${VERSION}-linux-${arch}.tar.gz"
+            test -f "maigo-${VERSION}-linux-${arch}.tar.gz.sha256"
+            compgen -G "maigo-onebot-*-linux-${arch}.zip" >/dev/null
+            sha256sum -c "maigo-${VERSION}-linux-${arch}.tar.gz.sha256"
+          done
+
           rolling=0
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
@@ -181,7 +239,7 @@ jobs:
             esac
             tag="v${VERSION}"
           fi
-          notes="sha256: $(cat maigo-*.tar.gz.sha256)"$'\n'"commit: ${GITHUB_SHA}"
+          notes="sha256:"$'\n'"$(cat maigo-*.tar.gz.sha256)"$'\n'"commit: ${GITHUB_SHA}"
           if [ "$rolling" -eq 1 ]; then
             # 同一提交重跑时 tag 已存在，覆盖资产兜底。
             if gh release view "$tag" >/dev/null 2>&1; then
@@ -190,14 +248,16 @@ jobs:
               gh release create "$tag" --target "$GITHUB_SHA" --draft=false --prerelease --title "滚动构建（main）" \
                 --notes "$notes" maigo-*.tar.gz maigo-*.tar.gz.sha256 maigo-onebot-*.zip
             fi
-            # 确认 Release 已发布且当前构建资产与公开页面可读。
+            # 确认 Release 已发布且双架构资产与公开页面可读。
             for attempt in 1 2 3 4 5; do
               if gh release view "$tag" --json isDraft,body,assets \
                 | jq -e --arg sha "$GITHUB_SHA" '
                     .isDraft == false
                     and (.body | split("\n") | map(rtrimstr("\r")) | index("commit: " + $sha) != null)
-                    and any(.assets[]?; .name | (startswith("maigo-") and endswith(".tar.gz")))
-                    and any(.assets[]?; .name | (startswith("maigo-") and endswith(".tar.gz.sha256")))
+                    and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-amd64.tar.gz")))
+                    and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-amd64.tar.gz.sha256")))
+                    and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-arm64.tar.gz")))
+                    and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-arm64.tar.gz.sha256")))
                   ' >/dev/null \
                 && curl -fsSI --max-time 15 "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" >/dev/null; then
                 exit 0
@@ -212,10 +272,24 @@ jobs:
             gh release create "$tag" --title "$tag" --notes "$notes" \
               maigo-*.tar.gz maigo-*.tar.gz.sha256 maigo-onebot-*.zip
           fi
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$tag" --json assets \
+              | jq -e '
+                  any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-amd64.tar.gz")))
+                  and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-amd64.tar.gz.sha256")))
+                  and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-arm64.tar.gz")))
+                  and any(.assets[]?; .name | (startswith("maigo-") and endswith("-linux-arm64.tar.gz.sha256")))
+                ' >/dev/null; then
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "${tag} Release 双架构资产未就绪" >&2
+          exit 1
 
   # 只发一条触发消息（提交号），发布包由服务器自己从镜像加速源拉取
   trigger:
-    needs: build
+    needs: release
     if: github.ref_name == 'main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: production
