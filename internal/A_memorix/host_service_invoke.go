@@ -199,7 +199,11 @@ func (s *AMemorixHostService) invokeRecentChatContext(ctx context.Context, kerne
 	}
 	sharedChatIDs := []string{}
 	if payloadBool(payload, "cross_chat", false) {
-		sharedChatIDs, _ = s.sharedMemoryScope(chatID)
+		var global bool
+		sharedChatIDs, global = s.sharedMemoryScope(chatID)
+		if global && len(sharedChatIDs) == 0 && s.opts.SharedSessionIDs != nil {
+			sharedChatIDs = s.sharedSessionIDs(chatID)
+		}
 		sort.Strings(sharedChatIDs)
 	}
 	return kernel.RetrieveRecentChatContext(ctx, HostKernelRecentChatContextRequest{
@@ -240,6 +244,9 @@ func (s *AMemorixHostService) sharedMemoryScope(sessionID string) ([]string, boo
 	}
 	if config := s.readConfig(); payloadBool(config, "global_memory_sharing_enabled", false) {
 		return nil, true
+	}
+	if s.opts.SharedSessionIDs != nil {
+		return s.sharedSessionIDs(cleaned), false
 	}
 	if cleaned == "" {
 		return nil, false

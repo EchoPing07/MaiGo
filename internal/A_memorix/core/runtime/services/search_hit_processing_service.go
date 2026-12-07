@@ -246,7 +246,19 @@ func (s *SearchHitService) FilterEpisodeHits(ctx context.Context, payload map[st
 
 // FilterUserVisibleHits 对齐 _filter_user_visible_hits
 func (s *SearchHitService) FilterUserVisibleHits(ctx context.Context, payload map[string]any) (any, error) {
-	hits := searchHitList(payload["hits"])
+	// 迁移覆盖后保留的恢复记录不参与检索，包括启用全局记忆共享时。
+	rawHits := searchHitList(payload["hits"])
+	hits := make([]map[string]any, 0, len(rawHits))
+	for _, item := range rawHits {
+		source := strings.TrimSpace(firstNonEmptyString(
+			asString(utils.CoerceMetadataDict(item["metadata"])["source"]),
+			asString(item["source"]),
+		))
+		if strings.HasPrefix(source, "migration_archive:") {
+			continue
+		}
+		hits = append(hits, item)
+	}
 	step, err := s.FilterFactParagraphHits(ctx, map[string]any{"hits": hits})
 	if err != nil {
 		return nil, err
