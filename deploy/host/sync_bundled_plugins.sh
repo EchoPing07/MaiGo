@@ -20,8 +20,7 @@ if [ ! -d "$BUNDLE" ]; then
     exit 0
 fi
 
-PLUGINS_ROOT="${MAIBOT_INSTANCE_DIR:-$ROOT/app}/plugins"
-mkdir -p "$PLUGINS_ROOT"
+INSTANCE_ROOT="${MAIBOT_INSTANCE_DIR:-$ROOT/app}"
 
 bundled_bin_needs_sync() {
     python3 - "$1" "$2" <<'PY'
@@ -65,6 +64,7 @@ PY
 
 sync_one() {
     local src="$1"
+    local plugins_root="$2"
     local manifest="$src/_manifest.json"
     [ -f "$manifest" ] || return 0
     local plugin_id
@@ -85,11 +85,12 @@ PY
     esac
     local dest_name
     dest_name="$(printf '%s' "$plugin_id" | tr '.' '_')"
-    local dest="$PLUGINS_ROOT/$dest_name"
+    local dest="$plugins_root/$dest_name"
     local seed=""
     if [ -d "$src/bin" ]; then
-        seed="$PLUGINS_ROOT/.bundled/$dest_name"
+        seed="$plugins_root/.bundled/$dest_name"
         mkdir -p "$(dirname "$seed")"
+        chown "$SERVICE_USER:$SERVICE_USER" "$(dirname "$seed")" 2>/dev/null || true
         # 已卸载的随包插件不自动重新安装
         if [ -f "$seed" ] && [ ! -d "$dest" ]; then
             return 0
@@ -101,7 +102,7 @@ PY
         fi
     fi
     local staging
-    staging="$(mktemp -d "$PLUGINS_ROOT/.bundled-sync-XXXXXX")"
+    staging="$(mktemp -d "$plugins_root/.bundled-sync-XXXXXX")"
     # 先完整复制到临时目录，再保留现网配置与数据后原子替换
     cp -a "$src"/. "$staging/"
     find "$staging" -type d -name '__pycache__' -prune -exec rm -rf {} +
@@ -121,7 +122,7 @@ PY
     chown -R "$SERVICE_USER:$SERVICE_USER" "$staging"
     local previous=""
     if [ -d "$dest" ]; then
-        previous="$(mktemp -d "$PLUGINS_ROOT/.bundled-previous-XXXXXX")"
+        previous="$(mktemp -d "$plugins_root/.bundled-previous-XXXXXX")"
         mv "$dest" "$previous/plugin"
     fi
     if ! mv "$staging" "$dest"; then
@@ -136,11 +137,28 @@ PY
     fi
     if [ -n "$seed" ]; then
         touch "$seed"
+        chown "$SERVICE_USER:$SERVICE_USER" "$seed" 2>/dev/null || true
     fi
-    log "已同步 $plugin_id -> plugins/$dest_name"
+    log "已同步 $plugin_id -> $dest"
 }
 
-for src in "$BUNDLE"/*; do
-    [ -d "$src" ] || continue
-    sync_one "$src"
-done
+sync_dir() {
+    local plugins_root="$1"
+    mkdir -p "$plugins_root"
+    chown "$SERVICE_USER:$SERVICE_USER" "$plugins_root" 2>/dev/null || true
+    for src in "$BUNDLE"/*; do
+        [ -d "$src" ] || continue
+        sync_one "$src" "$plugins_root"
+    done
+}
+
+sync_dir "$INSTANCE_ROOT/plugins"
+
+if [ -d "$INSTANCE_ROOT/bots" ]; then
+    for bot_dir in "$INSTANCE_ROOT/bots"/*; do
+        [ -d "$bot_dir" ] || continue
+        if [ -f "$bot_dir/config/bot_config.toml" ] || [ -d "$bot_dir/plugins" ]; then
+            sync_dir "$bot_dir/plugins"
+        fi
+    done
+fi

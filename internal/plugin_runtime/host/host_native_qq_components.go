@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"strconv"
 	"strings"
 
@@ -212,7 +213,11 @@ func (h *Host) qqOfficialLoginStatus(ctx context.Context, adapter *qq_official.A
 }
 
 func (h *Host) loadQQOfficialWebUI() error {
-	raw, err := qqofficialassets.WebUI.ReadFile("webui.json")
+	return h.loadNativeEmbeddedWebUI(qq_official.PluginID, qqofficialassets.WebUI)
+}
+
+func (h *Host) loadNativeEmbeddedWebUI(pluginID string, assets fs.FS) error {
+	raw, err := fs.ReadFile(assets, "webui.json")
 	if err != nil {
 		return err
 	}
@@ -227,13 +232,13 @@ func (h *Host) loadQQOfficialWebUI() error {
 			continue
 		}
 		entry, _ := page["entry"].(string)
-		document, err := qqofficialassets.WebUI.ReadFile(entry)
+		document, err := fs.ReadFile(assets, entry)
 		if err != nil {
 			return err
 		}
 		page["document"] = string(document)
 	}
-	return h.ApplyWebUIExtension(qq_official.PluginID, definition)
+	return h.ApplyWebUIExtension(pluginID, definition)
 }
 
 // coerceToolStringArg 对齐 Python str(value or "").strip()，兼容数值型消息 ID。

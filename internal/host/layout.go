@@ -298,6 +298,82 @@ func InitializeInstance(directory string) error {
 			return err
 		}
 	}
+	return seedBundledPlugins(filepath.Join(directory, "plugins"))
+}
+
+func resolveBundledPluginsDir() string {
+	if explicit := strings.TrimSpace(os.Getenv("MAIGO_BUNDLED_PLUGINS_DIR")); explicit != "" {
+		if info, err := os.Stat(explicit); err == nil && info.IsDir() {
+			return filepath.Clean(explicit)
+		}
+	}
+	if executable, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+			executable = resolved
+		}
+		candidate := filepath.Join(filepath.Dir(executable), "bundled-plugins")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func seedBundledPlugins(pluginsDir string) error {
+	bundleRoot := resolveBundledPluginsDir()
+	if bundleRoot == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(bundleRoot)
+	if err != nil {
+		return nil
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		src := filepath.Join(bundleRoot, entry.Name())
+		raw, err := os.ReadFile(filepath.Join(src, "_manifest.json"))
+		if err != nil {
+			continue
+		}
+		var meta struct {
+			ID         string         `json:"id"`
+			PluginInfo map[string]any `json:"plugin_info"`
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			continue
+		}
+		pluginID := strings.TrimSpace(meta.ID)
+		if pluginID == "" && meta.PluginInfo != nil {
+			if id, _ := meta.PluginInfo["id"].(string); strings.TrimSpace(id) != "" {
+				pluginID = strings.TrimSpace(id)
+			} else if id, _ := meta.PluginInfo["plugin_id"].(string); strings.TrimSpace(id) != "" {
+				pluginID = strings.TrimSpace(id)
+			}
+		}
+		if pluginID == "" {
+			continue
+		}
+		destName := strings.ReplaceAll(pluginID, ".", "_")
+		dest := filepath.Join(pluginsDir, destName)
+		seed := filepath.Join(pluginsDir, ".bundled", destName)
+		if _, err := os.Stat(seed); err == nil {
+			continue
+		}
+		if _, err := os.Stat(dest); err == nil {
+			continue
+		}
+		if err := copyCloneTree(src, dest); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(seed), 0o777); err != nil {
+			return err
+		}
+		if err := os.WriteFile(seed, nil, 0o666); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

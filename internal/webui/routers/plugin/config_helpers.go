@@ -29,6 +29,11 @@ func (d Deps) resolvePluginConfigPaths(pluginID string) (struct{ pluginPath, con
 		paths.pluginPath = filepath.Dir(paths.configPath)
 		return paths, nil
 	}
+	if bundle, ok := pluginruntime.FindBuiltinAdapterBundle(pluginID); ok {
+		paths.configPath = d.nativeAdapterConfigPath(pluginID, bundle.Directory)
+		paths.pluginPath = filepath.Dir(paths.configPath)
+		return paths, nil
+	}
 	pluginPath, err := d.findManagedPluginPath(pluginID)
 	if err != nil {
 		return paths, err
@@ -42,12 +47,16 @@ func (d Deps) resolvePluginConfigPaths(pluginID string) (struct{ pluginPath, con
 }
 
 func (d Deps) builtinTypoConfigPath() string {
+	return d.nativeAdapterConfigPath(chinesetypo.PluginID, chinesetypo.Directory)
+}
+
+func (d Deps) nativeAdapterConfigPath(pluginID, dirName string) string {
 	if d.PluginHost != nil {
-		if path, err := d.PluginHost.ResolveNativePluginConfigPath(chinesetypo.PluginID); err == nil {
+		if path, err := d.PluginHost.ResolveNativePluginConfigPath(pluginID); err == nil {
 			return path
 		}
 	}
-	return filepath.Join(d.InstanceDir, "config", "builtin_plugins", chinesetypo.Directory, "config.toml")
+	return filepath.Join(d.InstanceDir, "config", "builtin_plugins", dirName, "config.toml")
 }
 
 // findManagedPluginPath 先查第三方安装，再查内置插件

@@ -227,7 +227,7 @@ func (d Deps) handlePluginInstalled(w http.ResponseWriter, r *http.Request) {
 			"status_badges":  pluginStatusBadges(runtimeBadges, pluginID, effectiveStatus),
 			"load_error":     loadErrorOrEmpty(loadError, effectiveStatus),
 			"circuit_status": circuitStatus,
-			"changelog":      readLocalPluginChangelog(pluginPath),
+			"changelog":      readCandidateChangelog(candidate),
 			"release":        release,
 		}
 		if usageAvailable {
@@ -298,6 +298,7 @@ type pluginCandidate struct {
 	path     string
 	builtin  bool
 	manifest map[string]any
+	bundle   *pluginruntime.BuiltinAdapterBundle
 }
 
 func (c pluginCandidate) loadManifest() (map[string]any, error) {
@@ -306,7 +307,13 @@ func (c pluginCandidate) loadManifest() (map[string]any, error) {
 	}
 	manifestPath := filepath.Join(c.path, "_manifest.json")
 	info, err := os.Lstat(manifestPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if err != nil {
+		if os.IsNotExist(err) && c.bundle != nil {
+			return c.bundle.Manifest()
+		}
+		return pluginmarket.LoadManifestJSON(manifestPath)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return pluginmarket.LoadManifestJSON(manifestPath)
 	}
 	cleaned := filepath.Clean(manifestPath)
@@ -383,6 +390,9 @@ func (d Deps) pluginCandidateConfigPath(candidate pluginCandidate, id string) st
 	if id == chinesetypo.PluginID {
 		return d.builtinTypoConfigPath()
 	}
+	if bundle, ok := pluginruntime.FindBuiltinAdapterBundle(id); ok {
+		return d.nativeAdapterConfigPath(id, bundle.Directory)
+	}
 	return pluginruntime.ResolvePluginConfigPath(candidate.path)
 }
 
@@ -406,18 +416,26 @@ func (d Deps) pluginCandidates() ([]pluginCandidate, error) {
 			candidates = append(candidates, pluginCandidate{name: entry.Name(), path: filepath.Join(root, entry.Name())})
 		}
 	}
-	builtinRoot := pluginruntime.BuiltinPluginDir()
-	if builtinRoot == "" {
-		return candidates, nil
-	}
-	builtinEntries, err := os.ReadDir(builtinRoot)
-	if err != nil {
-		return nil, err
-	}
-	for _, entry := range builtinEntries {
-		if entry.IsDir() && entry.Name() != chinesetypo.Directory {
-			candidates = append(candidates, pluginCandidate{name: entry.Name(), path: filepath.Join(builtinRoot, entry.Name()), builtin: true})
+	if builtinRoot := pluginruntime.BuiltinPluginDir(); builtinRoot != "" {
+		builtinEntries, err := os.ReadDir(builtinRoot)
+		if err != nil {
+			return nil, err
 		}
+		for _, entry := range builtinEntries {
+			if entry.IsDir() && entry.Name() != chinesetypo.Directory {
+				candidates = append(candidates, pluginCandidate{name: entry.Name(), path: filepath.Join(builtinRoot, entry.Name()), builtin: true})
+			}
+		}
+	}
+	for _, bundle := range pluginruntime.BuiltinAdapterBundles() {
+		bundleCopy := bundle
+		configDir := filepath.Dir(d.nativeAdapterConfigPath(bundle.PluginID, bundle.Directory))
+		candidates = append(candidates, pluginCandidate{
+			name:    bundle.Directory,
+			path:    configDir,
+			builtin: true,
+			bundle:  &bundleCopy,
+		})
 	}
 	return candidates, nil
 }
@@ -499,6 +517,28 @@ func readNativePluginEnabled(configPath string) (bool, error) {
 
 var pluginChangelogFilenames = []string{"CHANGELOG.md", "Changelog.md", "changelog.md", "CHANGELOG.MD"}
 
+func readCandidateChangelog(candidate pluginCandidate) any {
+	if text := readLocalPluginChangelog(candidate.path); text != nil {
+		return text
+	}
+	if candidate.bundle != nil {
+		if text, ok := candidate.bundle.ReadDocument("changelog"); ok {
+			return truncatePluginChangelog(text)
+		}
+	}
+	return nil
+}
+
+func truncatePluginChangelog(text string) string {
+	if len(text) > 500000 {
+		runes := []rune(text)
+		if len(runes) > 500000 {
+			return string(runes[:500000])
+		}
+	}
+	return text
+}
+
 func readLocalPluginChangelog(pluginPath string) any {
 	for _, name := range pluginChangelogFilenames {
 		fullPath := filepath.Join(pluginPath, name)
@@ -518,13 +558,7 @@ func readLocalPluginChangelog(pluginPath string) any {
 		if err != nil {
 			continue
 		}
-		text := string(raw)
-		if len(text) > 500000 {
-			runes := []rune(text)
-			if len(runes) > 500000 {
-				text = string(runes[:500000])
-			}
-		}
+		text := truncatePluginChangelog(string(raw))
 		if len(text) <= localPluginChangelogCacheMaxBytes {
 			installedPluginMetaCache.set("changelog", cleaned, size, modTime, text)
 		}

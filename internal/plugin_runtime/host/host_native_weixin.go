@@ -10,6 +10,7 @@ import (
 	"MaiGo/internal/platform_io"
 	"MaiGo/internal/platform_io/drivers/weixin_clawbot"
 	"MaiGo/internal/plugin_runtime/protocol"
+	weixinclawbotassets "MaiGo/plugins/built_in/weixin_clawbot_adapter"
 )
 
 func (h *Host) buildWeixinHostHooks() *weixin_clawbot.HostHooks {
@@ -103,6 +104,9 @@ func (h *Host) startWeixinIfEnabled(ctx context.Context, config map[string]any) 
 	if err := adapter.Start(ctx); err != nil {
 		platformio.DefaultNativeRuntime().StopRuntime(weixin_clawbot.PluginID)
 		return err
+	}
+	if err := h.loadNativeEmbeddedWebUI(weixin_clawbot.PluginID, weixinclawbotassets.Assets); err != nil {
+		zap.L().Warn("微信 ClawBot 账号管理页面加载失败", zap.Error(err))
 	}
 	zap.L().Info("原生适配器运行时已启动", zap.String("plugin_id", weixin_clawbot.PluginID))
 	return nil
