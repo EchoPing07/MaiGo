@@ -711,13 +711,6 @@ func (s *SearchHitService) paragraphScopeIdentity(paragraph map[string]any) (str
 	return "unknown", map[string]struct{}{}
 }
 
-// 仅匹配 Maisaka 逐条写入的入站原文，官方导入来源仍由检索过滤配置处理。
-const inboundMessageParagraph = `(
-	(p.source = 'chat_stream' OR p.source GLOB 'chat_stream:*')
-	AND json_type(p.metadata_json, '$.onebot_message_id') IS NOT NULL
-	AND COALESCE(json_extract(p.metadata_json, '$.external_id'), '') GLOB 'onebot:*'
-)`
-
 const maxRetrievalScopeCacheEntries = 16
 
 type retrievalScopeCacheBucket struct {
@@ -809,17 +802,19 @@ func computeRetrievalScopeIdentity(scope *RetrievalScope) string {
 	return scope.Key + ":" + hex.EncodeToString(digest.Sum(nil))
 }
 
-// ResolveRetrievalScopeForStore 按聊天可见范围和段落来源计算候选集合。
+// ResolveRetrievalScopeForStore 对齐 _resolve_retrieval_scope，按聊天可见范围和段落来源计算候选集合。
 func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared []string) (*RetrievalScope, error) {
 	allowed := (&SearchHitService{}).resolveAllowedChatIDs(chatID, shared)
-	unscoped := len(allowed) == 0
+	if len(allowed) == 0 {
+		return nil, nil
+	}
 	scopeKey := "chat:" + strings.Join(allowed, ",")
 	if store != nil {
 		version := store.WriteVersion()
 		if cached, ok := scopeCacheForStore(store).get(version, scopeKey); ok {
 			return cached, nil
 		}
-		scope, err := resolveRetrievalScopeUncached(store, allowed, unscoped, scopeKey)
+		scope, err := resolveRetrievalScopeUncached(store, allowed, scopeKey)
 		if err != nil {
 			return nil, err
 		}
@@ -828,27 +823,10 @@ func ResolveRetrievalScopeForStore(store *storage.Store, chatID string, shared [
 		}
 		return scope, nil
 	}
-	return resolveRetrievalScopeUncached(store, allowed, unscoped, scopeKey)
+	return resolveRetrievalScopeUncached(store, allowed, scopeKey)
 }
 
-func resolveRetrievalScopeUncached(store *storage.Store, allowed []string, unscoped bool, scopeKey string) (*RetrievalScope, error) {
-	if unscoped {
-		if store == nil {
-			return nil, nil
-		}
-		rows, err := store.Query(`
-			SELECT 1 FROM (
-				SELECT source, CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END AS metadata_json
-				FROM paragraphs
-				WHERE COALESCE(is_deleted, 0) = 0
-			) p
-			WHERE ` + inboundMessageParagraph + `
-			LIMIT 1
-		`)
-		if err != nil || len(rows) == 0 {
-			return nil, err
-		}
-	}
+func resolveRetrievalScopeUncached(store *storage.Store, allowed []string, scopeKey string) (*RetrievalScope, error) {
 	scope := &RetrievalScope{
 		Key:          scopeKey,
 		ParagraphIDs: map[string]struct{}{},
@@ -878,25 +856,22 @@ func resolveRetrievalScopeUncached(store *storage.Store, allowed []string, unsco
 		)
 		SELECT hash, source, metadata
 		FROM paragraph_candidates p
-		WHERE `+inboundMessageParagraph+` IS NOT TRUE
-		  AND (
-			   ? OR LOWER(COALESCE(json_extract(p.metadata_json, '$.scope_type'), '')) = 'global'
-			   OR p.source LIKE 'web_import:%'
-			   OR COALESCE(json_extract(p.metadata_json, '$.source'), '') LIKE 'web_import:%'
-			   OR EXISTS (
-				SELECT 1
-				FROM allowed_chat_ids allowed
-				WHERE p.source = 'chat_summary:' || allowed.value
-			   )
-			   OR EXISTS (
-				SELECT 1
-				FROM json_tree(p.metadata_json) metadata_value
-				JOIN allowed_chat_ids allowed
-				  ON CAST(metadata_value.value AS TEXT) = allowed.value
-				WHERE metadata_value.type IN ('text', 'integer', 'real')
-			   )
-		  )
-`, string(allowedJSON), unscoped)
+		WHERE LOWER(COALESCE(json_extract(p.metadata_json, '$.scope_type'), '')) = 'global'
+		   OR p.source LIKE 'web_import:%'
+		   OR COALESCE(json_extract(p.metadata_json, '$.source'), '') LIKE 'web_import:%'
+		   OR EXISTS (
+			SELECT 1
+			FROM allowed_chat_ids allowed
+			WHERE p.source = 'chat_summary:' || allowed.value
+		   )
+		   OR EXISTS (
+			SELECT 1
+			FROM json_tree(p.metadata_json) metadata_value
+			JOIN allowed_chat_ids allowed
+			  ON CAST(metadata_value.value AS TEXT) = allowed.value
+			WHERE metadata_value.type IN ('text', 'integer', 'real')
+		   )
+`, string(allowedJSON))
 	if err != nil {
 		return nil, err
 	}
@@ -905,10 +880,6 @@ func resolveRetrievalScopeUncached(store *storage.Store, allowed []string, unsco
 		allowedSet[item] = struct{}{}
 	}
 	for _, row := range rows {
-		if unscoped {
-			appendScopeHash(scope.ParagraphIDs, asString(row["hash"]))
-			continue
-		}
 		decodeParagraphMetadataRow(row)
 		kind, chatIDs := paragraphScopeIdentityOf(row)
 		if kind == "global" {
