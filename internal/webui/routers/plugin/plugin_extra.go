@@ -22,6 +22,7 @@ import (
 
 	"MaiGo/internal/common/network_security"
 	"MaiGo/internal/plugin_market"
+	pluginruntime "MaiGo/internal/plugin_runtime"
 )
 
 // pluginAuthMiddleware 对齐 Python 插件路由：只有版本与 Git 状态无需登录
@@ -301,11 +302,50 @@ func (d Deps) handlePluginLocalIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pluginPath == "" {
+		if bundle, ok := pluginruntime.FindBuiltinAdapterBundle(pluginID); ok {
+			d.serveBuiltinAdapterIcon(w, bundle)
+			return
+		}
 		httputil.WriteAPIError(w, http.StatusNotFound, "插件未安装")
 		return
 	}
 	manifest, err := pluginmarket.LoadManifestJSON(filepath.Join(pluginPath, "_manifest.json"))
-	if err != nil || manifest == nil {
+	d.writePluginIconFromManifest(w, manifest, err, func(iconPath string) ([]byte, int, error) {
+		resolved, err := resolvePluginIconFile(pluginPath, iconPath)
+		if err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || info.IsDir() {
+			return nil, http.StatusNotFound, errors.New("插件图标不存在")
+		}
+		if info.Size() > pluginIconMaxBytes {
+			return nil, http.StatusBadRequest, errors.New("插件图标文件过大")
+		}
+		raw, err := os.ReadFile(resolved)
+		if err != nil {
+			return nil, http.StatusInternalServerError, errors.New("服务器错误: " + err.Error())
+		}
+		return raw, http.StatusOK, nil
+	})
+}
+
+func (d Deps) serveBuiltinAdapterIcon(w http.ResponseWriter, bundle pluginruntime.BuiltinAdapterBundle) {
+	manifest, err := bundle.Manifest()
+	d.writePluginIconFromManifest(w, manifest, err, func(iconPath string) ([]byte, int, error) {
+		raw, err := bundle.ReadFile(iconPath)
+		if err != nil {
+			return nil, http.StatusNotFound, errors.New("插件图标不存在")
+		}
+		if len(raw) > pluginIconMaxBytes {
+			return nil, http.StatusBadRequest, errors.New("插件图标文件过大")
+		}
+		return raw, http.StatusOK, nil
+	})
+}
+
+func (d Deps) writePluginIconFromManifest(w http.ResponseWriter, manifest map[string]any, manifestErr error, readIcon func(string) ([]byte, int, error)) {
+	if manifestErr != nil || manifest == nil {
 		httputil.WriteAPIError(w, http.StatusNotFound, "插件 manifest 不存在或无法读取")
 		return
 	}
@@ -319,23 +359,9 @@ func (d Deps) handlePluginLocalIcon(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	resolved, err := resolvePluginIconFile(pluginPath, iconPath)
+	raw, statusCode, err := readIcon(iconPath)
 	if err != nil {
-		httputil.WriteAPIError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || info.IsDir() {
-		httputil.WriteAPIError(w, http.StatusNotFound, "插件图标不存在")
-		return
-	}
-	if info.Size() > pluginIconMaxBytes {
-		httputil.WriteAPIError(w, http.StatusBadRequest, "插件图标文件过大")
-		return
-	}
-	raw, err := os.ReadFile(resolved)
-	if err != nil {
-		httputil.WriteAPIError(w, http.StatusInternalServerError, "服务器错误: "+err.Error())
+		httputil.WriteAPIError(w, statusCode, err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", mediaType)

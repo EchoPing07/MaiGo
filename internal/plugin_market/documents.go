@@ -269,6 +269,24 @@ func (s *Service) getDocument(ctx context.Context, pluginID string, kind Documen
 		}
 	}
 	fromBuiltin := found
+	if !found {
+		if bundle, ok := pluginruntime.FindBuiltinAdapterBundle(strings.TrimSpace(pluginID)); ok {
+			if embeddedManifest, manifestErr := bundle.Manifest(); manifestErr == nil && embeddedManifest != nil {
+				plugin = PluginCatalogItem{
+					ID:            safeString(embeddedManifest["id"]),
+					Name:          safeString(embeddedManifest["name"]),
+					Manifest:      embeddedManifest,
+					RepositoryURL: manifestRepositoryURL(embeddedManifest),
+				}
+				content, docOK := bundle.ReadDocument(string(kind))
+				sourceType := "local"
+				if !docOK {
+					sourceType = "missing"
+				}
+				return buildDocumentResponse(plugin, content, "builtin:"+bundle.Directory, sourceType, nil, maxChars), nil
+			}
+		}
+	}
 	if !found && preferLocal {
 		thirdPartyRoot, rootErr := ResolvePluginsDir(s.instanceDirectory())
 		if rootErr != nil {

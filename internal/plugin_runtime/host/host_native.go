@@ -93,7 +93,7 @@ func (h *Host) NativeTeardown(ctx context.Context, pluginID string) error {
 	if h.hooks != nil {
 		h.hooks.RemovePlugin(pluginID)
 	}
-	if pluginID == qq_official.PluginID {
+	if pluginID == qq_official.PluginID || pluginID == weixin_clawbot.PluginID {
 		_ = h.ApplyWebUIExtension(pluginID, nil)
 	}
 	h.ClearNativeInProcessReason(pluginID)
